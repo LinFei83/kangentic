@@ -75,11 +75,12 @@ webview's own navigation rules below cover that.
 The viewer lays each board out as an `<iframe sandbox="allow-scripts">` with no `allow-same-origin`,
 inside one transformed layer. Because the board's origin is opaque, the viewer cannot read its
 height. The server adds a short script to every HTML file it serves (`boardHeightReporter`) that
-posts the document's height, and the canvas gestures a live board takes over (middle-drag pan,
-Ctrl+wheel zoom, Escape, the mouse back button), to the server's origin only. The viewer matches each
-message to the frame that sent it and takes a gesture only from the board that is live, so a board
-that forges one moves only the view. Opened
-on its own, with no parent, the script does nothing.
+posts the document's height, the color that fills it, and the canvas gestures a live board takes over
+(middle-drag pan, Ctrl+wheel zoom, Escape, the mouse back button), to the server's origin only. The
+viewer matches each message to the frame that sent it and takes a gesture only from the board that is
+live, so a board that forges one moves only the view. A color must be one `CSS.supports` accepts, at
+most 80 characters, and is set as the background color of that board's own box and nothing else.
+Opened on its own, with no parent, the script does nothing.
 
 Marking a board runs in main, through `WebFrameMain.executeJavaScript` on the board's frame
 (`board-pick.ts`), because the viewer page cannot reach into a sandboxed board either.
@@ -101,6 +102,7 @@ The renderer and the viewer talk through `webview.executeJavaScript` into the vi
 `postMessage` never reaches the embedder, and there is no `sendToHost`, so no board can send the app
 a message of its own.
 
-A link Original played live is the one exception to all of the above, on purpose: it is the real
-site, in the task's own browser partition, so a sign-in works. It is a separate guest
-(`LiveLinkPage`), shown only while live.
+A link shown live is the one exception to all of the above, on purpose: it is the real site, in the
+task's own browser partition, so a sign-in works. It is a separate guest (`LiveLinkPage`), shown only
+while live: when someone presses Play on a link Original, or opens a link that can't be copied as
+they are signed in.

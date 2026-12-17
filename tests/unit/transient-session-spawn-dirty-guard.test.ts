@@ -144,7 +144,9 @@ import {
 } from '../../src/main/ipc/handlers/transient-sessions';
 import { AgentCommandTooLongError, AgentCwdMissingError } from '../../src/main/pty/spawn/pty-spawn';
 import { AgentBatchShimUnresolvedError } from '../../src/main/pty/spawn/agent-start-refused';
+import { isExpectedFailure } from '../../src/main/analytics/handled-report';
 import { IPC } from '../../src/shared/ipc-channels';
+import { COMMAND_TERMINAL_SLOT_TAKEN_ERROR_NAME } from '../../src/shared/command-terminal/command-terminal-name';
 import type { SpawnTransientSessionInput } from '../../src/shared/types';
 import { setAccountService, type AccountService } from '../../src/main/accounts/account-service';
 
@@ -451,9 +453,22 @@ describe('startCommandTerminal: main owns the cap and the slots', () => {
     context.sessionManager.listSessions.mockReturnValue([liveTerminal('slot-2')]);
 
     await expect(startCommandTerminal(context as never, { projectId: 'proj-1', slot: 'slot-2' }))
-      .rejects.toMatchObject({ code: 'slot-taken' });
+      // The name is what crosses IPC, and what the window starts in the next slot on.
+      .rejects.toMatchObject({ code: 'slot-taken', name: COMMAND_TERMINAL_SLOT_TAKEN_ERROR_NAME });
     expect(fetchIfStaleMock).not.toHaveBeenCalled();
     expect(context.sessionManager.spawn).not.toHaveBeenCalled();
+  });
+
+  it('refuses a held slot with an error the reporter drops as an expected outcome', async () => {
+    const context = createMockContext();
+    context.sessionManager.listSessions.mockReturnValue([liveTerminal('slot-2')]);
+
+    const refusal = await startCommandTerminal(context as never, { projectId: 'proj-1', slot: 'slot-2' })
+      .then(() => null, (error: unknown) => error);
+
+    // The window moves such a start to the next slot, so it is no defect to send to Sentry.
+    expect(refusal).toBeInstanceOf(Error);
+    expect(isExpectedFailure(refusal)).toBe(true);
   });
 
   it('refuses the fifth terminal with the limit code', async () => {

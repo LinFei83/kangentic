@@ -474,6 +474,11 @@ msgstr "Laut letzter PR-Aktualisierung ist ein Check oder Build fehlgeschlagen"
 msgid "A new update to Kangentic is available"
 msgstr "Ein neues Update für Kangentic ist verfügbar"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Ein neues Fenster wird ohne Ihre nicht gespeicherten Änderungen an dieser Aufgabe geöffnet."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Klick"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Schließen"
@@ -1038,6 +1043,11 @@ msgstr "Layout konnte nicht gespeichert werden"
 msgid "Couldn't save the task"
 msgstr "Aufgabe konnte nicht gespeichert werden"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "Datei konnte nicht an den Host gesendet werden"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Aufgabe für den Agenten beschreiben..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Design-Agent"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "Hauptprozess geändert"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Erstellen Sie einen ersten Commit, damit jede Aufgabe einen eigenen Worktree erhält."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Maximieren"
@@ -1490,7 +1501,7 @@ msgstr "Der Mikrofonzugriff wurde verweigert. Aktivieren Sie ihn in den Systemei
 msgid "Middle Click"
 msgstr "Mittelklick"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Minimieren"
@@ -1982,6 +1993,11 @@ msgstr "Speichern"
 msgid "Save changes before closing?"
 msgstr "Änderungen vor dem Schließen speichern?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "Änderungen zuerst speichern?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Konto gewechselt"
 msgid "Switching account"
 msgstr "Konto wird gewechselt"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Aufgabe"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "Der Agent lehnt dieses Konto weiterhin ab."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "Die Automatisierung wurde nicht gestartet."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "Die Verbindung wurde nicht hergestellt."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "Diese aktiven Agent-Sitzungen werden beendet und am neuen Speicherort au
 msgid "This action cannot be undone."
 msgstr "Diese Aktion kann nicht rückgängig gemacht werden."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Dieser Host wird von einer anderen Kangentic-Installation verwendet ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Dieses Projekt ist nicht mehr in Kangentic vorhanden."
 msgid "This task is no longer available."
 msgstr "Diese Aufgabe ist nicht mehr verfügbar."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Diese Aufgabe ist nicht mehr auf dem Board"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

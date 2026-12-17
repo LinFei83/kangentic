@@ -474,6 +474,11 @@ msgstr "A legutóbbi PR-frissítés szerint egy ellenőrzés vagy build sikertel
 msgid "A new update to Kangentic is available"
 msgstr "Új Kangentic-frissítés érhető el"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Az új ablak a feladat nem mentett módosításai nélkül nyílik meg."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Kattintás"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Bezárás"
@@ -1038,6 +1043,11 @@ msgstr "Nem sikerült menteni az elrendezést"
 msgid "Couldn't save the task"
 msgstr "Nem sikerült menteni a feladatot"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "Nem sikerült elküldeni a fájlt a gazdagépre"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Írja le a feladatot az ügynöknek..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Tervezőügynök"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "A fő folyamat megváltozott"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Hozzon létre egy első commitot, hogy minden feladat saját worktree-t kapjon."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Teljes méret"
@@ -1490,7 +1501,7 @@ msgstr "A mikrofonhoz való hozzáférés megtagadva. Engedélyezze az operáci�
 msgid "Middle Click"
 msgstr "Középső gombos kattintás"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Kis méret"
@@ -1982,6 +1993,11 @@ msgstr "Mentés"
 msgid "Save changes before closing?"
 msgstr "Menti a módosításokat bezárás előtt?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "Menti előbb a módosításokat?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Fiók átváltva"
 msgid "Switching account"
 msgstr "Fiókváltás folyamatban"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Feladat"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "Az ügynök továbbra is elutasítja ezt a fiókot."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "Az automatizálás nem indult el."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "A kapcsolat nem jött létre."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "A következő aktív ügynökmunkamenetek leállnak, majd automatikusan 
 msgid "This action cannot be undone."
 msgstr "Ez a művelet nem vonható vissza."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Ezt a gazdagépet egy másik Kangentic-telepítés használja ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Ez a projekt már nem szerepel a Kangenticben."
 msgid "This task is no longer available."
 msgstr "Ez a feladat már nem érhető el."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Ez a feladat már nincs a táblán"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

@@ -9,6 +9,7 @@ import type { TaskReportReadOptions } from '../../ipc/helpers/task-report';
 import type { AgentPaths } from '../../remote/host-paths';
 import type { HostAccess } from '../../remote/host-transfer';
 import type { OriginalInput } from '../../artifacts/local/artifact-originals';
+import type { DesignRole } from '../../artifacts/design-roles';
 import type { DeliveredCapture } from '../mcp-http/browser-capture-file';
 import type { PreparedAttachments } from './attachment-input';
 
@@ -181,6 +182,13 @@ export interface CommandContext {
    */
   callerKind?: 'agent';
   /**
+   * Who draws a design for this caller (`artifacts/design-roles.ts`), set by the
+   * artifact tools' registration from the calling session. An `orchestrator`'s
+   * answers end on the line that sends a design to the task's Design agent.
+   * Unset for the phone, which gets no such line.
+   */
+  designRole?: DesignRole;
+  /**
    * What ending this task's work would take away, read fresh. The guard asks it
    * before an agent's call ends another task's work (`running-work-guard.ts`).
    * `ownerProjectId` is the task's board, when it is not this context's.
@@ -348,6 +356,8 @@ export interface CommandResponse {
   data?: unknown;
   error?: string;
   message?: string;
+  /** A picture the agent sees in the answer itself, beside `message` (`callHandler`). */
+  picture?: { base64: string; mimeType: 'image/png' | 'image/jpeg' };
 }
 
 /**

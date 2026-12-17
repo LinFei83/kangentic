@@ -1,6 +1,6 @@
 import type { SessionManager } from './session-manager';
 import type { SubmissionVerifier } from '../../shared/types';
-import { waitForOutputSettle, type OutputSettleResult } from './output-settle';
+import { drawsNothing, waitForOutputSettle, type OutputSettleResult } from './output-settle';
 import { automatedKeysHoldReason, waitForAutomatedKeysClearance, waitUntilAutomatedKeysClear } from './automated-keys-guard';
 import { isSlashCommand } from './slash-command';
 
@@ -16,7 +16,9 @@ import { isSlashCommand } from './slash-command';
  *   2. chunked writeRaw of `\e[200~payload\e[201~` (1KB chunks with
  *      setImmediate yields - keeps ConPTY's child-side reads atomic)
  *   3. wait for output-settle (data + 250ms idle, capped per-byte,
- *      floored at MIN_GAP_MS for React's commit cycle)
+ *      floored at MIN_GAP_MS for React's commit cycle). For a long paste to
+ *      an agent that declares how it shows one (`longPasteShownAs`), the
+ *      data is that text, and the cap doubles
  *   4. queue write of `\r` + drain (queue path matches what real user
  *      keystrokes take; writeRaw misroutes Enter on Claude Code)
  *   5. wait for submission evidence. The optional `SubmissionVerifier`
@@ -96,6 +98,12 @@ export interface PasteOptions {
    * Enter submits the packets alone.
    */
   leadingPackets?: readonly string[];
+  /**
+   * Called once the first Enter is in the agent's input, before the wait for proof it
+   * submitted, which can run for seconds. A caller that times the agent's work against
+   * the paste (`artifact-answer-turns.ts`) needs this moment, not the resolve.
+   */
+  onEntered?: () => void;
 }
 
 /** What `paste` takes: the options that apply to a paste with no Enter. */
@@ -157,7 +165,7 @@ const HELD_STAGE_LABELS: Record<PasteHeldStage, string> = {
 };
 
 export class PasteSubmitError extends Error {
-  /** `held`: an automated paste the session could not take (see `PasteOptions.automated`). */
+  /** `held`: the session could not take the keys. An automated paste waits for it first (`PasteOptions.automated`); a person's is held only by an exit after the paste. */
   readonly code: 'aborted' | 'timeout' | 'no-submission-evidence' | 'held';
   /** Set on a `no-submission-evidence` throw. */
   readonly facts?: PasteFailureFacts;
@@ -229,6 +237,9 @@ export function userFacingDetailOf(error: unknown): string | undefined {
   return error instanceof PasteSubmitError ? pasteFailureDetail(error) : undefined;
 }
 
+/** The `heldReason` of a paste its session's exit stopped. */
+export const SESSION_EXITED_REASON = 'the session exited';
+
 const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
 /** TUI broadcasts these sequences to enable/disable bracketed-paste mode.
@@ -263,10 +274,10 @@ export const EVIDENCE_FIRST_WAIT_MS = 3000;
 /** Shorter retry window: if the first \r got swallowed, the second one
  *  should be processed faster (no paste-commit race). */
 export const EVIDENCE_RETRY_WAIT_MS = 2000;
-/* Worst-case end-to-end budget = MIN_GAP_MS + capMs + EVIDENCE_FIRST_WAIT_MS
+/* Worst-case end-to-end budget = MIN_GAP_MS + settleLimitMs + EVIDENCE_FIRST_WAIT_MS
  * + EVIDENCE_RETRY_WAIT_MS ~= 7s for a small payload, more for large pastes
- * (capMs scales with packet length). `timeoutMs` defaults to the larger of
- * DEFAULT_PASTE_TIMEOUT_MS and capMs + PASTE_TIMEOUT_MARGIN_MS, which keeps it
+ * (the settle scales with packet length). `timeoutMs` defaults to the larger of
+ * DEFAULT_PASTE_TIMEOUT_MS and settleLimitMs + PASTE_TIMEOUT_MARGIN_MS, which keeps it
  * comfortably above this sum. */
 const DEFAULT_PASTE_TIMEOUT_MS = 15000;
 const PASTE_TIMEOUT_MARGIN_MS = 8000;
@@ -274,6 +285,11 @@ const PASTE_TIMEOUT_MARGIN_MS = 8000;
 /** The longest the settle waits for a packet's output, which scales with its length. */
 function settleCapMs(packetLength: number): number {
   return Math.max(SETTLE_CAP_MIN_MS, Math.round(packetLength * SETTLE_CAP_PER_BYTE_MS) + SETTLE_CAP_MIN_MS);
+}
+
+/** The longest the settle waits for the text an agent shows for a long paste (`longPasteShownAs`). */
+function settleLimitMs(packetLength: number): number {
+  return 2 * settleCapMs(packetLength);
 }
 
 /** Strip CR and other C0 controls that would corrupt paste; keep \t and \n. */
@@ -365,11 +381,13 @@ function waitForPasteSettle(
   sessionId: string,
   packetLength: number,
   signal: AbortSignal,
+  shownAs?: RegExp,
 ): Promise<SettleResult> {
   return waitForOutputSettle(sessionManager, sessionId, {
     event: 'data-tap',
     idleMs: OUTPUT_SETTLE_IDLE_MS,
-    capMs: settleCapMs(packetLength),
+    capMs: shownAs ? settleLimitMs(packetLength) : settleCapMs(packetLength),
+    until: shownAs,
     floorMs: MIN_GAP_MS,
     signal,
     abortError: (stage) => {
@@ -382,8 +400,8 @@ function waitForPasteSettle(
 
 /** `first-window-data`: neither window saw a turn start or proof, but the first
  *  window saw output past the floor, so the retry Enter was a no-op after a
- *  submit whose hook never came. */
-type EvidenceResult = 'verifier' | 'activity' | 'data' | 'first-window-data' | 'timeout';
+ *  submit whose hook never came. `exited`: the session ended with no proof. */
+type EvidenceResult = 'verifier' | 'activity' | 'data' | 'first-window-data' | 'exited' | 'timeout';
 
 /**
  * Cursor-blip floor for the post-`\r` data path. After the carriage return
@@ -408,7 +426,8 @@ export const POST_ENTER_DATA_FLOOR_BYTES = 50;
  *   3. Post-`\r` data bytes crossing POST_ENTER_DATA_FLOOR_BYTES. Disabled
  *      via `allowAnyDataFallback: false` for tests that want isolated paths.
  *
- * Resolves `'timeout'` instead of rejecting so the caller can retry.
+ * Resolves `'timeout'` instead of rejecting so the caller can retry, and
+ * `'exited'` as soon as the session ends, since no proof can follow.
  *
  * Fresh-window: `tWriteEnter` is captured by the caller right before
  * the `\r` write. Bytes received before that timestamp do not count
@@ -437,6 +456,7 @@ function waitForSubmissionEvidence(
     const cleanup = (): void => {
       sessionManager.off('data-tap', onData);
       sessionManager.off('activity', onActivity);
+      sessionManager.off('exit', onExit);
       signal.removeEventListener('abort', onAbort);
       clearTimeout(timer);
     };
@@ -456,6 +476,8 @@ function waitForSubmissionEvidence(
       // is a wider change.
       if (Date.now() < tWriteEnter) return;
       const chunk = args[1];
+      // An empty repaint says the agent is alive, not that it took the Enter.
+      if (drawsNothing(chunk)) return;
       if (typeof chunk === 'string') {
         postWriteBytes += chunk.length;
         if (postEnterOutput) postEnterOutput.bytes = postWriteBytes;
@@ -474,6 +496,10 @@ function waitForSubmissionEvidence(
       if (activity === 'thinking') finish('activity');
     };
 
+    const onExit = (...args: unknown[]): void => {
+      if (args[0] === sessionId) finish('exited');
+    };
+
     const onAbort = (): void => {
       if (resolved) return;
       resolved = true;
@@ -483,6 +509,7 @@ function waitForSubmissionEvidence(
 
     sessionManager.on('data-tap', onData);
     sessionManager.on('activity', onActivity);
+    sessionManager.on('exit', onExit);
     signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => finish('timeout'), timeoutMs);
 
@@ -518,11 +545,17 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
         bracketed,
       );
       const packet = packets.join('');
-      // Past about 20 KB the settle cap alone reaches the 15 s default.
-      const totalTimeoutMs = options.timeoutMs ?? Math.max(DEFAULT_PASTE_TIMEOUT_MS, settleCapMs(packet.length) + PASTE_TIMEOUT_MARGIN_MS);
+      // Past about 5 KB the settle's bound and the margin pass the 15 s default.
+      const totalTimeoutMs = options.timeoutMs ?? Math.max(DEFAULT_PASTE_TIMEOUT_MS, settleLimitMs(packet.length) + PASTE_TIMEOUT_MARGIN_MS);
       const source = options.source ?? 'unknown';
       const verifier = options.verifier;
       const allowAnyDataFallback = options.allowAnyDataFallback ?? true;
+
+      const heldBefore = (stage: PasteHeldStage, reason: string): PasteSubmitError => new PasteSubmitError(
+        'held',
+        `paste-engine: ${source} held before ${HELD_STAGE_LABELS[stage]}: ${reason}`,
+        { heldReason: reason, heldStage: stage },
+      );
 
       /**
        * Wait until the session may take this automated paste's keys, then
@@ -543,13 +576,9 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
             ...(stage === 'writing' ? { beforeWrite: true as const } : {}),
           });
         }
-        const reason = cleared === 'exited'
-          ? 'the session exited'
-          : (automatedKeysHoldReason(sessionManager, sessionId) ?? 'the session could not take keys in time');
-        throw new PasteSubmitError('held', `paste-engine: ${source} held before ${HELD_STAGE_LABELS[stage]}: ${reason}`, {
-          heldReason: reason,
-          heldStage: stage,
-        });
+        throw heldBefore(stage, cleared === 'exited'
+          ? SESSION_EXITED_REASON
+          : (automatedKeysHoldReason(sessionManager, sessionId) ?? 'the session could not take keys in time'));
       };
       await awaitClearance('writing', options.signal, options.clearanceTimeoutMs ?? null);
 
@@ -580,10 +609,17 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
         if (offIdx > onIdx) pasteModeOff = true;
         else if (onIdx > offIdx) pasteModeOff = false;
       };
+      // An exit can land between two waits, and an agent turns paste mode off as
+      // it exits, which would read as an open prompt.
+      let sessionExited = false;
+      const monitorExit = (...args: unknown[]): void => {
+        if (args[0] === sessionId) sessionExited = true;
+      };
       // The pty host forwards this session's raw output for the whole call:
       // the paste-mode monitor, the settle and the evidence wait all read it.
       const releaseTap = sessionManager.subscribeDataTap(sessionId);
       sessionManager.on('data-tap', monitorPasteMode);
+      sessionManager.on('exit', monitorExit);
 
       try {
         await sessionManager.drain(sessionId);
@@ -594,8 +630,9 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
         const writeMs = Date.now() - writeStart;
 
         const settleStart = Date.now();
-        const settle = await waitForPasteSettle(sessionManager, sessionId, packet.length, linkedSignal);
+        const settle = await waitForPasteSettle(sessionManager, sessionId, packet.length, linkedSignal, sessionManager.pasteShownAs(sessionId, safeText.length));
         const settleMs = Date.now() - settleStart;
+        if (sessionExited) throw heldBefore('enter', SESSION_EXITED_REASON);
 
         // Send \r through the queue (not writeRaw). The queue's setImmediate-
         // paced drain ships \r in a distinct event-loop tick, which matches
@@ -605,9 +642,11 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
         // sees stale state). Routing through the queue + draining gives
         // ConPTY a clean separation between the close marker and \r.
         await awaitClearance('enter', linkedSignal, totalTimeoutMs);
+        if (sessionExited) throw heldBefore('enter', SESSION_EXITED_REASON);
         const tWriteEnter = Date.now();
         sessionManager.write(sessionId, '\r');
         await sessionManager.drain(sessionId);
+        options.onEntered?.();
 
         // Wait for proof the agent moved. If the first \r got swallowed
         // (TUI in a transition state, autocomplete, etc.), retry once -
@@ -631,7 +670,7 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
           && (isSlashCommand(safeText) || !sessionManager.expectsTurnAfterSubmit(sessionId));
         const firstWindowOutput = { bytes: 0 };
         const retryWindowOutput = { bytes: 0 };
-        let evidenceResult = await waitForSubmissionEvidence(
+        let evidenceResult: EvidenceResult = sessionExited ? 'exited' : await waitForSubmissionEvidence(
           sessionManager, sessionId, EVIDENCE_FIRST_WAIT_MS, linkedSignal,
           verifier, tWriteEnter, firstWindowTakesData, firstWindowOutput,
         );
@@ -655,6 +694,7 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
             );
           }
           await awaitClearance('retry-enter', linkedSignal, totalTimeoutMs);
+          if (sessionExited) throw heldBefore('retry-enter', SESSION_EXITED_REASON);
           retried = true;
           const tRetryEnter = Date.now();
           sessionManager.write(sessionId, '\r');
@@ -669,13 +709,16 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
           // the retry's no-op Enter nothing to show. A repaint still got its
           // retry Enter, which is what the first window waited for.
           if (
-            evidenceResult === 'timeout'
+            (evidenceResult === 'timeout' || evidenceResult === 'exited')
             && allowAnyDataFallback
             && firstWindowOutput.bytes >= POST_ENTER_DATA_FLOOR_BYTES
           ) {
             evidenceResult = 'first-window-data';
           }
         }
+        // An exit in the first window stops here before any retry, so nothing more
+        // was pressed. Output before it is no proof of a submit: an agent prints as it exits.
+        if (evidenceResult === 'exited') throw heldBefore('retry-enter', SESSION_EXITED_REASON);
         const evidenceMs = Date.now() - evidenceStart;
 
         if (evidenceResult === 'timeout') {
@@ -704,6 +747,7 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
         throw caughtError;
       } finally {
         sessionManager.off('data-tap', monitorPasteMode);
+        sessionManager.off('exit', monitorExit);
         releaseTap();
         clearTimeout(timeoutTimer);
         disposeLink();
@@ -715,7 +759,7 @@ export function createPasteEngine(sessionManager: SessionManager): PasteEngine {
       const start = Date.now();
       const packets = wirePackets(rawPackets, options.bracketed ?? true);
       const totalLength = packets.reduce((total, packet) => total + packet.length, 0);
-      const totalTimeoutMs = options.timeoutMs ?? Math.max(DEFAULT_PASTE_TIMEOUT_MS, settleCapMs(totalLength) + PASTE_TIMEOUT_MARGIN_MS);
+      const totalTimeoutMs = options.timeoutMs ?? Math.max(DEFAULT_PASTE_TIMEOUT_MS, settleLimitMs(totalLength) + PASTE_TIMEOUT_MARGIN_MS);
       const source = options.source ?? 'unknown';
       const timeoutController = new AbortController();
       const timeoutTimer = setTimeout(() => timeoutController.abort(), totalTimeoutMs);

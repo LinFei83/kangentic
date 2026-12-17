@@ -4,6 +4,7 @@ import { mergeToolBreakdowns, type ToolCallTotals } from '../../usage-stats/tool
 import { HELD_PAUSE_SOURCES } from '../../transition-engine/held-pause';
 import { serializeOwedMessages, type OwedMessage } from '../../transition-engine/owed-messages';
 import { writeTransaction } from '../transaction';
+import { tableExists } from '../table-exists';
 
 /**
  * Fields accepted by insert(). Caller must provide `id` (the PTY session ID)
@@ -20,7 +21,7 @@ import { writeTransaction } from '../transaction';
  * fillTranscriptPath the SessionStart hook's.
  */
 type SessionInsertInput = Omit<SessionRecord,
-  'total_cost_usd' | 'total_input_tokens' | 'total_output_tokens' | 'model_id' | 'model_display_name' | 'used_percentage' | 'applied_model' | 'applied_effort' | 'total_duration_ms' | 'tool_call_count' | 'lines_added' | 'lines_removed' | 'files_changed' | 'tool_breakdown' | 'compaction_count' | 'last_pty_cols' | 'last_pty_rows' | 'result_tokens_read_at' | 'transcript_path' | 'cli_target' | 'start_head_sha' | 'launch_failed_at' | 'agent_never_ran_at' | 'prompt_owed_swimlane_id' | 'owed_messages' | 'queued_at' | 'start_blocked_reason' | 'open_turn' | 'carried_owner_turn'
+  'total_cost_usd' | 'total_input_tokens' | 'total_output_tokens' | 'model_id' | 'model_display_name' | 'used_percentage' | 'applied_model' | 'applied_effort' | 'total_duration_ms' | 'tool_call_count' | 'lines_added' | 'lines_removed' | 'files_changed' | 'tool_breakdown' | 'compaction_count' | 'last_pty_cols' | 'last_pty_rows' | 'result_tokens_read_at' | 'transcript_path' | 'cli_target' | 'start_head_sha' | 'launch_failed_at' | 'agent_never_ran_at' | 'conversation_missing_at' | 'prompt_owed_swimlane_id' | 'owed_messages' | 'queued_at' | 'start_blocked_reason' | 'open_turn' | 'carried_owner_turn'
 > & { cli_target?: string | null; start_head_sha?: string | null; transcript_path?: string | null };
 
 /**
@@ -196,6 +197,7 @@ interface SummaryRow {
   task_id: string;
   task_created_at: string;
   total_cost_usd: number;
+  design_agent_cost_usd: number;
   total_duration_ms: number;
   total_tool_calls: number;
   total_compactions: number;
@@ -216,6 +218,7 @@ function toSessionSummary(row: SummaryRow, toolBreakdown: PerToolStat[]): Sessio
   return {
     sessionId: row.agent_session_id ?? row.record_id,
     totalCostUsd: row.total_cost_usd,
+    designAgentCostUsd: row.design_agent_cost_usd,
     totalInputTokens: row.total_input_tokens,
     totalOutputTokens: row.total_output_tokens,
     modelDisplayName: row.model_display_name ?? '',
@@ -302,6 +305,7 @@ export class SessionRepository {
       compaction_count: 0,
       launch_failed_at: null,
       agent_never_ran_at: null,
+      conversation_missing_at: null,
       prompt_owed_swimlane_id: null,
       owed_messages: null,
       queued_at: queuedAt,
@@ -888,6 +892,11 @@ export class SessionRepository {
     this.db.prepare('UPDATE sessions SET launch_failed_at = ? WHERE id = ?').run(new Date().toISOString(), id);
   }
 
+  /** Mark a resume whose conversation is gone, by its CLI's word and its missing transcript (`SessionRecord.conversation_missing_at`). */
+  markConversationMissing(id: string): void {
+    this.db.prepare('UPDATE sessions SET conversation_missing_at = ? WHERE id = ?').run(new Date().toISOString(), id);
+  }
+
   /** Record why this start never reached an agent (`SessionRecord.start_blocked_reason`). */
   setStartBlockedReason(id: string, reason: StartBlockedReason): void {
     this.db.prepare('UPDATE sessions SET start_blocked_reason = ? WHERE id = ?').run(reason, id);
@@ -1137,7 +1146,8 @@ export class SessionRepository {
    */
   private selectSummaryRows(taskId?: string): SummaryRow[] {
     const costedFilter = taskId === undefined ? '' : ' AND task_id = @taskId';
-    const churnFilter = taskId === undefined ? '' : 'WHERE task_id = @taskId';
+    const taskWhere = taskId === undefined ? '' : 'WHERE task_id = @taskId';
+    const designSource = this.designTotalsSql(taskWhere);
     const statement = this.db.prepare(
       `WITH costed AS (
          SELECT id, task_id, agent_session_id, total_cost_usd, total_input_tokens,
@@ -1145,6 +1155,15 @@ export class SessionRepository {
                 started_at, exited_at, suspended_at, tool_call_count, compaction_count
          FROM sessions
          WHERE total_cost_usd IS NOT NULL${costedFilter}
+       ),
+       design_totals AS (
+         ${designSource}
+       ),
+       -- A task whose only spend is its Design agent still gets a summary.
+       summary_tasks AS (
+         SELECT task_id FROM costed
+         UNION
+         SELECT task_id FROM design_totals
        ),
        lineage_totals AS (
          SELECT task_id,
@@ -1174,7 +1193,7 @@ export class SessionRepository {
                 COALESCE(SUM(lines_removed), 0) AS total_lines_removed,
                 MAX(COALESCE(files_changed, 0)) AS max_files_changed
          FROM sessions
-         ${churnFilter}
+         ${taskWhere}
          GROUP BY task_id
        ),
        lineage_tokens AS (
@@ -1203,31 +1222,61 @@ export class SessionRepository {
          FROM costed
        )
        SELECT
-         counters.task_id,
+         summary_tasks.task_id,
          t.created_at AS task_created_at,
-         lineage_totals.total_cost_usd,
-         lineage_totals.total_duration_ms,
-         counters.total_tool_calls,
-         counters.total_compactions,
+         COALESCE(lineage_totals.total_cost_usd, 0) + COALESCE(design_totals.design_cost_usd, 0) AS total_cost_usd,
+         COALESCE(design_totals.design_cost_usd, 0) AS design_agent_cost_usd,
+         COALESCE(lineage_totals.total_duration_ms, 0) AS total_duration_ms,
+         COALESCE(counters.total_tool_calls, 0) AS total_tool_calls,
+         COALESCE(counters.total_compactions, 0) AS total_compactions,
          COALESCE(churn.total_lines_added, 0) AS total_lines_added,
          COALESCE(churn.total_lines_removed, 0) AS total_lines_removed,
          COALESCE(churn.max_files_changed, 0) AS max_files_changed,
-         counters.earliest_started_at,
+         COALESCE(counters.earliest_started_at, design_totals.design_started_at) AS earliest_started_at,
          counters.latest_ended_at,
          COALESCE(lineage_tokens.total_input_tokens, 0) AS total_input_tokens,
          COALESCE(lineage_tokens.total_output_tokens, 0) AS total_output_tokens,
          latest.agent_session_id,
-         latest.record_id,
+         COALESCE(latest.record_id, design_totals.design_session_id) AS record_id,
          latest.model_display_name,
          latest.exit_code
-       FROM counters
-       JOIN lineage_totals ON lineage_totals.task_id = counters.task_id
-       LEFT JOIN lineage_tokens ON lineage_tokens.task_id = counters.task_id
-       JOIN latest ON latest.task_id = counters.task_id AND latest.rn = 1
-       JOIN tasks t ON t.id = counters.task_id
-       LEFT JOIN churn ON churn.task_id = counters.task_id`
+       FROM summary_tasks
+       JOIN tasks t ON t.id = summary_tasks.task_id
+       LEFT JOIN counters ON counters.task_id = summary_tasks.task_id
+       LEFT JOIN lineage_totals ON lineage_totals.task_id = summary_tasks.task_id
+       LEFT JOIN lineage_tokens ON lineage_tokens.task_id = summary_tasks.task_id
+       LEFT JOIN latest ON latest.task_id = summary_tasks.task_id AND latest.rn = 1
+       LEFT JOIN design_totals ON design_totals.task_id = summary_tasks.task_id
+       LEFT JOIN churn ON churn.task_id = summary_tasks.task_id`
     );
     return (taskId === undefined ? statement.all() : statement.all({ taskId })) as SummaryRow[];
+  }
+
+  /**
+   * The summary's `design_totals` source (#1453): each task's Design agent
+   * spend. Its readings are cumulative per conversation, so each conversation's
+   * highest reading, summed per task. The retrieval worker opens a database
+   * without migrating it, so an older file has no table, and this source then
+   * yields no rows and no Design cost.
+   */
+  private designTotalsSql(taskWhere: string): string {
+    if (!tableExists(this.db, 'design_agent_usage')) {
+      return 'SELECT NULL AS task_id, 0 AS design_cost_usd, NULL AS design_started_at, NULL AS design_session_id WHERE 0';
+    }
+    return `SELECT task_id,
+                COALESCE(SUM(lineage_cost_usd), 0) AS design_cost_usd,
+                MIN(lineage_started_at) AS design_started_at,
+                MAX(lineage_session_id) AS design_session_id
+         FROM (
+           SELECT task_id,
+                  MAX(cumulative_cost_usd) AS lineage_cost_usd,
+                  MIN(session_started_at) AS lineage_started_at,
+                  MAX(session_id) AS lineage_session_id
+           FROM design_agent_usage
+           ${taskWhere}
+           GROUP BY task_id, COALESCE(conversation_id, session_id)
+         )
+         GROUP BY task_id`;
   }
 
   /**

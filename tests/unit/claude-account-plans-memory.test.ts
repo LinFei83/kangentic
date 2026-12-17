@@ -9,11 +9,13 @@
  * memory split across accounts.
  */
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_ACCOUNT_SUPPORT } from '../../src/main/agent/adapters/claude/accounts';
 import { carryClaudePlanFiles, readTranscriptSlug } from '../../src/main/agent/adapters/claude/plan-carry';
+import { carryClaudeTranscript } from '../../src/main/agent/adapters/claude/transcript-carry';
 import { accountAutoMemoryDirectory, claudeMemoryProjectFolder } from '../../src/main/agent/adapters/claude/auto-memory-folder';
 import { claudeProjectSlug } from '../../src/main/agent/adapters/claude/transcript-parser';
 import { claudeHomeDir } from '../../src/main/agent/adapters/claude/claude-json-lock';
@@ -110,6 +112,20 @@ describe('carryClaudePlanFiles', () => {
     write(path.join(accountThree, 'plans', 'calm-river.md'), 'revised on the account', 3_000);
     await carryInto(defaultHome);
     expect(fs.readFileSync(path.join(defaultHome, 'plans', 'calm-river.md'), 'utf8')).toBe('from account');
+  });
+
+  it('never opens the transcript on a single login, so every resume does not read a big file for nothing', async () => {
+    writeTranscript('calm-river');
+    const open = vi.spyOn(fs.promises, 'open');
+    const carryWith = (homes: string[]): Promise<void> => carryClaudePlanFiles({ agentSessionId: SESSION_ID, cwd, defaultHome, toHome: defaultHome, homes });
+
+    await carryWith([defaultHome]);
+    expect(open).not.toHaveBeenCalled();
+
+    // Control: with another home to carry from, the same transcript is read for its slug.
+    await carryWith([defaultHome, accountTwo]);
+    expect(open).toHaveBeenCalled();
+    open.mockRestore();
   });
 
   it('copies nothing for a conversation with no transcript or no slug', async () => {
@@ -220,6 +236,105 @@ describe('carryClaudePlanFiles', () => {
     write(path.join(accountThree, 'plans', 'calm-river.md'), 'plan', 2_000);
     await carryClaudePlanFiles({ agentSessionId: '../escape', cwd, defaultHome, toHome: accountTwo, homes: [defaultHome, accountTwo, accountThree] });
     expect(fs.existsSync(path.join(accountTwo, 'plans'))).toBe(false);
+  });
+});
+
+/**
+ * GitHub #1269: the default home is an inherited `CLAUDE_CONFIG_DIR`, and the conversation was
+ * written in `~/.claude` before it was set. Claude answers "No conversation found" until the
+ * transcript is in the home it runs in (`--carry-transcript` in the probe).
+ */
+describe('carryClaudeTranscript', () => {
+  const BODY = '{"type":"user"}\n';
+  let builtinHome: string;
+
+  const transcriptIn = (home: string, folder = claudeProjectSlug(cwd)): string => path.join(home, 'projects', folder, `${SESSION_ID}.jsonl`);
+  const carry = (agentSessionId = SESSION_ID): Promise<void> => carryClaudeTranscript(
+    { agentSessionId, cwd, defaultHome, toHome: accountTwo, homes: [defaultHome, accountTwo] }, builtinHome,
+  );
+
+  beforeEach(() => {
+    builtinHome = path.join(root, 'builtin');
+  });
+
+  it('copies the conversation and its own folder under the same project folder, and leaves the source', async () => {
+    write(transcriptIn(builtinHome, '-before-a-move'), BODY);
+    write(path.join(builtinHome, 'projects', '-before-a-move', SESSION_ID, 'subagents', 'agent-1.jsonl'), 'subagent');
+
+    await carry();
+
+    expect(fs.readFileSync(transcriptIn(defaultHome, '-before-a-move'), 'utf8')).toBe(BODY);
+    expect(fs.readFileSync(path.join(defaultHome, 'projects', '-before-a-move', SESSION_ID, 'subagents', 'agent-1.jsonl'), 'utf8')).toBe('subagent');
+    expect(fs.readFileSync(transcriptIn(builtinHome, '-before-a-move'), 'utf8')).toBe(BODY);
+    expect(fs.readdirSync(path.join(defaultHome, 'projects', '-before-a-move')).sort()).toEqual([SESSION_ID, `${SESSION_ID}.jsonl`].sort());
+  });
+
+  it('never touches a conversation the running home already holds, wherever it holds it', async () => {
+    write(transcriptIn(builtinHome), 'older');
+    write(transcriptIn(defaultHome, '-another-folder'), BODY);
+
+    await carry();
+
+    expect(fs.readFileSync(transcriptIn(defaultHome, '-another-folder'), 'utf8')).toBe(BODY);
+    expect(fs.existsSync(transcriptIn(defaultHome))).toBe(false);
+  });
+
+  it('leaves no partial transcript when the copy fails', async () => {
+    write(transcriptIn(builtinHome), BODY);
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('stubbed by the test'));
+
+    await expect(carry()).rejects.toThrow('stubbed by the test');
+    rename.mockRestore();
+
+    expect(fs.readdirSync(path.dirname(transcriptIn(defaultHome)))).toEqual([]);
+  });
+
+  it('still copies the conversation when Windows holds the new file once, so a resume does not fail on a scanner', async () => {
+    write(transcriptIn(builtinHome), BODY);
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error('EPERM: stubbed by the test'), { code: 'EPERM' }));
+
+    await carry();
+
+    expect(rename).toHaveBeenCalledTimes(2);
+    rename.mockRestore();
+    expect(fs.readFileSync(transcriptIn(defaultHome), 'utf8')).toBe(BODY);
+    expect(fs.readdirSync(path.dirname(transcriptIn(defaultHome)))).toEqual([`${SESSION_ID}.jsonl`]);
+  });
+
+  it('throws the copy\'s own error, not the cleanup\'s, when the partial file cannot be removed either', async () => {
+    write(transcriptIn(builtinHome), BODY);
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error('EXDEV: stubbed by the test'), { code: 'EXDEV' }));
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(new Error('cleanup stubbed by the test'));
+
+    await expect(carry()).rejects.toThrow('EXDEV: stubbed by the test');
+
+    rename.mockRestore();
+    remove.mockRestore();
+  });
+
+  it('does nothing for a conversation in neither home or a path-like id', async () => {
+    await carry();
+    write(path.join(builtinHome, 'escape.jsonl'), BODY);
+    await carry('../../escape');
+    expect(fs.existsSync(path.join(defaultHome, 'projects'))).toBe(false);
+  });
+
+  it('is what Claude runs on a resume, ahead of the plan carry that reads the slug from it', async () => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    syncBuiltinESMExports();
+    try {
+      builtinHome = path.join(root, '.claude');
+      write(transcriptIn(builtinHome), `${JSON.stringify({ type: 'user', sessionId: SESSION_ID, slug: 'carried-plan' })}\n`);
+      write(path.join(defaultHome, 'plans', 'carried-plan.md'), 'the plan');
+
+      await CLAUDE_ACCOUNT_SUPPORT.carryConversation?.({ agentSessionId: SESSION_ID, cwd, defaultHome, toHome: accountTwo, homes: [defaultHome, accountTwo] });
+
+      expect(fs.existsSync(transcriptIn(defaultHome))).toBe(true);
+      expect(fs.readFileSync(path.join(accountTwo, 'plans', 'carried-plan.md'), 'utf8')).toBe('the plan');
+    } finally {
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    }
   });
 });
 

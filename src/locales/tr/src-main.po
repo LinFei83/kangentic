@@ -62,6 +62,12 @@ msgstr "{configPath}, Kangentic uygulamasının sunucusunu ekleyebileceği bir J
 msgid "{count, plural, one {# agent needs you} other {# agents need you}}"
 msgstr "{count, plural, one {# ajan sizi bekliyor} other {# ajan sizi bekliyor}}"
 
+#. editButton is the label of the Edit button in the Artifacts view, already translated.
+#: src/main/artifacts/local/artifact-originals.ts
+#, fuzzy
+msgid "{editButton} asks the agent to rebuild it from Figma."
+msgstr "{editButton}, aracıdan bunu Figma'dan yeniden oluşturmasını ister."
+
 #: src/main/notifications/custom-sound.ts
 #, fuzzy
 msgid "{fileName} is {megabytes} MB, over the 2 MB limit"
@@ -72,6 +78,16 @@ msgstr "{fileName} dosyası {megabytes} MB, 2 MB sınırını aşıyor"
 msgid "{fileName} is not a wav, mp3, ogg or m4a file"
 msgstr "{fileName} bir wav, mp3, ogg veya m4a dosyası değil"
 
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "{leftOut, plural, one {# more board} other {# more boards}}"
+msgstr "{leftOut, plural, one {# pano daha} other {# pano daha}}"
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "{leftOut, plural, one {This canvas has # more board than a copy can hold.} other {This canvas has # more boards than a copy can hold.}}"
+msgstr "{leftOut, plural, one {Bu tuvalde, bir kopyanın alabileceğinden # fazla pano var.} other {Bu tuvalde, bir kopyanın alabileceğinden # fazla pano var.}}"
+
 #: src/main/notifications/desktop-notifier.ts
 #, fuzzy
 msgid "{place}. Stalled: {reason}"
@@ -81,6 +97,12 @@ msgstr "{place}. Takıldı: {reason}"
 #, fuzzy
 msgid "{place}. Waiting on you: {reason}"
 msgstr "{place}. Sizi bekliyor: {reason}"
+
+#. playButton is the label of the Play button on the board, already translated.
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "{playButton} opens the canvas on claude.ai."
+msgstr "{playButton}, tuvali claude.ai'de açar."
 
 #: src/main/config/board-config/config-helpers.ts
 #, fuzzy
@@ -510,6 +532,26 @@ msgstr "Droid, Kangentic'e canlı telemetri akışı sağlamaz.\n"
 msgid "Droid needs Node.js to run a workflow. Install it, then restart Kangentic."
 msgstr "Droid'in bir iş akışını çalıştırması için Node.js gerekir. Yükleyin, ardından Kangentic'i yeniden başlatın."
 
+#: src/main/artifacts/local/artifact-originals.ts
+#, fuzzy
+msgid "Edit"
+msgstr "Düzenle"
+
+#: src/main/artifacts/local/page-serializer.ts
+#, fuzzy
+msgid "Embedded content was not copied"
+msgstr "Gömülü içerik kopyalanmadı"
+
+#: src/main/artifacts/local/page-serializer.ts
+#, fuzzy
+msgid "Embedded content was not copied ({host})"
+msgstr "Gömülü içerik kopyalanmadı ({host})"
+
+#: src/main/artifacts/local/artifact-originals.ts
+#, fuzzy
+msgid "Figma file: {address}"
+msgstr "Figma dosyası: {address}"
+
 #: src/main/boards/adapters/obsidian/vault-reader.ts
 #, fuzzy
 msgid "Folder not found: {folder}"
@@ -624,6 +666,11 @@ msgstr "Kangentic gerekli izne sahip değil, bu nedenle yeniden başlatıldığ�
 msgid "Kangentic does not know the agent \"{agentName}\"."
 msgstr "Kangentic, \"{agentName}\" aracısını tanımıyor."
 
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "kangentic.json could not be applied, so the board loaded from the local database. {reason}"
+msgstr "kangentic.json uygulanamadı, bu nedenle pano yerel veritabanından yüklendi. {reason}"
+
 #: src/main/config/board-config-manager.ts
 #, fuzzy
 msgid "kangentic.json could not be read, so board edits are not saved to it until it is fixed. {reason}"
@@ -684,10 +731,20 @@ msgstr "kangentic.json dosyasında yinelenen sütun adı var: \"{columnName}\"."
 msgid "kangentic.json has no columns defined."
 msgstr "kangentic.json dosyasında tanımlı sütun yok."
 
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "kangentic.json has not been read from the host yet."
+msgstr "kangentic.json henüz ana makineden okunmadı."
+
 #: src/main/config/board-config-manager.ts
 #, fuzzy
 msgid "kangentic.json holds automations this build cannot read, so board edits are not saved to it until the file is fixed."
 msgstr "kangentic.json bu sürümün okuyamadığı otomasyonlar içeriyor, bu nedenle dosya düzeltilene kadar pano düzenlemeleri bu dosyaya kaydedilmez."
+
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "kangentic.json is 1 MB or larger, more than Kangentic reads from a host."
+msgstr "kangentic.json 1 MB veya daha büyük; bu, Kangentic'in bir ana makineden okuduğu sınırı aşıyor."
 
 #: src/main/config/board-config/apply-config.ts
 #, fuzzy
@@ -833,6 +890,11 @@ msgstr "Bir kasada değil: {folder}"
 msgid "Not secure - {host}"
 msgstr "Güvenli değil - {host}"
 
+#: src/main/ipc/handlers/search.ts
+#, fuzzy
+msgid "Nothing in the indexed conversations matched that question, so there is nothing to answer from."
+msgstr "Dizine eklenen konuşmalarda bu soruyla eşleşen bir şey bulunamadı, bu nedenle yanıt için dayanak yok."
+
 #: src/main/index.ts
 #, fuzzy
 msgid "OK"
@@ -847,6 +909,11 @@ msgstr "Ollama, Kangentic'e canlı telemetri bildirmiyor."
 #, fuzzy
 msgid "Open in default browser"
 msgstr "Varsayılan tarayıcıda aç"
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "Other pages"
+msgstr "Diğer sayfalar"
 
 #: src/main/agent/adapters/warp/warp-adapter.ts
 #, fuzzy
@@ -912,6 +979,11 @@ msgstr "Kişisel erişim belirteci boş olamaz."
 #, fuzzy
 msgid "planExitTarget references unknown column \"{columnName}\". Cleared."
 msgstr "planExitTarget bilinmeyen bir sütuna başvuruyor: \"{columnName}\". Temizlendi."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "Play"
+msgstr "Oynat"
 
 #: src/main/db/global-db-dialog.ts
 #, fuzzy
@@ -1023,11 +1095,6 @@ msgstr "Terminaller yeniden başlatıldı"
 msgid "That does not look like an Asana Personal Access Token. Copy the full token from app.asana.com/0/my-apps."
 msgstr "Bu, bir Asana kişisel erişim belirtecine benzemiyor. Belirtecin tamamını app.asana.com/0/my-apps adresinden kopyalayın."
 
-#: src/main/remote/host-status.ts
-#, fuzzy
-msgid "The connection has not come up."
-msgstr "Bağlantı kurulamadı."
-
 #: src/main/config/write-failure-notice.ts
 #, fuzzy
 msgid "The disk is full, so it may be lost on restart."
@@ -1052,6 +1119,21 @@ msgstr "Dosya kullanımda veya salt okunur, bu nedenle yeniden başlatıldığı
 #, fuzzy
 msgid "The file is not a JSON object."
 msgstr "Dosya bir JSON nesnesi değil."
+
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "The host is not connected."
+msgstr "Ana makine bağlı değil."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "The list of this canvas's boards could not be read, so a board on another of its pages is not here."
+msgstr "Bu tuvalin pano listesi okunamadı, bu nedenle tuvalin başka bir sayfasındaki panolar burada yer almıyor."
+
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "The log has the details."
+msgstr "Ayrıntılar günlükte."
 
 #: src/main/agent/adapters/kilo/remote-client.ts
 #, fuzzy
@@ -1111,6 +1193,21 @@ msgid "This Antigravity session has not reported live telemetry to Kangentic.\n"
 msgstr "Bu Antigravity oturumu Kangentic'e canlı telemetri bildirmedi.\n"
 "Eski agy sürümleri bunu yapamaz; etkin model ve efor\n"
 "agy TUI'sinin alt bilgisinde gösterilir."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "This board could not be copied. claude.ai did not show it in time."
+msgstr "Bu pano kopyalanamadı. claude.ai panoyu zamanında göstermedi."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "This board could not be copied. It is larger than 25 MB."
+msgstr "Bu pano kopyalanamadı. Boyutu 25 MB'den büyük."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+#, fuzzy
+msgid "This board could not be copied. The boards before it fill the 80 MB a copy may hold."
+msgstr "Bu pano kopyalanamadı. Önceki panolar, bir kopyanın alabileceği 80 MB'yi dolduruyor."
 
 #: src/main/boards/adapters/trello/ipc-handlers.ts
 #: src/main/boards/adapters/trello/oauth.ts
@@ -1196,6 +1293,16 @@ msgstr "Bilinmeyen site"
 #, fuzzy
 msgid "Unsupported source: {source}"
 msgstr "Desteklenmeyen kaynak: {source}"
+
+#: src/main/ipc/handlers/search.ts
+#, fuzzy
+msgid "Untitled conversation"
+msgstr "Adsız konuşma"
+
+#: src/main/remote/remote-board-config.ts
+#, fuzzy
+msgid "Writing kangentic.json to the host failed. The log has the details."
+msgstr "kangentic.json ana makineye yazılamadı. Ayrıntılar günlükte."
 
 #: src/main/boards/adapters/bitbucket/oauth.ts
 #, fuzzy

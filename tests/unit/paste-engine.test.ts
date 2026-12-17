@@ -94,6 +94,13 @@ class MockSessionManager extends EventEmitter {
     return this.turnExpected;
   }
 
+  /** The text the agent shows for a long paste (`SessionManager.pasteShownAs`). */
+  shownAs: RegExp | undefined = undefined;
+
+  pasteShownAs(_sessionId: string, _characters: number): RegExp | undefined {
+    return this.shownAs;
+  }
+
   /** The blocker cleared: the tool call ended, as its hook event says. */
   clearBlocker(sessionId: string): void {
     this.blocker = null;
@@ -400,6 +407,111 @@ describe('PasteEngine.pasteAndSubmit', () => {
     await expect(promise).resolves.toBeUndefined();
   });
 
+  // Codex on Windows reads a paste as keys, about half a millisecond each, and shows none of it
+  // until it has them all. An Enter sent meanwhile joined the text, so the message sat unsent in
+  // its prompt while the sender was told it went.
+  describe('an agent that is slow to read a paste in', () => {
+    const EMPTY_FRAME = '\x1b[?2026h\x1b[?2026l';
+
+    /** Let `durationMs` pass with an empty frame every 100 ms. */
+    async function emptyFrames(durationMs: number): Promise<void> {
+      for (let elapsed = 0; elapsed < durationMs; elapsed += 100) {
+        mockSessionManager.emitData('s1', EMPTY_FRAME + EMPTY_FRAME);
+        vi.advanceTimersByTime(100);
+        await tick();
+      }
+    }
+
+    async function pasteLongText(): Promise<Promise<void>> {
+      mockSessionManager.shownAs = /\[PastedContent\d+chars\]/;
+      const promise = engine.pasteAndSubmit('s1', 'x'.repeat(1_000));
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      // Its first key erases the prompt's hint line, which is not the paste showing.
+      mockSessionManager.emitData('s1', '\x1b[30;3H   \x1b[26;3H?');
+      return promise;
+    }
+
+    it('presses Enter once the text it shows for a long paste is there, and no sooner', async () => {
+      const sent = pasteLongText();
+      await tick();
+      await emptyFrames(2_500);
+      expect(mockSessionManager.writeCalls).toHaveLength(0);
+
+      // ConPTY can write a blank as a cursor move, and split the text between chunks.
+      mockSessionManager.emitData('s1', '\x1b[38;5;6m[Pasted\x1b[1CContent 10');
+      mockSessionManager.emitData('s1', '00 chars]');
+      vi.advanceTimersByTime(250);
+      await tick();
+      expect(mockSessionManager.writeCalls).toEqual([{ id: 's1', data: '\r' }]);
+
+      await reachEvidenceWait();
+      await emitEvidence();
+      await expect(sent).resolves.toBeUndefined();
+    });
+
+    it('finds that text when an escape inside it is split between chunks', async () => {
+      const sent = pasteLongText();
+      await tick();
+      await emptyFrames(100);
+      mockSessionManager.emitData('s1', '[Pasted\x1b[38;5');
+      mockSessionManager.emitData('s1', ';6m Content 1000 chars]');
+      // Past the gap every paste keeps before its Enter, and short of the cap.
+      vi.advanceTimersByTime(1_000);
+      await tick();
+      expect(mockSessionManager.writeCalls).toEqual([{ id: 's1', data: '\r' }]);
+
+      await reachEvidenceWait();
+      await emitEvidence();
+      await expect(sent).resolves.toBeUndefined();
+    });
+
+    it('stops at once, with no Enter, when the session exits before that text shows', async () => {
+      const sent = pasteLongText();
+      const failure = expect(sent).rejects.toMatchObject({ code: 'held', heldReason: 'the session exited', heldStage: 'enter' });
+      await tick();
+      await emptyFrames(100);
+      mockSessionManager.emit('exit', 's2-different', 0);
+      await tick();
+      mockSessionManager.emit('exit', 's1', 0);
+      await tick();
+      // No timer runs after the exit, so nothing waited for the cap.
+      await failure;
+      expect(mockSessionManager.writeCalls).toHaveLength(0);
+      expect(mockSessionManager.listenerCount('exit')).toBe(0);
+    });
+
+    it('presses Enter at a longer cap when that text never shows', async () => {
+      const sent = pasteLongText();
+      await tick();
+      await emptyFrames(3_500);
+      expect(mockSessionManager.writeCalls).toEqual([{ id: 's1', data: '\r' }]);
+
+      await reachEvidenceWait();
+      await emitEvidence();
+      await expect(sent).resolves.toBeUndefined();
+    });
+
+    it('does not take empty frames for a submit, and presses Enter again', async () => {
+      const promise = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000 });
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      mockSessionManager.emitData('s1', 'hello');
+      vi.advanceTimersByTime(1_000);
+      await tick();
+      await reachEvidenceWait();
+
+      await emptyFrames(3_000);
+      expect(mockSessionManager.writeCalls).toHaveLength(2);
+
+      await reachEvidenceWait();
+      await emitEvidence();
+      await expect(promise).resolves.toBeUndefined();
+    });
+  });
+
   it('ignores data events for other sessions', async () => {
     const promise = engine.pasteAndSubmit('s1', 'hello');
 
@@ -604,6 +716,81 @@ describe('PasteEngine.pasteAndSubmit', () => {
     await expect(promise).resolves.toBeUndefined();
   });
 
+  describe('onEntered', () => {
+    it('fires once, after the first Enter is written and drained and before the proof wait ends', async () => {
+      const onEntered = vi.fn();
+      let settled = false;
+      const promise = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000, onEntered });
+      promise.then(() => { settled = true; }, () => { settled = true; });
+
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      vi.advanceTimersByTime(1100);
+      await tick();
+
+      // The Enter is written but its drain has not finished: not entered yet.
+      expect(mockSessionManager.writeCalls).toHaveLength(1);
+      expect(onEntered).not.toHaveBeenCalled();
+
+      mockSessionManager.flushDrain();
+      await tick();
+
+      // Drained: entered, while the wait for proof of a submit is still open.
+      expect(onEntered).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(false);
+
+      mockSessionManager.emitActivity('s1', 'thinking');
+      await tick();
+      await expect(promise).resolves.toBeUndefined();
+      expect(onEntered).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not fire a second time when the Enter is retried', async () => {
+      const onEntered = vi.fn();
+      const promise = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000, onEntered });
+
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      vi.advanceTimersByTime(1100);
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      expect(onEntered).toHaveBeenCalledTimes(1);
+
+      // The first proof window times out and the Enter is pressed again.
+      vi.advanceTimersByTime(3001);
+      await tick();
+      expect(mockSessionManager.writeCalls).toHaveLength(2);
+      mockSessionManager.flushDrain();
+      await tick();
+      expect(onEntered).toHaveBeenCalledTimes(1);
+
+      mockSessionManager.emitActivity('s1', 'thinking');
+      await tick();
+      await expect(promise).resolves.toBeUndefined();
+      expect(onEntered).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not fire when the paste is aborted before the Enter', async () => {
+      const onEntered = vi.fn();
+      const controller = new AbortController();
+      const promise = engine.pasteAndSubmit('s1', 'payload', { signal: controller.signal, onEntered });
+      promise.catch(() => undefined);
+
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      controller.abort();
+      await tick();
+
+      await expect(promise).rejects.toMatchObject({ code: 'aborted' });
+      expect(mockSessionManager.writeCalls).toHaveLength(0);
+      expect(onEntered).not.toHaveBeenCalled();
+    });
+  });
+
   it('rejects with no-submission-evidence when both evidence windows time out', async () => {
     const promise = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000 });
     promise.catch(() => undefined);
@@ -804,6 +991,34 @@ describe('PasteEngine.pasteAndSubmit', () => {
       expect(mockSessionManager.writeCalls.map((call) => call.data)).toEqual(['\r', '\r']);
     });
 
+    /** Past the first window and the second Enter's drain, so the retry window is open. */
+    async function reachRetryWindow(firstWindowOutput: string): Promise<{ send: Promise<unknown> }> {
+      const { send } = await reachFirstEvidenceWindow();
+      const outcome = send.then(() => null, (error: unknown) => error);
+      if (firstWindowOutput) mockSessionManager.emitData('s1', firstWindowOutput);
+      await tick();
+      vi.advanceTimersByTime(3001);
+      await tick();
+      mockSessionManager.flushDrain();
+      await tick();
+      expect(mockSessionManager.writeCalls.map((call) => call.data)).toEqual(['\r', '\r']);
+      return { send: outcome };
+    }
+
+    it('takes the first window\'s output as proof when the session exits in the retry window', async () => {
+      const { send } = await reachRetryWindow('the whole reply to the message ' + 'x'.repeat(40));
+      mockSessionManager.emit('exit', 's1', 0);
+      await tick();
+      expect(await send).toBeNull();
+    });
+
+    it('says the session exited when it exits in the retry window with no output before it', async () => {
+      const { send } = await reachRetryWindow('');
+      mockSessionManager.emit('exit', 's1', 0);
+      await tick();
+      expect(await send).toMatchObject({ code: 'held', heldStage: 'retry-enter', heldReason: 'the session exited' });
+    });
+
     it('still fails a send when neither window saw a turn or output', async () => {
       const { send } = await reachFirstEvidenceWindow();
       send.catch(() => undefined);
@@ -879,6 +1094,75 @@ describe('PasteEngine.pasteAndSubmit', () => {
     expect(facts).not.toHaveProperty('retryWindowBytes');
     // The Browser pane's toast keys on this text (`translatePasteSubmitError`).
     await expect(promise).rejects.toThrow('bracketed-paste mode');
+  });
+
+  // Claude turns paste mode off as it exits. Red: the failure says a prompt is open, seconds later.
+  it.each([
+    { name: 'while the gap before the Enter runs out', beforeEnter: true, heldStage: 'enter', enters: 0 },
+    { name: 'after the Enter', beforeEnter: false, heldStage: 'retry-enter', enters: 1 },
+  ])('says the session exited, at once, when it exits $name', async ({ beforeEnter, heldStage, enters }) => {
+    const failure = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000 }).then(() => null, (error: unknown) => error);
+    await tick();
+    mockSessionManager.flushDrain();
+    await tick();
+    mockSessionManager.emitData('s1', '[Pasted]');
+    // The output settled at 250 ms, and the gap runs to 1000 ms.
+    vi.advanceTimersByTime(300);
+    await tick();
+    const exitNow = async (): Promise<void> => {
+      mockSessionManager.emitData('s1', '\x1b[?2004l');
+      mockSessionManager.emit('exit', 's1', 0);
+      await tick();
+    };
+    if (beforeEnter) await exitNow();
+    vi.advanceTimersByTime(800);
+    await tick();
+    expect(mockSessionManager.writeCalls).toHaveLength(enters);
+    if (!beforeEnter) {
+      mockSessionManager.flushDrain();
+      await tick();
+      mockSessionManager.emit('exit', 's2-different', 0);
+      await exitNow();
+    }
+
+    // No timer runs after the exit, so nothing waited out the evidence window.
+    expect(await Promise.race([failure, Promise.resolve('still waiting')])).toMatchObject({ code: 'held', heldStage, heldReason: 'the session exited' });
+    expect(mockSessionManager.writeCalls).toHaveLength(enters);
+    expect(mockSessionManager.listenerCount('exit')).toBe(0);
+  });
+
+  it('does not fail a send for another session\'s exit', async () => {
+    const send = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000 });
+    await tick();
+    mockSessionManager.flushDrain();
+    await tick();
+    vi.advanceTimersByTime(1100);
+    await tick();
+    mockSessionManager.flushDrain();
+    await tick();
+    expect(mockSessionManager.writeCalls).toHaveLength(1);
+    mockSessionManager.emit('exit', 's2-different', 0);
+    await tick();
+    mockSessionManager.emitActivity('s1', 'thinking');
+    await tick();
+    await expect(send).resolves.toBeUndefined();
+  });
+
+  it('fails at once when the session exits after the Enter was written and before its drain ends', async () => {
+    const failure = engine.pasteAndSubmit('s1', 'hello', { timeoutMs: 30000 }).then(() => null, (error: unknown) => error);
+    await tick();
+    mockSessionManager.flushDrain();
+    await tick();
+    vi.advanceTimersByTime(1100);
+    await tick();
+    expect(mockSessionManager.writeCalls).toHaveLength(1);
+    mockSessionManager.emit('exit', 's1', 0);
+    await tick();
+    mockSessionManager.flushDrain();
+    await tick();
+    // No timer advanced since the exit, so the 3 s evidence window was never waited on.
+    expect(await Promise.race([failure, Promise.resolve('still waiting')])).toMatchObject({ code: 'held', heldStage: 'retry-enter', heldReason: 'the session exited' });
+    expect(mockSessionManager.writeCalls).toHaveLength(1);
   });
 
   it('detects mode-off when enable + disable appear in a single data chunk (correct order wins)', async () => {

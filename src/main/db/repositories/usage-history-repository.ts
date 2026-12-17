@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import { writeTransaction } from '../transaction';
+import { tableExists } from '../table-exists';
 
 /**
  * One-row window aggregate of usage_history (SUM/COUNT/MIN/MAX pushed into
@@ -64,6 +65,11 @@ export interface UsageRollupRow {
   outputTokens: number;
   costUsd: number;
   sessionCount: number;
+}
+
+/** A window's Design agent sessions for one agent, model and effort (`listDesignAgentGroups`). */
+export interface DesignAgentGroupRow extends UsageRollupRow {
+  toolCallCount: number;
 }
 
 /**
@@ -451,6 +457,62 @@ export class UsageHistoryRepository {
       GROUP BY model_id, model_display_name, agent, effort
       ORDER BY MIN(session_started_at) ASC
     `).all(...turnParams, ...params) as UsageRollupRow[];
+  }
+
+  /**
+   * The window's Design agent sessions (#1453), grouped by agent, model and
+   * effort: the ledger rows whose session id is in `design_agent_usage`. Cost is
+   * each leg's own share, so a resumed conversation counts once, and tokens come
+   * from the turn ledger as `listUsageRollup`'s do. These rows are already in
+   * every other read here. Empty on a database main has not migrated since the
+   * table arrived, which the retrieval worker can open.
+   */
+  listDesignAgentGroups(
+    since: string | null,
+    until: string | null,
+    sinceMs: number | null,
+    untilMs: number | null,
+  ): DesignAgentGroupRow[] {
+    if (!tableExists(this.db, 'design_agent_usage')) return [];
+    const { clauses, params } = this.buildWindowClause(since, until);
+    // Only Design agent sessions' turns: the join below drops every other session anyway.
+    const turnClauses = ['subagent_id IS NULL', 'ts IS NOT NULL', 'session_id IN (SELECT session_id FROM design_agent_usage)'];
+    const turnParams: number[] = [];
+    if (sinceMs !== null) {
+      turnClauses.push('ts >= ?');
+      turnParams.push(sinceMs);
+    }
+    if (untilMs !== null) {
+      turnClauses.push('ts < ?');
+      turnParams.push(untilMs);
+    }
+    const where = clauses.map((clause) => ` AND usage_history.${clause}`).join('');
+    return this.db.prepare(`
+      WITH session_turns AS (
+        SELECT session_id AS sessionId,
+               SUM(input_tokens) AS inputTokens,
+               SUM(output_tokens) AS outputTokens
+          FROM conversation_turn_usage
+         WHERE ${turnClauses.join(' AND ')}
+         GROUP BY session_id
+      )
+      SELECT
+        usage_history.agent AS agent,
+        usage_history.model_id AS modelId,
+        usage_history.model_display_name AS modelDisplayName,
+        usage_history.effort AS effort,
+        COALESCE(SUM(session_turns.inputTokens), 0) AS inputTokens,
+        COALESCE(SUM(session_turns.outputTokens), 0) AS outputTokens,
+        COALESCE(SUM(usage_history.total_cost_usd), 0) AS costUsd,
+        COALESCE(SUM(usage_history.tool_call_count), 0) AS toolCallCount,
+        COUNT(*) AS sessionCount
+      FROM usage_history
+      JOIN design_agent_usage ON design_agent_usage.session_id = usage_history.session_record_id
+      LEFT JOIN session_turns ON session_turns.sessionId = usage_history.session_record_id
+      WHERE 1 = 1${where}
+      GROUP BY usage_history.agent, usage_history.model_id, usage_history.model_display_name, usage_history.effort
+      ORDER BY MIN(usage_history.session_started_at) ASC
+    `).all(...turnParams, ...params) as DesignAgentGroupRow[];
   }
 
   /**

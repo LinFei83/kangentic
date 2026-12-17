@@ -576,9 +576,11 @@ msgstr "kangentic.json の変更を検出したら、確認せずにすぐ適用
 
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "Artifact versions"
-msgstr ""
+msgstr "アーティファクトのバージョン"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/settings-tabs.ts
 #, fuzzy
@@ -708,6 +710,7 @@ msgctxt "cursor style"
 msgid "Block"
 msgstr "ブロック"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-tabs.ts
 #, fuzzy
 msgid "Board"
@@ -741,6 +744,7 @@ msgstr "ブランチ"
 msgid "Browser"
 msgstr "ブラウザー"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/settings-tabs.ts
 #, fuzzy
@@ -823,6 +827,7 @@ msgid "Checking"
 msgstr "確認中"
 
 #: src/renderer/components/settings/keybindings/KeyCaptureInput.tsx
+#: src/renderer/components/settings/tabs/answer-agent-rows.tsx
 #, fuzzy
 msgid "Checking..."
 msgstr "確認中..."
@@ -939,8 +944,9 @@ msgid "Closes the focused task window"
 msgstr "フォーカス中のタスクウィンドウを閉じます"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "Closing now will discard your edits to the design guide."
-msgstr ""
+msgstr "今閉じると、デザインガイドの編集内容は破棄されます。"
 
 #: src/renderer/components/settings/tabs/WorkflowsTab.tsx
 #, fuzzy
@@ -1373,13 +1379,15 @@ msgid "Default URL"
 msgstr "既定の URL"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgctxt "artifacts on done"
 msgid "Delete"
-msgstr ""
+msgstr "削除"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "Deletes the task's artifacts when it reaches Done"
-msgstr ""
+msgstr "タスクが Done に移動したときにアーティファクトを削除します"
 
 #: src/renderer/components/settings/tabs/TaskTab.tsx
 #, fuzzy
@@ -1388,17 +1396,20 @@ msgid "Description"
 msgstr "説明"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "デザインエージェント"
 
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "Design guide"
-msgstr ""
+msgstr "デザインガイド"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Designs from the Artifacts view's notes in the background, and unset leaves that to the task's own agent."
-msgstr ""
+msgstr "アーティファクトビューのメモをもとにバックグラウンドでデザインします。未設定の場合はタスク自体のエージェントが行います。"
 
 #: src/renderer/components/settings/tabs/NotificationsTab.tsx
 #, fuzzy
@@ -1437,6 +1448,7 @@ msgstr "開発用トリガー"
 msgid "Developer"
 msgstr "開発者"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/tabs/DeveloperTab.tsx
 #, fuzzy
 msgid "Diagnostics"
@@ -1716,8 +1728,8 @@ msgstr "失敗した自動化のトリガー、および貼り付けたメッセ
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused and the reason the system gave (never git's own text)"
-msgstr "失敗した git の処理について、失敗した git コマンド、git が拒否した内容、システムが示した理由を表す固定コード (git 自体のテキストは含みません)"
+msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
+msgstr "失敗した git の処理について、失敗した git コマンド、git が拒否した内容、システムが示した理由、見つかった git ファイルの種類を表す固定コード (git 自体のテキストやそのパスは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1726,8 +1738,8 @@ msgstr "処理されたエラーについて、その種類、固定の失敗コ
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a pull request read whose output could not be read, a fixed code for its shape and a size range (never the output)"
-msgstr "出力を読み取れなかった pull request の読み取りについて、その形式を示す固定コードとサイズの範囲 (出力そのものは含みません)"
+msgid "For a pull request read whose output could not be read, a fixed code for its shape, a size range, what asked for it and a range for how long it ran (never the output)"
+msgstr "出力を読み取れなかった pull request の読み取りについて、その形式を示す固定コード、サイズの範囲、読み取りを求めたもの、実行時間の範囲 (出力そのものは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1741,8 +1753,13 @@ msgstr "SSH ホストで起動に失敗したエージェントについて、�
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For an agent that failed to start, where its hooks found Node.js and a fixed code for a program the shell could not find (never its name)"
-msgstr "起動に失敗したエージェントについて、フックが Node.js を検出した場所と、シェルが見つけられなかったプログラムを示す固定コード (プログラム名は含みません)"
+msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
+msgstr "起動に失敗したエージェントについて、シェル自身の起動時に実行できなかったコマンドと、シェルが最後に表示した内容の形を示す固定コード (テキストは含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, where its hooks found Node.js, the file type of its command, and a fixed code for a program the shell could not start (never its name)"
+msgstr "起動に失敗したエージェントについて、フックが Node.js を検出した場所、コマンドのファイル形式、シェルが起動できなかったプログラムを示す固定コード (プログラム名は含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1753,6 +1770,11 @@ msgstr "起動に失敗したエージェントについて、コンピュータ
 #, fuzzy
 msgid "For an agent whose start failed or ran late, whether its CLI trusted Kangentic's hooks"
 msgstr "起動に失敗したか遅れたエージェントについて、その CLI が Kangentic のフックを信頼していたかどうか"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent whose start failed or ran late, whether Kangentic marked its folder trusted for its CLI (never which folder)"
+msgstr "起動に失敗したか遅れたエージェントについて、Kangentic がその CLI に対してフォルダーを信頼済みにしたかどうか (どのフォルダーかは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1888,8 +1910,9 @@ msgid "Hover a tile to try it on the whole app, click to keep it."
 msgstr "タイルにホバーするとアプリ全体で試せます。クリックで確定します。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "How every agent lays out and draws what it saves."
-msgstr ""
+msgstr "各エージェントが保存するもののレイアウトと描画の方法。"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -2106,9 +2129,10 @@ msgid "Keep"
 msgstr "維持"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgctxt "artifacts on done"
 msgid "Keep"
-msgstr ""
+msgstr "保持"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -3376,6 +3400,7 @@ msgstr "devtools の MCP ツールに、スクリーンショット、入力、D
 msgid "Session API cost"
 msgstr "セッションの API コスト"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/tabs/BehaviorTab.tsx
 #, fuzzy
@@ -3709,8 +3734,9 @@ msgid "System"
 msgstr "システム"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Takes the Artifacts view's notes instead of the task's agent."
-msgstr ""
+msgstr "タスクのエージェントの代わりにアーティファクトビューのメモを受け取ります。"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #, fuzzy
@@ -3748,9 +3774,11 @@ msgid "Task titles, descriptions, or any user-generated content"
 msgstr "タスクのタイトル、説明、その他のユーザー生成コンテンツ"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "Task's agent"
-msgstr ""
+msgstr "タスクのエージェント"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/tabs/KnowledgeGraphTab.tsx
 #, fuzzy
 msgid "Tasks"
@@ -3940,8 +3968,9 @@ msgid "The local model that finds by meaning and draws the map; changing it re-i
 msgstr "意味による検索とマップの描画を行うローカルモデル。変更するとバックグラウンドで再インデックスされます。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "The model it designs with. Unset runs Opus on Claude, else the agent's own default."
-msgstr ""
+msgstr "デザインに使用するモデル。未設定の場合、Claude では Opus、それ以外ではエージェントの既定のモデルで実行します。"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -3949,8 +3978,9 @@ msgid "The model it plans with. Required when the agent takes one."
 msgstr "計画に使用するモデル。エージェントがモデルを受け付ける場合は必須です。"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "The original and every saved version of a task's artifacts."
-msgstr ""
+msgstr "タスクのアーティファクトの元の版と保存されたすべてのバージョン。"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -3983,8 +4013,9 @@ msgid "The ssh program on this computer that Kangentic connects with."
 msgstr "Kangentic の接続に使う、このコンピューター上の ssh プログラム。"
 
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#, fuzzy
 msgid "The task's artifacts stay after it is done"
-msgstr ""
+msgstr "タスクの完了後もアーティファクトを残します"
 
 #: src/renderer/components/settings/tabs/TaskTab.tsx
 #, fuzzy
@@ -4289,12 +4320,14 @@ msgid "What happens to sessions when idle, on restart and when done."
 msgstr "アイドル時、再起動時、完了時のセッションの動作。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "What happens to the task's artifacts."
-msgstr ""
+msgstr "タスクのアーティファクトの扱い。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "What it may do without asking; under Bypass, the default, it rarely stops to ask in the Artifacts view's drawer."
-msgstr ""
+msgstr "確認なしで実行できる操作。既定の Bypass では、アーティファクトビューのドロワーで確認のために停止することはほとんどありません。"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4322,8 +4355,9 @@ msgid "When a database write had to wait, a range for how long a background writ
 msgstr "データベースへの書き込みが待たされたとき、バックグラウンドの書き込みがデータベースを占有していた時間の範囲"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a Design agent publish gets no link or a resume is turned down, the agent and a fixed reason (never the link or the conversation)"
-msgstr ""
+msgstr "デザインエージェントの公開でリンクを取得できなかった場合、または再開が拒否された場合の、エージェントと定型の理由 (リンクや会話の内容は含みません)"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4350,6 +4384,11 @@ msgstr "エージェントがターンを終えたか、質問があるか、承
 msgid "When an agent session ends unexpectedly. Desktop alerts on error exits only; toasts cover clean exits too."
 msgstr "エージェントのセッションが予期せず終了したとき。デスクトップ通知はエラー終了時のみ、トーストは正常終了時にも表示されます。"
 
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When an artifact or its picture does not draw, or a copied claude.ai page is laid out in a new way, a fixed reason (never the artifact or its link)"
+msgstr "アーティファクトやその画像が描画されない場合、またはコピーした claude.ai ページのレイアウトが新しくなっている場合の、定型の理由 (アーティファクトやそのリンクは含みません)"
+
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
 msgid "When every task in a workflow reaches Done"
@@ -4366,8 +4405,9 @@ msgid "When Kangentic pauses agents that are waiting on you."
 msgstr "Kangentic が入力待ちのエージェントを一時停止するタイミング。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "When moved to Done"
-msgstr ""
+msgstr "Done への移動時"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -4503,6 +4543,7 @@ msgstr "ワークフロー完了"
 msgid "Workflow stalled"
 msgstr "ワークフローが停止しました"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-tabs.ts
 #, fuzzy
 msgid "Workflows"

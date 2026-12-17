@@ -1,7 +1,7 @@
 /**
  * The parts of related work both processes need: the text a search runs on
  * (the question's content words, and the texts its query vectors are embedded
- * from) and how its results are keyed.
+ * from), how its results are keyed, and the title a result with no name gets.
  *
  * Pure, and kept apart from `related-work.ts`, which reads the index and runs
  * only in the retrieval worker: main embeds `relatedQueryTexts` before it calls
@@ -17,6 +17,10 @@ export const PASSAGES_SHOWN = 12;
  *  in `kangentic_search relatedToTask`. Enough to carry the task's meaning; past
  *  this the embedding blurs. */
 export const TASK_TEXT_CHARS = 1_200;
+
+/** What the agent reads for a conversation with no name. A row sent to the window shows a
+ *  translated one instead (`shownTitle` in `ipc/handlers/search.ts`). */
+export const UNTITLED_CONVERSATION = 'Untitled';
 
 /** Where a task's best passage is kept in `ProjectRelatedWork.passages`. */
 export function passageKey(projectId: string, chunkId: number): string {

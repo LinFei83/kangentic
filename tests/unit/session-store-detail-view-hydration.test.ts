@@ -125,6 +125,8 @@ function resetSliceState(): void {
     browserHeldTasks: new Set<string>(),
     artifactsOpenTasks: new Set<string>(),
     artifactsSelected: {},
+    artifactsLink: {},
+    artifactsPlace: {},
     maximizedTasks: new Set<string>(),
     hydratedDetailViewTasks: new Set<string>(),
   });
@@ -183,6 +185,201 @@ describe('openArtifacts', () => {
     ]);
     expect(useSessionStore.getState().artifactsOpenTasks.has('task-far')).toBe(true);
     expect(useSessionStore.getState().dividerRatio['task-far']).toBe(0.3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A move between two agent columns closes the view (closeArtifacts)
+// ---------------------------------------------------------------------------
+
+describe('closeArtifacts', () => {
+  beforeEach(() => {
+    resetSliceState();
+  });
+
+  it('closes the view, keeps the open artifact, and saves nothing, since main cleared the saved flag', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([
+      makeTask('task-a', JSON.stringify({ artifactsOpen: true, artifactsSelected: 'art-1' })),
+    ]);
+    useSessionStore.getState().closeArtifacts('task-a', 'project-other');
+
+    expect(useSessionStore.getState().artifactsOpenTasks.has('task-a')).toBe(false);
+    expect(useSessionStore.getState().artifactsSelected['task-a']).toBe('art-1');
+    vi.runAllTimers();
+    expect(setDetailViewStateMock).not.toHaveBeenCalled();
+  });
+
+  it('replaces a save still waiting that says open', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', null)]);
+    useSessionStore.getState().openArtifacts('task-a', 'art-1', 'project-other');
+    useSessionStore.getState().closeArtifacts('task-a', 'project-other');
+    vi.runAllTimers();
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(1);
+    expect(setDetailViewStateMock).toHaveBeenCalledWith('task-a', { artifactsSelected: 'art-1' }, 'project-other');
+  });
+
+  it('does nothing for a task whose view is not open, or that no board has loaded', () => {
+    const before = useSessionStore.getState().artifactsOpenTasks;
+    useSessionStore.getState().closeArtifacts('task-far', 'project-other');
+    vi.runAllTimers();
+    expect(useSessionStore.getState().artifactsOpenTasks).toBe(before);
+    expect(setDetailViewStateMock).not.toHaveBeenCalled();
+  });
+
+  it('saves the view closed again when a save saying open is on its way and main has not answered', async () => {
+    let answerFirstSave: () => void = () => {};
+    setDetailViewStateMock.mockImplementationOnce(() => new Promise<void>((resolve) => { answerFirstSave = resolve; }));
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', null)]);
+    useSessionStore.getState().openArtifacts('task-a', 'art-1', 'project-other');
+    vi.runAllTimers();
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(1);
+    expect(setDetailViewStateMock.mock.calls[0][1]).toEqual({ artifactsOpen: true, artifactsSelected: 'art-1' });
+
+    // Main cleared the flag for the move, and this window's first save is still unanswered.
+    useSessionStore.getState().closeArtifacts('task-a', 'project-other');
+    vi.runAllTimers();
+
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(2);
+    expect(setDetailViewStateMock).toHaveBeenLastCalledWith('task-a', { artifactsSelected: 'art-1' }, 'project-other');
+
+    answerFirstSave();
+    await vi.runAllTimersAsync();
+  });
+
+  it('saves nothing more once the earlier save has been answered', async () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', null)]);
+    useSessionStore.getState().openArtifacts('task-a', 'art-1', 'project-other');
+    await vi.runAllTimersAsync();
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(1);
+
+    useSessionStore.getState().closeArtifacts('task-a', 'project-other');
+    await vi.runAllTimersAsync();
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A link being opened in the Artifacts view (artifactsLink, #1470). It is
+// per task, session only, and each way the person or an agent moves the view
+// away from it ends it for that task alone.
+// Red condition: drop the setArtifactsLink(taskId, null) call from any one of
+// toggleArtifactsOpen, openArtifacts, closeArtifacts or setArtifactsSelected,
+// or the artifactsLink line from reloadDetailViewState, and its case fails.
+// Moving the setArtifactsSelected clear below its unchanged check fails the
+// null-to-null case.
+// ---------------------------------------------------------------------------
+
+describe('artifactsLink - ended per task by each way out, never saved', () => {
+  const LINK_A = 'https://example.com/first';
+  const LINK_B = 'https://example.com/second';
+
+  beforeEach(() => {
+    vi.advanceTimersByTime(1000);
+    resetSliceState();
+  });
+
+  const ways: Array<[string, () => void]> = [
+    ['toggling the view', () => useSessionStore.getState().toggleArtifactsOpen('task-a')],
+    ['an agent opening the view on a task whose view was closed', () => useSessionStore.getState().openArtifacts('task-a', 'art-1')],
+    ['closing the view', () => {
+      useSessionStore.getState().openArtifacts('task-a', 'art-1');
+      useSessionStore.getState().setArtifactsLink('task-a', LINK_A);
+      useSessionStore.getState().closeArtifacts('task-a');
+    }],
+    ['Back with the selection already empty (null to null)', () => useSessionStore.getState().setArtifactsSelected('task-a', null)],
+    ['picking another artifact', () => useSessionStore.getState().setArtifactsSelected('task-a', 'art-2')],
+    ['forgetting the task', () => useSessionStore.getState().reloadDetailViewState('task-a', null)],
+  ];
+
+  it.each(ways)('%s ends that task\'s link and leaves another task\'s link', (_label, way) => {
+    useSessionStore.getState().setArtifactsLink('task-a', LINK_A);
+    useSessionStore.getState().setArtifactsLink('task-b', LINK_B);
+
+    way();
+
+    expect(useSessionStore.getState().artifactsLink['task-a']).toBeUndefined();
+    expect(useSessionStore.getState().artifactsLink['task-b']).toBe(LINK_B);
+  });
+
+  it('setting the same link again changes no state', () => {
+    useSessionStore.getState().setArtifactsLink('task-a', LINK_A);
+    const before = useSessionStore.getState().artifactsLink;
+    useSessionStore.getState().setArtifactsLink('task-a', LINK_A);
+    expect(useSessionStore.getState().artifactsLink).toBe(before);
+  });
+
+  it('is never written to the saved detail view state', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', null)]);
+    useSessionStore.getState().setArtifactsLink('task-a', LINK_A);
+    useSessionStore.getState().setArtifactsPlace('task-a', { artifactId: 'art-1', x: 1, y: 2, zoom: 1 });
+    vi.advanceTimersByTime(1000);
+
+    expect(setDetailViewStateMock).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(setDetailViewStateMock.mock.calls[0][1])).not.toContain('example.com');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Text typed in an artifact's view and not sent (setArtifactsTyped)
+// ---------------------------------------------------------------------------
+
+describe('setArtifactsTyped', () => {
+  const typedMessage = { message: 'hello', markText: '', editing: null };
+  const typedMark = { message: '', markText: 'a note', editing: null };
+  const cleared = { message: '', markText: '', editing: null };
+
+  beforeEach(() => {
+    resetSliceState();
+    useSessionStore.setState({ artifactsTyped: {} });
+  });
+
+  it('keeps each artifact\'s text apart within one task', () => {
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', typedMessage, 'project-a');
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-2', typedMark, 'project-a');
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', { ...typedMessage, message: 'hello again' }, 'project-a');
+
+    expect(useSessionStore.getState().artifactsTyped['task-a']).toEqual({
+      'art-1': { ...typedMessage, message: 'hello again' },
+      'art-2': typedMark,
+    });
+  });
+
+  it('drops only the artifact whose text was emptied', () => {
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', typedMessage, 'project-a');
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-2', typedMark, 'project-a');
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', cleared, 'project-a');
+
+    expect(useSessionStore.getState().artifactsTyped['task-a']).toEqual({ 'art-2': typedMark });
+  });
+
+  it('changes no state when empty text arrives for an artifact with no entry', () => {
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-2', typedMark, 'project-a');
+    const before = useSessionStore.getState().artifactsTyped;
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', cleared, 'project-a');
+
+    expect(useSessionStore.getState().artifactsTyped).toBe(before);
+  });
+
+  // A message half typed was gone after a restart, while the notes beside it came back.
+  it('saves what is typed with the task, and a restart brings it back', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', null)]);
+    const reopened = { message: 'hello', markText: '', editing: { noteId: 'note-1', text: 'half a no' } };
+    useSessionStore.getState().setArtifactsTyped('task-a', 'art-1', reopened, 'project-a');
+    vi.runAllTimers();
+    expect(setDetailViewStateMock).toHaveBeenLastCalledWith('task-a', { artifactsTyped: { 'art-1': reopened } }, 'project-a');
+    const saved = JSON.stringify(setDetailViewStateMock.mock.lastCall?.[1]);
+
+    resetSliceState();
+    useSessionStore.setState({ artifactsTyped: {} });
+    useSessionStore.getState().hydrateDetailViewStateForTasks([makeTask('task-a', saved)]);
+    expect(useSessionStore.getState().artifactsTyped['task-a']).toEqual({ 'art-1': reopened });
+  });
+
+  it('reads back only text from a damaged save', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([
+      makeTask('task-a', JSON.stringify({ artifactsTyped: { 'art-1': { message: 4, markText: 'kept', editing: { noteId: 1 } }, 'art-2': null, 'art-3': {} } })),
+    ]);
+    expect(useSessionStore.getState().artifactsTyped['task-a']).toEqual({ 'art-1': { message: '', markText: 'kept', editing: null } });
   });
 });
 

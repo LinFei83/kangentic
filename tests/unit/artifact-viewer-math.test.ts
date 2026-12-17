@@ -15,14 +15,19 @@ import {
   MAX_ZOOM,
   MIN_ZOOM,
   acceptBoardHeight,
+  boardAtViewTop,
   boardTops,
   clampPan,
   fitView,
+  fitWidth,
   headerScale,
   insetsAtZoom,
   initialView,
+  openFit,
   sanitizeView,
+  yHeldOnBoard,
   zoomAt,
+  zoomFloor,
   type BoardSizing,
 } from '../../src/artifact-viewer/view-math';
 
@@ -56,6 +61,31 @@ describe('initialView and boardTops', () => {
       CANVAS_PADDING + BOARD_HEADER_HEIGHT + 500 + BOARD_GAP,
       CANVAS_PADDING + (BOARD_HEADER_HEIGHT + BOARD_GAP) * 2 + 800,
     ]);
+  });
+});
+
+describe('holding a kept place on a board', () => {
+  const heights = [500, 300, 100];
+  const tops = boardTops(heights);
+
+  it('names the board the view\'s top edge is on, the next one from the padding or a gap, and the last one past them all', () => {
+    // At the top, the edge is in the padding over the first board.
+    expect(boardAtViewTop({ x: 0, y: 0, zoom: 1 }, tops, heights)).toBe(0);
+    // At half zoom the edge is at canvas y 900, inside the second board (648 to 984).
+    expect(boardAtViewTop({ x: 0, y: -450, zoom: 0.5 }, tops, heights)).toBe(1);
+    // In the gap under the first board.
+    const gap = tops[0] + BOARD_HEADER_HEIGHT + heights[0] + BOARD_GAP / 2;
+    expect(boardAtViewTop({ x: 0, y: -gap, zoom: 1 }, tops, heights)).toBe(1);
+    expect(boardAtViewTop({ x: 0, y: -100_000, zoom: 1 }, tops, heights)).toBe(2);
+    expect(boardAtViewTop({ x: 0, y: 0, zoom: 1 }, [], [])).toBe(-1);
+  });
+
+  it('moves the view by as far as its board moved on screen, and not at all when it stayed', () => {
+    // The board moved 200 canvas pixels down, at zoom 0.96.
+    expect(yHeldOnBoard(-1600, 0.96, 700, 900)).toBeCloseTo(-1792);
+    expect(yHeldOnBoard(-1600, 0.96, 700, 500)).toBeCloseTo(-1408);
+    // Exactly the same y, with no rounding drift.
+    expect(yHeldOnBoard(-1600.37, 0.96, 700, 700)).toBe(-1600.37);
   });
 });
 
@@ -111,7 +141,7 @@ describe('clampPan', () => {
   });
 });
 
-describe('fitView', () => {
+describe('fitting the boards', () => {
   const insets = { top: 28, bottom: 56 };
   const home = { x: 0, y: 28, zoom: 1 };
   /** Where the boards sit on screen: the first one's header down to the last one's frame. */
@@ -126,43 +156,89 @@ describe('fitView', () => {
     };
   };
 
-  it('shows every board between the controls, centered both ways, smaller or larger than 100%', () => {
+  it('Fit view shows every board between the controls, centered both ways, smaller or larger than 100%', () => {
     for (const [contentWidth, contentHeight] of [[1700, 1100], [1300, 900], [600, 400]]) {
-      const fitted = fitView(home, contentWidth, contentHeight, 1200, 700, insets);
+      const fitted = fitView(contentWidth, contentHeight, 1200, 700, insets);
       if (!fitted) throw new Error('nothing to fit');
       const box = onScreen(fitted, contentWidth, contentHeight);
       // The name pill ends 48 down and the message field starts 56 up.
       expect(box.top).toBeGreaterThanOrEqual(51);
       expect(box.bottom).toBeLessThanOrEqual(700 - 63);
-      expect(box.left).toBeGreaterThanOrEqual(23);
+      expect(box.left).toBeGreaterThanOrEqual(63);
       expect(Math.abs(box.left - (1200 - box.right))).toBeLessThanOrEqual(2);
       expect(Math.abs((box.top - 52) - (700 - 64 - box.bottom))).toBeLessThanOrEqual(2);
       // Whichever way is tighter is filled.
-      expect(Math.min(box.left - 24, box.top - 52)).toBeLessThanOrEqual(1);
+      expect(Math.min(box.left - 64, box.top - 52)).toBeLessThanOrEqual(1);
     }
-    expect(fitView(home, 600, 400, 1200, 700, insets)?.zoom).toBeGreaterThan(1);
+    expect(fitView(600, 400, 1200, 700, insets)?.zoom).toBeGreaterThan(1);
   });
 
-  it('fits only the width when the whole canvas would be under 50%, and keeps the place', () => {
-    // 1300 by 6000 in 1200 by 700: the whole of it would be about 10%.
-    const middle = { x: 0, y: -2650, zoom: 1 };
-    const fitted = fitView(middle, 1300, 6000, 1200, 700, insets);
+  it('Fit view goes under 10% for a canvas that needs it, with its last board over the message field', () => {
+    const fitted = fitView(1300, 9000, 1200, 700, insets);
     if (!fitted) throw new Error('nothing to fit');
-    expect(fitted.zoom).toBeCloseTo((1200 - 48) / (1300 - CANVAS_PADDING * 2));
+    expect(fitted.zoom).toBeLessThan(MIN_ZOOM);
+    const box = onScreen(fitted, 1300, 9000);
+    expect(box.top).toBeGreaterThanOrEqual(51);
+    expect(box.bottom).toBeLessThanOrEqual(700 - 63);
+    expect(box.bottom).toBeGreaterThan(700 - 67);
+    // That is as far out as this canvas zooms, and a step in from it does not jump to 10%.
+    const floor = zoomFloor(1300, 9000, 1200, 700, insets);
+    expect(floor).toBe(fitted.zoom);
+    expect(zoomAt(fitted, fitted.zoom / 2, 0, 0, floor).zoom).toBe(fitted.zoom);
+    expect(zoomAt(fitted, fitted.zoom * 1.1, 0, 0, floor).zoom).toBeCloseTo(fitted.zoom * 1.1);
+    expect(zoomFloor(1300, 900, 1200, 700, insets)).toBe(MIN_ZOOM);
+  });
+
+  it('Fit width makes the boards as wide as the view, 64px a side, and keeps the place', () => {
+    const middle = { x: 0, y: -2650, zoom: 1 };
+    const fitted = fitWidth(middle, 1300, 6000, 1200, 700, insets);
+    if (!fitted) throw new Error('nothing to fit');
+    expect(fitted.zoom).toBeCloseTo((1200 - 128) / (1300 - CANVAS_PADDING * 2));
     const atMiddle = (view: { y: number; zoom: number }) => (350 - view.y) / view.zoom;
     expect(Math.abs(atMiddle(fitted) - atMiddle(middle))).toBeLessThan(2);
     // Fitting it again moves nothing.
-    expect(fitView(fitted, 1300, 6000, 1200, 700, insets)).toEqual(fitted);
+    expect(fitWidth(fitted, 1300, 6000, 1200, 700, insets)).toEqual(fitted);
   });
 
-  it('never draws a narrow canvas too tall to fit past 100%', () => {
+  it('Fit width holds the top of the view when the view changes size, there and back', () => {
+    const fitted = (view: typeof home, width: number, height: number) => {
+      const next = fitWidth(view, 1300, 6000, width, height, insets, 'top');
+      if (!next) throw new Error('nothing to fit');
+      return next;
+    };
+    const atTop = fitted(home, 700, 500);
+    const wider = fitted(atTop, 1200, 700);
+    expect(wider.zoom).toBeGreaterThan(atTop.zoom);
+    // The first board's top is where a canvas opens it, not scrolled off.
+    expect(wider.y).toBe(insetsAtZoom(insets, wider.zoom).top);
+    expect(fitted(wider, 700, 500)).toEqual(atTop);
+    // Part way down, the same line of the page stays at the top.
+    const scrolled = { ...atTop, y: -900 };
+    const lineAtTop = (view: typeof home) => (insetsAtZoom(insets, view.zoom).top - view.y) / view.zoom;
+    expect(Math.abs(lineAtTop(fitted(scrolled, 1200, 700)) - lineAtTop(scrolled))).toBeLessThan(2);
+  });
+
+  it('Fit width never draws a narrow canvas past 100%, and centers one that fits whole', () => {
     // A phone's page: its width alone would fit at about 350%.
-    expect(fitView(home, 390, 3000, 1200, 700, insets)).toMatchObject({ x: Math.round((1200 - 390) / 2), zoom: 1 });
+    expect(fitWidth(home, 390, 3000, 1200, 700, insets)).toMatchObject({ x: Math.round((1200 - 390) / 2), zoom: 1 });
+    const whole = fitWidth(home, 600, 400, 1200, 700, insets);
+    if (!whole) throw new Error('nothing to fit');
+    const box = onScreen(whole, 600, 400);
+    expect(Math.abs((box.top - 52) - (700 - 64 - box.bottom))).toBeLessThanOrEqual(2);
+  });
+
+  it('a canvas opens in Fit view, and in Fit width when its height makes the whole too small to read', () => {
+    expect(openFit(1700, 1100, 1200, 700, insets)).toBe('view');
+    expect(openFit(1300, 6000, 1200, 700, insets)).toBe('width');
+    // A wide canvas is under 50% either way, and Fit view is as large as its width allows.
+    expect(openFit(4000, 1100, 1200, 700, insets)).toBe('view');
   });
 
   it('has nothing to fit while the content or the view has no size', () => {
-    expect(fitView(home, 0, 0, 1200, 700)).toBeNull();
-    expect(fitView(home, 600, 400, 0, 0)).toBeNull();
+    expect(fitView(0, 0, 1200, 700)).toBeNull();
+    expect(fitView(600, 400, 0, 0)).toBeNull();
+    expect(fitWidth(home, 0, 0, 1200, 700)).toBeNull();
+    expect(zoomFloor(0, 0, 1200, 700)).toBe(MIN_ZOOM);
   });
 
   it('holds boards that fit where it centered them, until they no longer fit', () => {
@@ -193,6 +269,8 @@ describe('insetsAtZoom', () => {
 describe('sanitizeView', () => {
   it('takes a finite view and clamps its zoom, and refuses anything else', () => {
     expect(sanitizeView({ x: 1, y: 2, zoom: 9 })).toEqual({ x: 1, y: 2, zoom: MAX_ZOOM });
+    // A tall canvas's Fit view goes under MIN_ZOOM, and reopens there.
+    expect(sanitizeView({ x: 1, y: 2, zoom: 0.07 })).toEqual({ x: 1, y: 2, zoom: 0.07 });
     expect(sanitizeView({ x: Number.NaN, y: 2, zoom: 1 })).toBeNull();
     expect(sanitizeView({ x: 1, y: 2 })).toBeNull();
     expect(sanitizeView('view')).toBeNull();
@@ -205,10 +283,16 @@ describe('acceptBoardHeight', () => {
   it('takes a taller report and ignores one that is the same height or not a number', () => {
     expect(acceptBoardHeight(start, 1400)).toEqual({ height: 1400, changes: 1, lastChange: 900 });
     expect(acceptBoardHeight(start, 500)).toBeNull();
-    expect(acceptBoardHeight(start, 501)).toBeNull();
     expect(acceptBoardHeight(start, '900')).toBeNull();
     expect(acceptBoardHeight(start, Number.POSITIVE_INFINITY)).toBeNull();
     expect(acceptBoardHeight(start, 10 ** 9)?.height).toBe(MAX_BOARD_HEIGHT);
+  });
+
+  it('takes a first report one pixel off, ignores a later one, and still follows a real change after it', () => {
+    const first = acceptBoardHeight(start, 499);
+    expect(first).toEqual({ height: 499, changes: 1, lastChange: 0 });
+    expect(first ? acceptBoardHeight(first, 498) : 'unreached').toBeNull();
+    expect(first ? acceptBoardHeight(first, 300) : null).toEqual({ height: 300, changes: 2, lastChange: -199 });
   });
 
   it('shrinks to a short drawing, so a card on a wide board leaves no empty frame under it', () => {
@@ -236,6 +320,11 @@ describe('acceptBoardHeight', () => {
     const second = first ? acceptBoardHeight(first, 200) : null;
     expect(second).toEqual({ height: 400, changes: MAX_BOARD_HEIGHT_CHANGES, lastChange: -400 });
     expect(second ? acceptBoardHeight(second, 900) : 'unreached').toBeNull();
+  });
+
+  it('takes a second shrink the content made by itself, such as a web font that loads late', () => {
+    const first = acceptBoardHeight({ height: 800, changes: 0, lastChange: 0 }, 400);
+    expect(first ? acceptBoardHeight(first, 360, true) : null).toEqual({ height: 360, changes: 2, lastChange: -40 });
   });
 
   it('stops after the cap on changes', () => {

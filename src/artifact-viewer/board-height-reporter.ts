@@ -1,10 +1,11 @@
 /**
  * The script every artifact board page carries (#1370). A board is a sandboxed frame with an
  * opaque origin, so the viewer cannot read its height; the board posts it instead, and the
- * viewer takes it only from that board's own frame. Opened on its own (no parent), it does
- * nothing. The loopback server adds it to each HTML file it serves (`artifact-server.ts`), and
- * the web demo's build adds it to the recorded boards it ships (`demo/vite.config.mts`), since a
- * static server adds nothing.
+ * viewer takes it only from that board's own frame. It posts the color that fills the page too,
+ * for the box behind the board (#1467). Opened on its own (no parent), it does nothing. The
+ * loopback server adds it to each HTML file it serves (`artifact-server.ts`), and the web demo's
+ * build adds it to the recorded boards it ships (`demo/vite.config.mts`), since a static server
+ * adds nothing.
  */
 import { MOUSE_BACK_BUTTON } from '../shared/artifacts/artifact-viewer-protocol';
 
@@ -13,6 +14,8 @@ const MOUSE_MIDDLE_BUTTON = 1;
 /** `WheelEvent.deltaMode` when a wheel reports lines, and the pixels one line counts as. */
 const WHEEL_DELTA_LINE = 1;
 const WHEEL_LINE_PIXELS = 16;
+/** The longest a board waits for what is arriving before it looks again at what still is. */
+const ARRIVAL_CHECK_MS = 1000;
 
 /**
  * The characters that matter inside an inline script. After JSON.stringify only `<` and `>`
@@ -26,8 +29,11 @@ function toUnicodeEscape(character: string): string {
   return `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`;
 }
 
-/** The script, posting to `origin` only; the demo, whose origin a build cannot know, passes `*`. */
-export function boardHeightReporter(origin: string): string {
+/**
+ * The script, posting to `origin` only; the demo, whose origin a build cannot know, passes `*`. A
+ * published page passes `*` too, with no gestures: it has no canvas to pan, and the browser's own zoom stays.
+ */
+export function boardHeightReporter(origin: string, options: { gestures: boolean } = { gestures: true }): string {
   const target = JSON.stringify(origin).replace(UNSAFE_SCRIPT_CHARACTERS, toUnicodeEscape);
   // A live board takes the pointer and the keyboard, so it also hands the
   // canvas what stays the canvas's on a live board (#1370): a middle-button
@@ -49,12 +55,73 @@ export function boardHeightReporter(origin: string): string {
   // body with nothing measurable in it (a drawing in pseudo-elements) is its
   // own box. The body is watched too, because its content can change inside a
   // frame taller than it, which leaves the root's size alone.
-  const measure = 'const measure=()=>{const body=document.body;if(!body)return document.documentElement.scrollHeight;'
-    + 'const style=getComputedStyle(body);let bottom=-1;'
-    + 'for(const element of body.getElementsByTagName(\'*\')){const box=element.getBoundingClientRect();if(box.height>0&&box.bottom>bottom)bottom=box.bottom;}'
+  //
+  // An element counts only as far down as the boxes around it let it show
+  // (`shownBottom`): a screenshot cropped by an `overflow: hidden` box put its
+  // hidden part under the board as empty space. An inline box and a table's rows
+  // and columns crop nothing, whatever their `overflow`. An absolute or fixed
+  // element is cropped only by a box it is placed in: for a fixed one, that takes
+  // a transform or another property that holds it.
+  //
+  // Only an element lower than the lowest so far is checked, and `boxOf` reads
+  // each box around it once a measure, so a long list in a scrolling box does not
+  // read the same boxes again for every row.
+  const boxOf = 'const boxOf=(element,boxes)=>{let box=boxes.get(element);if(box)return box;const style=getComputedStyle(element);'
+    + 'const holds=[style.transform,style.translate,style.rotate,style.scale,style.filter,style.backdropFilter,style.perspective].some((value)=>value&&value!==\'none\')'
+    + '||/paint|layout|strict|content/.test(style.contain)||/transform|translate|rotate|scale|filter|perspective|contain/.test(style.willChange);'
+    + 'const crops=(style.overflowY!==\'visible\'||/paint|strict|content/.test(style.contain))'
+    + '&&!/^(inline|contents|table-(row|column)(-group)?|table-(header|footer)-group)$/.test(style.display);'
+    + 'box={position:style.position,holds,edge:crops?element.getBoundingClientRect().bottom:Infinity};'
+    + 'boxes.set(element,box);return box;};';
+  const shownBottom = 'const shownBottom=(element,body,bottom,floor,boxes)=>{let position=boxOf(element,boxes).position;'
+    + 'for(let parent=element.parentElement;parent&&parent!==body&&bottom>floor;parent=parent.parentElement){'
+    + 'const box=boxOf(parent,boxes);'
+    + 'if(!box.holds&&(position===\'fixed\'||(position===\'absolute\'&&box.position===\'static\')))continue;'
+    + 'bottom=Math.min(bottom,box.edge);position=box.position;}return bottom;};';
+  const measure = boxOf + shownBottom + 'const measure=()=>{const wide=[];const body=document.body;if(!body)return{bottom:document.documentElement.scrollHeight,wide};'
+    + 'const widen=(element,box)=>{if(box.top+window.scrollY<=1&&box.left<=1&&box.right>=window.innerWidth-1)wide.push([element,box.bottom+window.scrollY]);};widen(body,body.getBoundingClientRect());'
+    + 'const style=getComputedStyle(body);let bottom=-1;const boxes=new Map();'
+    + 'for(const element of body.getElementsByTagName(\'*\')){const box=element.getBoundingClientRect();widen(element,box);if(box.height>0&&box.bottom>bottom)bottom=Math.max(bottom,shownBottom(element,body,box.bottom,bottom,boxes));}'
     + 'bottom=bottom<0?body.getBoundingClientRect().bottom:bottom+(parseFloat(style.paddingBottom)||0)+(parseFloat(style.borderBottomWidth)||0);'
-    + 'return bottom+(parseFloat(style.marginBottom)||0)+window.scrollY;};';
-  return `<script>(()=>{if(window.parent===window)return;${measure}let last=-1;const post=()=>{const height=Math.ceil(measure());if(height!==last){last=height;window.parent.postMessage({kngBoardHeight:height},${target});}};const observer=new ResizeObserver(post);observer.observe(document.documentElement);if(document.body)observer.observe(document.body);addEventListener('load',post);post();${gestures}})();</script>`;
+    + 'return{bottom:bottom+(parseFloat(style.marginBottom)||0)+window.scrollY,wide};};';
+  // The color that fills the page: the opaque background of the last element in the page's order
+  // that covers the whole page, since a later one is usually drawn over an earlier one, else the
+  // page's own. Null when neither is there, or when a fill leaves part of the page uncovered, and
+  // the box behind the board stays white. An image over the color changes nothing: a dot grid on a
+  // dark board is still a dark board. `wide` is what `measure` found at the page's top, from one
+  // side to the other.
+  const fillColor = 'const solid=(element)=>{const color=getComputedStyle(element).backgroundColor||\'\';return color&&!color.startsWith(\'rgba(\')&&!color.includes(\'/\')?color:null;};'
+    + 'const fillColor=(height,wide)=>{if(!document.body)return null;for(const [element,bottom] of wide.reverse()){if(bottom<height-1)continue;'
+    + 'const color=solid(element);if(color&&element.checkVisibility?.({opacityProperty:true,visibilityProperty:true})!==false)return color;}'
+    + 'return solid(document.documentElement)||solid(document.body);};';
+  // The first color is always sent, null too: a frame that went to another page still has the last
+  // page's color behind it. The height is rounded, never rounded up: Chromium draws an edge on the
+  // nearest pixel, so a dark element 905.4px tall ends at 905, and a 906px frame had a white row.
+  //
+  // Nothing is measured before the page has a box. A board is drawn by a process of its own,
+  // where `load` can run before the first layout: the window has its size, every box is 0, and the
+  // report of 0 shrank the board. The sizing then stopped wherever the next reports left it, so the
+  // same board opened at one height and then another. The first layout measures it, through the
+  // observer. A page still loading is not measured empty or without its web font either.
+  //
+  // A height that changed while the frame kept its own is the content's own change (a font or a
+  // picture that loaded), which `acceptBoardHeight` takes as it is. The frame's height is the one
+  // its layout used: `innerHeight` can change before `vh` does.
+  const post = `let last=-1;let lastColor;let lastFrame=-1;const post=()=>{const frame=(document.scrollingElement||document.documentElement).clientHeight;if(frame===0||document.documentElement.getBoundingClientRect().width===0)return;`
+    + `const {bottom,wide}=measure();const height=Math.round(bottom);if(document.readyState!=='complete'&&(height===0||document.fonts?.status==='loading'))return;const own=last>=0&&frame===lastFrame;lastFrame=frame;`
+    + `if(height!==last){last=height;const message={kngBoardHeight:height};if(own)message.kngOwnChange=true;window.parent.postMessage(message,${target});}`
+    + `const color=fillColor(bottom,wide);if(color!==lastColor){lastColor=color;window.parent.postMessage({kngBoardColor:color},${target});}};`;
+  // Content that slides or scales into place is first measured on its way, and no box changes size
+  // when it arrives, so the page is measured again once all such animations have ended, and not at
+  // each one's end: a board takes only so many heights (`MAX_BOARD_HEIGHT_CHANGES`). They are looked
+  // for at the load, since one a script starts fires no event, and when a style starts one. One that
+  // repeats for good, follows a scroll or has a playback rate of 0 is not waited for. They are
+  // looked for again every `ARRIVAL_CHECK_MS`, since one a script pauses on its way never ends. A
+  // transition is left out: it is how a hover moves a card, and that must not resize the board.
+  const settled = 'const arriving=(animation)=>!(animation instanceof CSSTransition)&&animation.playState===\'running\'&&animation.playbackRate!==0&&animation.timeline===document.timeline&&animation.effect?.getComputedTiming().endTime!==Infinity;'
+    + `let resting=false;const atRest=async()=>{if(resting)return;resting=true;for(let moving;(moving=document.getAnimations().filter(arriving)).length>0;)await Promise.race([Promise.allSettled(moving.map((animation)=>animation.finished)),new Promise((resolve)=>setTimeout(resolve,${ARRIVAL_CHECK_MS}))]);resting=false;post();};`
+    + 'addEventListener(\'load\',atRest);addEventListener(\'animationstart\',atRest);';
+  return `<script>(()=>{if(window.parent===window)return;${measure}${fillColor}${post}const observer=new ResizeObserver(post);observer.observe(document.documentElement);if(document.body)observer.observe(document.body);addEventListener('load',post);addEventListener('resize',post);post();document.fonts?.ready.then(post);${settled}${options.gestures ? gestures : ''}})();</script>`;
 }
 
 /** `html` with `addition` before its last `</body>`, or at its end when it has none. */

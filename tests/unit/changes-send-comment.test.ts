@@ -42,13 +42,16 @@ const { RefusalError } = await import('../../src/shared/error-reporting/refusal'
 
 let projectRoot: string;
 let hasLiveSession: boolean;
+let startPending: boolean;
+let writable: boolean;
 const submitContent = vi.fn<(...callArguments: unknown[]) => Promise<void>>();
 
 function fakeContext(): never {
   return {
     sessionManager: {
       findLiveSessionByTaskId: () => (hasLiveSession ? { id: SESSION_ID } : null),
-      isWritable: () => true,
+      isWritable: () => writable,
+      agentStartPending: () => startPending,
       getSessionCommandCwd: () => projectRoot,
       getSessionAgentName: () => null,
     },
@@ -87,6 +90,8 @@ beforeEach(() => {
   submitContent.mockReset();
   submitContent.mockResolvedValue(undefined);
   hasLiveSession = true;
+  startPending = false;
+  writable = true;
 });
 
 afterEach(() => {
@@ -115,6 +120,33 @@ describe('sendChangesComment with no live agent', () => {
 
     await expect(sending).rejects.toBeInstanceOf(RefusalError);
     await expect(sending).rejects.toThrow('The held queue is full');
+  });
+});
+
+describe('sendChangesComment to an agent that is still starting', () => {
+  it('holds the comment for that session, cut to the hold limit, and says it was sent', async () => {
+    startPending = true;
+
+    await expect(sendChangesComment(fakeContext(), 'task-1', input(longDiff(60_000)))).resolves.toEqual({ outcome: 'sent' });
+
+    expect(submitContent).not.toHaveBeenCalled();
+    const held = hoisted.holdTaskMessage.mock.calls[0][1] as { sentToSession?: string; message: string };
+    expect(held.sentToSession).toBe(SESSION_ID);
+    expect(held.message.length).toBeLessThanOrEqual(MOVE_MESSAGE_MAX_CHARS);
+    // Held text names no capture file, so none is written.
+    expect(captureFiles()).toEqual([]);
+  });
+});
+
+describe('sendChangesComment to a live session that cannot take a paste', () => {
+  it('holds the comment for that session and says it is held', async () => {
+    writable = false;
+
+    await expect(sendChangesComment(fakeContext(), 'task-1', input('+x'))).resolves.toEqual({ outcome: 'held' });
+
+    expect(submitContent).not.toHaveBeenCalled();
+    const held = hoisted.holdTaskMessage.mock.calls[0][1] as { sentToSession?: string };
+    expect(held.sentToSession).toBe(SESSION_ID);
   });
 });
 

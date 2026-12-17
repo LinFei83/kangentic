@@ -14,6 +14,7 @@ import { trackFeatureUsed, isKnownAnalyticsFeature } from '../analytics/usage';
 import { ProjectRepository } from '../db/repositories/project-repository';
 import { ProjectGroupRepository } from '../db/repositories/project-group-repository';
 import { SessionManager } from '../pty/session-manager';
+import { anyAgentWorking } from '../pty/agent-safe-point';
 import { setImportScriptShellLookup } from '../boards';
 import { UtilityPtyHostTransport } from '../pty/host/utility-pty-host-transport';
 import { setSqliteBusyContextSource } from '../analytics/error-reporting';
@@ -104,6 +105,7 @@ import { MobileBridgeService } from '../mobile-bridge/mobile-bridge-service';
 import { BoardEventBus } from '../mobile-bridge/board-event-bus';
 import { DesktopNotifier } from '../notifications/desktop-notifier';
 import { AppBadge } from '../notifications/app-badge';
+import { DesignAgentHold } from '../notifications/design-agent-hold';
 import { createAppBadgeDisplay } from '../notifications/app-badge-display';
 import { effectiveNotificationConfig } from '../../shared/notifications/notification-settings';
 import { agentSessionCap } from '../../shared/agent/agent-session-cap';
@@ -120,7 +122,7 @@ import { canResumeConversationById } from '../agent/shared/workflow-agent-capabi
 import { mayReadPlaceUnattended, placeOfRecord } from '../agent/shared/cli-target';
 import { broadcast } from '../pop-out/window-broadcast';
 import { popOutWindowManager } from '../pop-out/pop-out-window-manager';
-import { popOutInstanceKey } from '../../shared/pop-out/pop-out';
+import { taskDetailPopOutKey } from '../../shared/pop-out/pop-out';
 import { startPlanApprovalWriter } from '../plan-approval/plan-approval-writer';
 import { reapTaskLeftovers } from './helpers/task-cleanup';
 import { isShuttingDown } from '../shutdown-state';
@@ -180,8 +182,11 @@ export function registerAllIpc(mainWindow: BrowserWindow, mcpServerHandle: McpHt
   const ptyHostTransport = new UtilityPtyHostTransport({
     projectsDir: PATHS.projectsDir,
     stallAtQuitFilePath: path.join(PATHS.configDir, PTY_HOST_STALL_AT_QUIT_FILE_NAME),
+    // Read only when a heartbeat stalls, long after the session manager below exists. This
+    // reference is why that one's type is written out: inferred, it would depend on itself.
+    agentWorking: () => anyAgentWorking(sessionManager),
   });
-  const sessionManager = new SessionManager({ ptyHostTransport });
+  const sessionManager: SessionManager = new SessionManager({ ptyHostTransport });
   setImportScriptShellLookup(() => sessionManager.getShell());
   ptyHostTransport.start();
   // A `SQLITE_BUSY` report names who else may have held the lock: the
@@ -343,6 +348,7 @@ export function registerAllIpc(mainWindow: BrowserWindow, mcpServerHandle: McpHt
   const notificationConfigNow = () => effectiveNotificationConfig(requireContext().configManager.load().notifications);
   const desktopNotifier = new DesktopNotifier({
     sessionManager,
+    designAgentHold: new DesignAgentHold(sessionManager),
     getNotificationConfig: notificationConfigNow,
     getActiveProjectId: () => requireContext().currentProjectId ?? undefined,
     isWindowFocused: () => {
@@ -490,11 +496,13 @@ export function registerAllIpc(mainWindow: BrowserWindow, mcpServerHandle: McpHt
     sessionManager,
     // No worktree is removed after a Command Terminal's reap, so its verdict goes nowhere.
     // Whether it finished does: nothing else ever reaps a Command Terminal's tag.
-    reap: async (projectPath, task, wslDistros) => {
+    reap: async (projectPath, task, wslDistros, reportHold) => {
       let incomplete = false;
       await reapTaskLeftovers(requireContext(), projectPath, [task], {
         wslDistros,
         skipStopScript: true,
+        caller: 'command_terminal',
+        reportHold,
         onIncomplete: () => { incomplete = true; },
       });
       return incomplete ? 'failed' : 'done';
@@ -680,8 +688,8 @@ export function registerAllIpc(mainWindow: BrowserWindow, mcpServerHandle: McpHt
   // away from (its saved layout).
   sessionManager.setTaskWindowLookup((projectId, taskId) => {
     if (detailOwnerRegistry.ownerOf(projectId, taskId) !== null) return true;
-    // Its Artifacts view in a window of its own is the task open too.
-    if (popOutWindowManager.listOpenKeys().includes(popOutInstanceKey('artifacts', { projectId, taskId }))) return true;
+    // Its own window counts from the moment it opens, before it reports what it holds.
+    if (popOutWindowManager.listOpenKeys().includes(taskDetailPopOutKey(projectId, taskId))) return true;
     const { configManager, currentProjectId } = requireContext();
     return isTaskLeftOpenInBackground(configManager.load().workspaceByProject, currentProjectId, projectId, taskId);
   });

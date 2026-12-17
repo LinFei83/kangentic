@@ -19,6 +19,24 @@ const hoisted = vi.hoisted(() => ({
   /** The pages `webContents.fromId` knows, by id. */
   guests: new Map<number, { isDestroyed: () => boolean; getType: () => string; hostWebContents: unknown }>(),
   originalFromAnyLink: vi.fn(),
+  designAgentPublishing: vi.fn(),
+  designAgentSessionFor: vi.fn(),
+  buildPublish: vi.fn(),
+  artifactPicture: vi.fn(),
+  /** The folder that stands for the SSH host's disk, and what the store was asked to reach on it. */
+  hostDisk: '',
+  hostReached: vi.fn(),
+}));
+
+// A Publish's build and the Design agent are doubled: what is pinned is how the handler wires them.
+vi.mock('../../src/main/artifacts/design-agent', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/main/artifacts/design-agent')>(),
+  designAgentPublishing: hoisted.designAgentPublishing,
+  designAgentSessionFor: hoisted.designAgentSessionFor,
+}));
+vi.mock('../../src/main/artifacts/local/publish-build', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/main/artifacts/local/publish-build')>(),
+  buildPublish: hoisted.buildPublish,
 }));
 
 vi.mock('electron', () => ({
@@ -28,11 +46,27 @@ vi.mock('electron', () => ({
   },
   webContents: { fromId: (id: number) => hoisted.guests.get(id) ?? null },
 }));
+// A picture is drawn on a hidden page (artifact-still.test.ts): here, only what Copy image asks it for.
+vi.mock('../../src/main/artifacts/local/artifact-still', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/main/artifacts/local/artifact-still')>(),
+  artifactPicture: hoisted.artifactPicture,
+}));
 // A link's page is loaded in a real window; the retake guard is what these tests are about.
 vi.mock('../../src/main/artifacts/local/artifact-originals', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/main/artifacts/local/artifact-originals')>(),
   originalFromAnyLink: hoisted.originalFromAnyLink,
 }));
+// A remote project's store, over a folder here: the host scripts have their own tests in local-artifact-store.test.ts.
+vi.mock('../../src/main/artifacts/local/host-artifact-fs', async (importOriginal) => {
+  const { localArtifactFs } = await import('../../src/main/artifacts/local/artifact-fs');
+  return {
+    ...await importOriginal<typeof import('../../src/main/artifacts/local/host-artifact-fs')>(),
+    hostArtifactFs: (access: { hostId: string }, hostProjectFolder: string, folder?: string) => {
+      hoisted.hostReached(access.hostId, hostProjectFolder);
+      return localArtifactFs(hoisted.hostDisk, folder);
+    },
+  };
+});
 vi.mock('../../src/main/db/database', () => ({
   getProjectDb: () => hoisted.projectDb,
 }));
@@ -44,12 +78,18 @@ const { localArtifactEvents, artifactPlaceFor, artifactStoreFor } = await import
 const { closeArtifactServer } = await import('../../src/main/artifacts/local/artifact-server');
 const { runProjectMigrations } = await import('../../src/main/db/migrations');
 const { isLiveLinkGuest } = await import('../../src/main/artifacts/local/live-link-guests');
+const { setHostAccessLookup } = await import('../../src/main/remote/host-transfer');
 const { IPC } = await import('../../src/shared/ipc-channels');
 const { RefusalError } = await import('../../src/shared/error-reporting/refusal');
 const { withTaskLock } = await import('../../src/main/ipc/task-lifecycle-lock');
+const { createArtifactPublisher, setActiveArtifactPublisher, NO_PUBLISHING_AGENT } = await import('../../src/main/artifacts/local/artifact-publish');
+const { inDeliveryOrder } = await import('../../src/main/artifacts/local/artifact-delivery');
 
+import type { HostAccess } from '../../src/main/remote/host-transfer';
 import type { IpcContext } from '../../src/main/ipc/ipc-context';
-import type { LocalArtifactsChangedEvent } from '../../src/shared/types';
+import type { ArtifactLinkCopy, ArtifactPublishing, LocalArtifact, LocalArtifactsChangedEvent } from '../../src/shared/types';
+import type { PublishRequest } from '../../src/main/artifacts/local/artifact-publish';
+import type { PublishBuildInput } from '../../src/main/artifacts/local/publish-build';
 
 const { broadcast } = await import('../../src/main/pop-out/window-broadcast');
 
@@ -57,6 +97,8 @@ const { broadcast } = await import('../../src/main/pop-out/window-broadcast');
 const mainWindowStub = { id: 'main-window-stub' };
 
 const PROJECT_ID = 'project-1';
+const REMOTE_PROJECT_ID = 'project-remote';
+const REMOTE = { hostId: 'host-1', path: '/home/dev/project' };
 const TASK_ID = 'e6c16486-2e84-4348-85f6-a36480245a20';
 const MISSING_TASK_ID = '11111111-2e84-4348-85f6-a36480245a20';
 
@@ -72,7 +114,10 @@ function context(): IpcContext {
     // The Design agent's lifecycle listeners register on it; these tests run no agent.
     sessionManager: { on: vi.fn() },
     projectRepo: {
-      getById: (projectId: string) => (projectId === PROJECT_ID ? { id: PROJECT_ID, path: projectDirectory, remote: null } : null),
+      getById: (projectId: string) => {
+        if (projectId === PROJECT_ID) return { id: PROJECT_ID, path: projectDirectory, remote: null };
+        return projectId === REMOTE_PROJECT_ID ? { id: REMOTE_PROJECT_ID, path: projectDirectory, remote: REMOTE } : null;
+      },
     },
   } as unknown as IpcContext;
 }
@@ -123,6 +168,10 @@ beforeEach(() => {
   hoisted.handlers.clear();
   hoisted.guests.clear();
   hoisted.originalFromAnyLink.mockReset();
+  hoisted.designAgentPublishing.mockReset();
+  hoisted.designAgentSessionFor.mockReset();
+  hoisted.buildPublish.mockReset();
+  hoisted.artifactPicture.mockReset();
   events = [];
   recordEvent = (event) => { events.push(event); };
   localArtifactEvents.on('changed', recordEvent);
@@ -130,6 +179,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setActiveArtifactPublisher(null);
   localArtifactEvents.removeAllListeners('changed');
   database.close();
   fs.rmSync(projectDirectory, { recursive: true, force: true, maxRetries: 3 });
@@ -397,6 +447,19 @@ describe('ARTIFACTS_COPY_PICTURE refusals', () => {
   });
 });
 
+describe('ARTIFACTS_COPY_PICTURE with nothing drawn', () => {
+  // The purpose picks the report's level: only Copy image shows its failure, so only it is an error.
+  it('asks for the picture as a copy and answers false', async () => {
+    const artifactId = await seedArtifact(1);
+    await expect(call(IPC.ARTIFACTS_COPY_PICTURE, TASK_ID, artifactId, PROJECT_ID, 1, 0)).resolves.toBe(false);
+    expect(hoisted.artifactPicture).toHaveBeenCalledTimes(1);
+    expect(hoisted.artifactPicture.mock.calls[0][4]).toBe('copy');
+  });
+});
+
+/** What the page loader answers for a link that opened. */
+const opened = (original: Record<string, unknown>) => ({ outcome: 'opened', original });
+
 describe('ARTIFACTS_RETAKE_ORIGINAL', () => {
   const LINK = 'https://example.test/pricing';
   const link = (overrides: Record<string, unknown> = {}) => store().saveOriginal({
@@ -409,12 +472,12 @@ describe('ARTIFACTS_RETAKE_ORIGINAL', () => {
   });
 
   beforeEach(() => {
-    hoisted.originalFromAnyLink.mockResolvedValue({
+    hoisted.originalFromAnyLink.mockResolvedValue(opened({
       name: 'Pricing page',
       kind: 'web',
       url: LINK,
       files: [{ path: 'index.html', bytes: Buffer.from('<p>the page as it is now</p>') }],
-    });
+    }));
   });
 
   it('takes a link\'s copy again while the link has no version, and announces it', async () => {
@@ -449,12 +512,23 @@ describe('ARTIFACTS_RETAKE_ORIGINAL', () => {
     expect(hoisted.originalFromAnyLink).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['can\'t be opened now', { outcome: 'unopened' }],
+    ['may show a sign-in', { outcome: 'opened', original: { name: 'Not found', kind: 'web', url: LINK, provisional: true, files: [{ path: 'index.html', bytes: Buffer.from('<p>404</p>') }] } }],
+  ])('keeps the copy it has, and announces nothing, when the page %s', async (_case, answer) => {
+    const artifact = await link();
+    hoisted.originalFromAnyLink.mockResolvedValue(answer);
+    const returned = await call(IPC.ARTIFACTS_RETAKE_ORIGINAL, TASK_ID, artifact.id, PROJECT_ID) as { name: string; original: { bytes: number } };
+    expect(returned).toMatchObject({ name: 'Pricing page', original: { bytes: artifact.original?.bytes } });
+    expect(events).toEqual([]);
+  });
+
   // #1452: a copy taken while the page showed a sign-in kept that page's title after the retake.
   it('renames a copy nobody named to the page it shows now, and refreshes the card index', async () => {
     const artifact = await link({ name: 'Sign in - Claude' });
-    hoisted.originalFromAnyLink.mockResolvedValue({
+    hoisted.originalFromAnyLink.mockResolvedValue(opened({
       name: 'Checkout review', kind: 'web', url: LINK, files: [{ path: 'index.html', bytes: Buffer.from('<p>review</p>') }],
-    });
+    }));
     const retaken = await call(IPC.ARTIFACTS_RETAKE_ORIGINAL, TASK_ID, artifact.id, PROJECT_ID) as { name: string };
     expect(retaken.name).toBe('Checkout review');
     expect((await store().get(TASK_ID, artifact.id))?.name).toBe('Checkout review');
@@ -483,15 +557,20 @@ describe('ARTIFACTS_RETAKE_ORIGINAL', () => {
 describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
   const LINK = 'https://claude.ai/artifact/ExampleLink1234';
   const page = { name: 'Checkout review', kind: 'claude', url: LINK, files: [{ path: 'index.html', bytes: Buffer.from('<p>review</p>') }] };
+  const snapshot = async (url: string, taskId = TASK_ID) => {
+    const copy = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, taskId, url, PROJECT_ID) as ArtifactLinkCopy;
+    if (copy.outcome !== 'saved') throw new Error('The link did not open.');
+    return copy.artifact;
+  };
 
   // #1452: two requests ten seconds apart while the first page still loaded made two copies.
   it('makes one copy for two requests of one link while the first is still loading', async () => {
-    let finishLoad: (value: typeof page) => void = () => undefined;
+    let finishLoad: (value: ReturnType<typeof opened>) => void = () => undefined;
     hoisted.originalFromAnyLink.mockImplementation(() => new Promise((resolve) => { finishLoad = resolve; }));
-    const first = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as Promise<{ id: string }>;
-    const second = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as Promise<{ id: string }>;
+    const first = snapshot(LINK);
+    const second = snapshot(LINK);
     await vi.waitFor(() => expect(hoisted.originalFromAnyLink).toHaveBeenCalledTimes(1));
-    finishLoad(page);
+    finishLoad(opened(page));
     const [firstCopy, secondCopy] = await Promise.all([first, second]);
     expect(secondCopy.id).toBe(firstCopy.id);
     expect(await store().list(TASK_ID)).toHaveLength(1);
@@ -499,18 +578,88 @@ describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
   });
 
   it('hands back the copy the task already holds, and loads nothing', async () => {
-    hoisted.originalFromAnyLink.mockResolvedValue(page);
-    const copy = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as { id: string };
+    hoisted.originalFromAnyLink.mockResolvedValue(opened(page));
+    const copy = await snapshot(LINK);
     hoisted.originalFromAnyLink.mockClear();
-    const again = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as { id: string };
+    const again = await snapshot(LINK);
     expect(again.id).toBe(copy.id);
     expect(hoisted.originalFromAnyLink).not.toHaveBeenCalled();
     expect(await store().list(TASK_ID)).toHaveLength(1);
   });
 
+  it('saves and announces nothing for a link that can\'t be opened, and loads it again on the next ask', async () => {
+    hoisted.originalFromAnyLink.mockResolvedValue({ outcome: 'unopened' });
+    await expect(call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID)).resolves.toEqual({ outcome: 'unopened' });
+    expect(await store().list(TASK_ID)).toEqual([]);
+    expect(fs.existsSync(path.join(projectDirectory, '.kangentic', 'artifacts', TASK_ID))).toBe(false);
+    expect(events).toEqual([]);
+
+    hoisted.originalFromAnyLink.mockResolvedValue(opened(page));
+    expect((await snapshot(LINK)).name).toBe('Checkout review');
+  });
+
+  // An older build saved claude.ai's "Page not found" as the copy (#1470): the link counts as
+  // never copied, and the copy that opens takes that record's place.
+  it.each([
+    ['takes the name the page shows now', false, 'Checkout review'],
+    ['keeps a name a person chose', true, 'Header work'],
+  ])('fills an old stand-in where it is, and %s', async (_case, renamed, expectedName) => {
+    const held = await store().saveOriginal({ taskId: TASK_ID, name: 'Page not found', kind: 'claude', url: LINK, files: [{ path: 'index.html', bytes: Buffer.from('<p>404</p>') }] });
+    if (renamed) await store().rename(TASK_ID, held.id, 'Header work');
+    const recordPath = path.join(projectDirectory, '.kangentic', 'artifacts', TASK_ID, held.id, 'artifact.json');
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as { original: Record<string, unknown> };
+    record.original.standIn = true;
+    fs.writeFileSync(recordPath, JSON.stringify(record));
+
+    hoisted.originalFromAnyLink.mockResolvedValue({ outcome: 'unopened' });
+    await expect(call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID)).resolves.toEqual({ outcome: 'unopened' });
+    expect((await store().get(TASK_ID, held.id))?.original?.standIn).toBe(true);
+
+    hoisted.originalFromAnyLink.mockResolvedValue(opened(page));
+    const filled = await snapshot(LINK);
+    expect(filled).toMatchObject({ id: held.id, name: expectedName });
+    expect(filled.original?.standIn).toBeUndefined();
+    expect(await store().list(TASK_ID)).toHaveLength(1);
+  });
+
+  describe('on an SSH project', () => {
+    const ask = () => call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, REMOTE_PROJECT_ID);
+
+    beforeEach(() => {
+      hoisted.hostDisk = fs.mkdtempSync(path.join(os.tmpdir(), 'kangentic-host-disk-'));
+      hoisted.hostReached.mockReset();
+      setHostAccessLookup((hostId) => ({ hostId } as HostAccess));
+    });
+
+    afterEach(() => {
+      setHostAccessLookup(null);
+      fs.rmSync(hoisted.hostDisk, { recursive: true, force: true, maxRetries: 3 });
+    });
+
+    it('saves nothing for a link that can\'t be opened, then its copy on the host and never here', async () => {
+      hoisted.originalFromAnyLink.mockResolvedValue({ outcome: 'unopened' });
+      await expect(ask()).resolves.toEqual({ outcome: 'unopened' });
+      const onHost = path.join(hoisted.hostDisk, '.kangentic', 'artifacts', TASK_ID);
+      expect(fs.existsSync(onHost)).toBe(false);
+
+      hoisted.originalFromAnyLink.mockResolvedValue(opened(page));
+      const copy = await ask() as ArtifactLinkCopy;
+      if (copy.outcome !== 'saved') throw new Error('The link did not open.');
+      expect(fs.readFileSync(path.join(onHost, copy.artifact.id, 'original', 'index.html'), 'utf8')).toBe('<p>review</p>');
+      expect(fs.existsSync(path.join(projectDirectory, '.kangentic'))).toBe(false);
+      expect(hoisted.hostReached).toHaveBeenCalledWith(REMOTE.hostId, REMOTE.path);
+    });
+
+    it('refuses before it loads the page while the host is away', async () => {
+      setHostAccessLookup(null);
+      await expect(ask()).rejects.toThrow('host is not available');
+      expect(hoisted.originalFromAnyLink).not.toHaveBeenCalled();
+    });
+  });
+
   it('names the copy after the link\'s name on the task, else the page title', async () => {
-    hoisted.originalFromAnyLink.mockResolvedValue({ ...page, name: 'Sign in - Claude' });
-    const untitled = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as { id: string; name: string; nameChosen?: true };
+    hoisted.originalFromAnyLink.mockResolvedValue(opened({ ...page, name: 'Sign in - Claude' }));
+    const untitled = await snapshot(LINK);
     expect(untitled.name).toBe('Sign in - Claude');
     expect(untitled.nameChosen).toBeUndefined();
 
@@ -519,16 +668,16 @@ describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
       JSON.stringify([{ url: named, name: 'Checkout review', name_from: 'publish', source: 'publish', added_at: '2026-01-01T00:00:00.000Z' }]),
       TASK_ID,
     );
-    hoisted.originalFromAnyLink.mockResolvedValue({ ...page, url: named, name: 'Sign in - Claude' });
-    const copy = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, named, PROJECT_ID) as { name: string };
+    hoisted.originalFromAnyLink.mockResolvedValue(opened({ ...page, url: named, name: 'Sign in - Claude' }));
+    const copy = await snapshot(named);
     expect(copy.name).toBe('Checkout review');
   });
 
   it('clears a failed load, so the next request for the same link loads again', async () => {
     hoisted.originalFromAnyLink.mockRejectedValueOnce(new Error('page did not load'));
-    hoisted.originalFromAnyLink.mockResolvedValueOnce(page);
+    hoisted.originalFromAnyLink.mockResolvedValueOnce(opened(page));
     await expect(call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID)).rejects.toThrow('page did not load');
-    const retried = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as { id: string };
+    const retried = await snapshot(LINK);
     expect(retried.id).toEqual(expect.any(String));
     expect(hoisted.originalFromAnyLink).toHaveBeenCalledTimes(2);
     expect(await store().list(TASK_ID)).toHaveLength(1);
@@ -538,10 +687,10 @@ describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
     const other = 'https://claude.ai/artifact/OtherLink5678';
     const finishers: Array<() => void> = [];
     hoisted.originalFromAnyLink.mockImplementation((request: { url: URL }) => new Promise((resolve) => {
-      finishers.push(() => resolve({ ...page, url: request.url.href }));
+      finishers.push(() => resolve(opened({ ...page, url: request.url.href })));
     }));
-    const first = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as Promise<{ id: string }>;
-    const second = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, other, PROJECT_ID) as Promise<{ id: string }>;
+    const first = snapshot(LINK);
+    const second = snapshot(other);
     await vi.waitFor(() => expect(hoisted.originalFromAnyLink).toHaveBeenCalledTimes(2));
     for (const finish of finishers) finish();
     const [firstCopy, secondCopy] = await Promise.all([first, second]);
@@ -556,10 +705,10 @@ describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
     database.prepare(`INSERT INTO tasks (id, display_id, title, description, swimlane_id, position, created_at, updated_at) VALUES (?, 2, 'Other task', '', 'lane-1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`).run(otherTaskId);
     const finishers: Array<() => void> = [];
     hoisted.originalFromAnyLink.mockImplementation(() => new Promise((resolve) => {
-      finishers.push(() => resolve(page));
+      finishers.push(() => resolve(opened(page)));
     }));
-    const first = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, LINK, PROJECT_ID) as Promise<{ id: string; taskId: string }>;
-    const second = call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, otherTaskId, LINK, PROJECT_ID) as Promise<{ id: string; taskId: string }>;
+    const first = snapshot(LINK);
+    const second = snapshot(LINK, otherTaskId);
     // Every load that starts is finished, so no promise stays in the handler's map for a later test.
     const finish = setInterval(() => { for (const done of finishers.splice(0)) done(); }, 5);
     const [firstCopy, secondCopy] = await Promise.all([first, second]).finally(() => clearInterval(finish));
@@ -576,7 +725,7 @@ describe('ARTIFACTS_SNAPSHOT_ORIGINAL', () => {
       taskId: TASK_ID, name: 'Written copy', kind: 'web', url: 'HTTPS://Example.com/a',
       files: [{ path: 'index.html', bytes: Buffer.from('<p>a</p>') }],
     });
-    const again = await call(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, TASK_ID, '  https://example.com/a ', PROJECT_ID) as { id: string };
+    const again = await snapshot('  https://example.com/a ');
     expect(again.id).toBe(copy.id);
     expect(hoisted.originalFromAnyLink).not.toHaveBeenCalled();
     expect(await store().list(TASK_ID)).toHaveLength(1);
@@ -626,5 +775,148 @@ describe('scope refusals', () => {
     // Nothing above reached the store.
     expect(await recordedVersions(artifactId)).toEqual([1]);
     expect(events).toEqual([]);
+  });
+});
+
+describe('ARTIFACTS_PUBLISH', () => {
+  const PUBLISHING = { limits: { fileBytes: 1024 } } as unknown as ArtifactPublishing;
+  const BUILT = { form: 'page', files: ['index.html'], previousUrl: null, calls: { lines: ['upload index.html'], resultsToCreate: 1, resultsToUpdate: 1 } };
+
+  function deferred<Value = void>() {
+    let resolve!: (value: Value) => void;
+    const promise = new Promise<Value>((settle) => { resolve = settle; });
+    return { promise, resolve };
+  }
+
+  /** The real publisher over doubled edges: the paste is `submit`, everything else is inert. */
+  function publisherSubmitting(submit: (sessionId: string, payload: string) => Promise<void>) {
+    return createArtifactPublisher({
+      now: () => 1,
+      setTimer: () => null,
+      clearTimer: () => undefined,
+      submit,
+      briefFor: () => '',
+      briefed: () => undefined,
+      accountOf: () => null,
+      taskTitleOf: () => 'Task',
+      buttonShown: () => false,
+      bind: async () => undefined,
+      ended: () => undefined,
+      report: () => undefined,
+      reportNoLink: () => undefined,
+    });
+  }
+
+  it('hands the build the version, the artifact, its store and the drawings of the folder the agent runs in', async () => {
+    const worktree = path.join(projectDirectory, 'worktree-a');
+    database.prepare('UPDATE tasks SET worktree_path = ? WHERE id = ?').run(worktree, TASK_ID);
+    const artifactId = await seedArtifact(2);
+    hoisted.designAgentPublishing.mockReturnValue(PUBLISHING);
+    hoisted.buildPublish.mockResolvedValue(BUILT);
+    const unfinished = { url: 'https://example.com/page', form: 'page' as const, files: ['index.html'] };
+    let request: PublishRequest | undefined;
+    setActiveArtifactPublisher({
+      publish: async (given: PublishRequest) => { request = given; await given.build?.(await given.store.get(TASK_ID, artifactId) as LocalArtifact, unfinished); },
+    } as unknown as ReturnType<typeof createArtifactPublisher>);
+
+    await call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 1, PROJECT_ID);
+
+    expect(request).toMatchObject({ projectId: PROJECT_ID, taskId: TASK_ID, artifactId, version: 1 });
+    expect(hoisted.buildPublish).toHaveBeenCalledTimes(1);
+    const input = hoisted.buildPublish.mock.calls[0][0] as PublishBuildInput;
+    expect(input.version).toBe(1);
+    expect(input.artifact.id).toBe(artifactId);
+    expect(input.store).toBe(request?.store);
+    expect(input.publishing).toBe(PUBLISHING);
+    expect(input.unfinished).toBe(unfinished);
+    // The worktree's own drawings, not the project folder's.
+    expect(input.drawings.root).toBe(path.join(worktree, '.kangentic', 'drawings'));
+  });
+
+  it('builds for the version the person chose, not the latest', async () => {
+    const artifactId = await seedArtifact(3);
+    hoisted.designAgentPublishing.mockReturnValue(PUBLISHING);
+    hoisted.buildPublish.mockResolvedValue(BUILT);
+    setActiveArtifactPublisher({
+      publish: async (given: PublishRequest) => { await given.build?.(await given.store.get(TASK_ID, artifactId) as LocalArtifact, null); },
+    } as unknown as ReturnType<typeof createArtifactPublisher>);
+
+    await call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 2, PROJECT_ID);
+
+    expect((hoisted.buildPublish.mock.calls[0][0] as PublishBuildInput).version).toBe(2);
+  });
+
+  it('offers no build when no Design agent can publish, so the publisher refuses and nothing is written', async () => {
+    const artifactId = await seedArtifact(1);
+    hoisted.designAgentPublishing.mockReturnValue(null);
+    setActiveArtifactPublisher(publisherSubmitting(async () => undefined));
+
+    await expect(call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 1, PROJECT_ID)).rejects.toThrow(NO_PUBLISHING_AGENT);
+    await expect(call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 1, PROJECT_ID)).rejects.toBeInstanceOf(RefusalError);
+    expect(hoisted.buildPublish).not.toHaveBeenCalled();
+    expect(hoisted.designAgentSessionFor).not.toHaveBeenCalled();
+  });
+
+  it('refuses a build for a task that left the board while the Publish waited', async () => {
+    const artifactId = await seedArtifact(1);
+    hoisted.designAgentPublishing.mockReturnValue(PUBLISHING);
+    setActiveArtifactPublisher({
+      publish: async (given: PublishRequest) => {
+        database.prepare('DELETE FROM tasks WHERE id = ?').run(TASK_ID);
+        await given.build?.(await given.store.get(TASK_ID, artifactId) as LocalArtifact, null);
+      },
+    } as unknown as ReturnType<typeof createArtifactPublisher>);
+
+    await expect(call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 1, PROJECT_ID)).rejects.toThrow('That task is no longer on the board.');
+    expect(hoisted.buildPublish).not.toHaveBeenCalled();
+  });
+
+  /** A Publish through the real publisher, its build held until `releaseBuild`. */
+  async function publishWithBuildHeld() {
+    const artifactId = await seedArtifact(1);
+    hoisted.designAgentPublishing.mockReturnValue(PUBLISHING);
+    hoisted.designAgentSessionFor.mockResolvedValue('design-session');
+    const buildHeld = deferred();
+    hoisted.buildPublish.mockImplementation(async () => { await buildHeld.promise; return BUILT; });
+    const submitted: string[] = [];
+    setActiveArtifactPublisher(publisherSubmitting(async (sessionId) => { submitted.push(sessionId); }));
+    const publishing = call(IPC.ARTIFACTS_PUBLISH, TASK_ID, artifactId, 1, PROJECT_ID);
+    // The build has started once the session is resolved and the artifact read.
+    await vi.waitFor(() => expect(hoisted.buildPublish).toHaveBeenCalledTimes(1));
+    return { publishing, submitted, releaseBuild: buildHeld.resolve };
+  }
+
+  it('builds outside the task\'s delivery queue, so a message sent meanwhile goes in first', async () => {
+    const { publishing, submitted, releaseBuild } = await publishWithBuildHeld();
+    const order: string[] = [];
+    const message = inDeliveryOrder(PROJECT_ID, TASK_ID, async () => { order.push('message'); });
+    // A negative assertion has no condition to poll: the message either ran while the build was held or it did not.
+    const winner = await Promise.race([message.then(() => 'message'), new Promise<string>((settle) => { setTimeout(() => settle('waited'), 100); })]);
+    expect(winner).toBe('message');
+    expect(submitted).toEqual([]);
+
+    releaseBuild();
+    await publishing;
+    await message;
+    expect(order).toEqual(['message']);
+    expect(submitted).toEqual(['design-session']);
+  });
+
+  it('pastes inside the task\'s delivery queue, behind a message already waiting', async () => {
+    const { publishing, submitted, releaseBuild } = await publishWithBuildHeld();
+    const messageRunning = deferred();
+    const messageStarted = deferred();
+    const message = inDeliveryOrder(PROJECT_ID, TASK_ID, async () => { messageStarted.resolve(); await messageRunning.promise; });
+    await messageStarted.promise;
+
+    releaseBuild();
+    // Nothing to poll for a paste that must not happen yet: give it the time it would need.
+    await new Promise<void>((settle) => { setTimeout(settle, 100); });
+    expect(submitted).toEqual([]);
+
+    messageRunning.resolve();
+    await message;
+    await publishing;
+    expect(submitted).toEqual(['design-session']);
   });
 });

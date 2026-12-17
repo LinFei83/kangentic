@@ -28,6 +28,24 @@ export function designGuideBlock(guide: string): string {
 }
 
 /**
+ * Texts an agent reads together, with the guide in them once. Each held note was written for an agent
+ * that has no guide yet, so each carries one. The newest guide goes where the first one stood, ahead
+ * of every note it is for, and the other blocks are taken out.
+ */
+export function withOneGuide(texts: readonly string[]): string[] {
+  const blocks = new RegExp(`(${GUIDE_OPEN}\\n${GUIDE_REPLACES}\\n[\\s\\S]*?\\n${GUIDE_CLOSE})(\\n?)`, 'g');
+  const newest = texts.flatMap((text) => [...text.matchAll(blocks)]).at(-1)?.[1];
+  if (newest === undefined) return [...texts];
+  let placed = false;
+  return texts.map((text) => text.replace(blocks, (_match, _block: string, lineEnd: string) => {
+    if (placed) return '';
+    placed = true;
+    // The end of line is the replaced block's own: a guide that ended its message has none.
+    return newest + lineEnd;
+  }));
+}
+
+/**
  * The guide a text carries in a block, or null when it carries none. The last block wins, as it does
  * for the agent that reads them. Line endings are read as `\n`, since a typed message may carry `\r\n`.
  */

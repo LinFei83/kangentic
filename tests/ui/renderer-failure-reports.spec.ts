@@ -37,7 +37,7 @@
  */
 import { test, expect, chromium, type Browser, type Locator, type Page, type Route } from '@playwright/test';
 import path from 'node:path';
-import { launchPage, createProject, waitForViteReady, gotoVite, fireSessionData, markSessionFirstOutput, expectNoFrameHold, toastCountRightNow } from './helpers';
+import { launchPage, createProject, waitForViteReady, gotoVite, fireSessionData, markSessionFirstOutput, expectNoFrameHold, toastCountRightNow, openCommandTerminal } from './helpers';
 
 const MOCK_SCRIPT = path.join(__dirname, 'mock-electron-api.js');
 const VITE_URL = `http://localhost:${process.env.PLAYWRIGHT_VITE_PORT || '5173'}`;
@@ -422,6 +422,7 @@ test.describe('failure reports from the renderer, on a board with a project', ()
       window.electronAPI.sessions.spawnTransient = async () => { throw new Error(message); };
     }, noHandlerMessage('session:spawnTransient'));
     await page.keyboard.press('Control+Shift+P');
+    await page.locator('[data-testid="command-terminal-start-new"]').click();
     await expect(toastTitled(page, "Couldn't start Command Terminal")).toBeVisible({ timeout: 5000 });
     await expectOneReport(page, { area: 'command_terminal', operation: 'spawn', errorName: 'Error' });
   });
@@ -520,6 +521,12 @@ const SEEDED_CONFIG = `
       worktree_path: '/mock/renderer-failure-worktree', branch_name: 'feature/renderer-failure', pr_number: null, pr_url: null, base_branch: 'main',
       labels: [], priority: 0, archived_at: null, created_at: ts, updated_at: ts,
     });
+    // A canvas the Artifacts view opens on, named with the user's text.
+    window.__mockLocalArtifacts = { '${TASK_ID}': [{
+      id: 'art-failure', taskId: '${TASK_ID}', name: '${USER_TEXT}', kind: 'canvas', original: null,
+      versions: [{ number: 1, savedAt: ts, bytes: 2048 }, { number: 2, savedAt: ts, bytes: 4096 }],
+      nextVersion: 3, createdAt: ts, updatedAt: ts,
+    }] };
     // The running task's conversation, which the viewer polls while the session lives.
     var transcriptSeeds = {};
     transcriptSeeds['${SESSION_ID}'] = {
@@ -851,6 +858,233 @@ test.describe('failure reports from the renderer, on a running task', () => {
     await closeTaskWindow();
   });
 
+  test('Artifacts view: each way the viewer page fails reports its own words, and the expected ones report nothing', async () => {
+    test.slow();
+    await clearToasts(page);
+    await page.locator('[data-swimlane-name="Code Review"]').locator(`text=${USER_TEXT}`).first().click();
+    await page.locator('[data-testid="task-detail-dialog"]').waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByTestId('artifacts-view-toggle').click();
+    const webview = page.getByTestId('artifact-viewer-webview');
+    const card = page.getByTestId('artifacts-view-card').first();
+    await expect(webview.or(card)).toHaveCount(1, { timeout: 5000 });
+    if (await card.count()) await card.click();
+    await webview.waitFor({ state: 'attached' });
+    const failure = page.getByTestId('artifact-viewer-failure');
+
+    /** What the page in the webview answers. A string that starts with "throw" rejects, and "held" waits for the test. */
+    interface PageAnswers { show: unknown; presence: string; polls: unknown[] }
+    interface ViewerHost {
+      __viewerPage: PageAnswers & {
+        presenceAsks: number;
+        showAsks: number;
+        heldShows: Array<(result: unknown) => void>;
+        heldPresences: Array<(presence: string) => void>;
+        heldPolls: Array<(events: unknown[]) => void>;
+      };
+    }
+    await page.evaluate(() => {
+      const element = document.querySelector('[data-testid="artifact-viewer-webview"]');
+      if (!element) throw new Error('no viewer webview');
+      const host = window as unknown as ViewerHost;
+      host.__viewerPage = { show: { ok: true }, presence: 'present', polls: [], presenceAsks: 0, showAsks: 0, heldShows: [], heldPresences: [], heldPolls: [] };
+      Object.assign(element, {
+        getWebContentsId: () => 31,
+        executeJavaScript: async (code: string) => {
+          const answers = host.__viewerPage;
+          if (code.includes('.show(')) {
+            answers.showAsks += 1;
+            if (answers.show === 'held') return new Promise((resolve) => { answers.heldShows.push(resolve); });
+            if (typeof answers.show === 'string') throw new Error(answers.show);
+            return answers.show;
+          }
+          if (code.includes('readyState')) {
+            answers.presenceAsks += 1;
+            if (answers.presence === 'gone') throw new Error('the page went away');
+            if (answers.presence === 'held') return new Promise((resolve) => { answers.heldPresences.push(resolve); });
+            return answers.presence;
+          }
+          if (code.includes('.next()')) {
+            if (answers.polls.length === 0) return new Promise(() => undefined);
+            const poll = answers.polls.shift();
+            if (poll === 'held') return new Promise((resolve) => { answers.heldPolls.push(resolve); });
+            if (typeof poll === 'string') throw new Error(poll);
+            return poll;
+          }
+          return undefined;
+        },
+      });
+    });
+
+    /** A fresh load of the viewer page that answers this way. */
+    async function loadViewer(answers: Partial<PageAnswers>): Promise<void> {
+      await clearReports(page);
+      await page.evaluate((next) => {
+        const host = window as unknown as ViewerHost;
+        Object.assign(host.__viewerPage, { show: { ok: true }, presence: 'present', polls: [], presenceAsks: 0, showAsks: 0, heldPresences: [], heldPolls: [] }, next);
+        document.querySelector('[data-testid="artifact-viewer-webview"]')?.dispatchEvent(new Event('dom-ready'));
+      }, answers);
+    }
+    const presenceAsks = () => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.presenceAsks);
+    const failed = (reason: string) => ({ ok: false, reason, detail: `${USER_TEXT} in canvas.json` });
+    const failedEvent = (reason: string) => ({ type: 'failed', version: 2, reason, detail: `${USER_TEXT} in canvas.json` });
+    const artifacts = (operation: string, errorName = 'Error') => ({ area: 'artifacts', operation, errorName });
+
+    for (const reason of ['bad_manifest', 'load_failed', 'no_token']) {
+      await test.step(`a show that answers ${reason} reports once, though its event says so too`, async () => {
+        await loadViewer({ show: failed(reason), polls: [[failedEvent(reason)]] });
+        await expect(failure).toContainText(USER_TEXT);
+        await expectOneReport(page, artifacts(`viewer_${reason}`));
+      });
+    }
+
+    await test.step('a version deleted under the open view shows and reports nothing', async () => {
+      await loadViewer({ show: failed('not_found'), polls: [[failedEvent('not_found')]] });
+      await expect(failure).toContainText("This version's files are gone.");
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('a show whose page has no viewer reports viewer_script_missing, and one whose viewer threw reports viewer_show', async () => {
+      await loadViewer({ show: `throw ${USER_TEXT}`, presence: 'missing' });
+      await expectOneReport(page, artifacts('viewer_script_missing'));
+      await loadViewer({ show: `throw ${USER_TEXT}`, presence: 'present' });
+      await expectOneReport(page, artifacts('viewer_show'));
+    });
+
+    for (const presence of ['gone', 'other_page']) {
+      await test.step(`a show and a poll whose page is ${presence} report nothing`, async () => {
+        await loadViewer({ show: `throw ${USER_TEXT}`, presence, polls: ['throw'] });
+        await expect.poll(presenceAsks).toBe(2);
+        await expect(failure).toContainText("Couldn't load this artifact.");
+        expect(await readReports(page)).toEqual([]);
+      });
+    }
+
+    const showAsks = () => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.showAsks);
+
+    await test.step('a show overtaken by a newer load reports nothing', async () => {
+      await loadViewer({ show: 'held' });
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.heldShows.length)).toBe(1);
+      await loadViewer({ show: { ok: true } });
+      // The newer load asked for its own show, so React has cancelled the held one. The next step
+      // covers an answer that lands before that.
+      await expect.poll(showAsks).toBe(1);
+      await page.evaluate((result) => {
+        for (const resolve of (window as unknown as ViewerHost).__viewerPage.heldShows.splice(0)) resolve(result);
+      }, failed('load_failed'));
+      await expect(failure).toHaveCount(0);
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('a show answered before the newer load is rendered reports nothing', async () => {
+      await loadViewer({ show: 'held' });
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.heldShows.length)).toBe(1);
+      // One synchronous step: the page loads again and the held answer arrives, so the old show's
+      // continuation runs in a microtask, before React commits the new load and cancels that show.
+      await page.evaluate((result) => {
+        const host = window as unknown as ViewerHost;
+        host.__viewerPage.show = { ok: true };
+        document.querySelector('[data-testid="artifact-viewer-webview"]')?.dispatchEvent(new Event('dom-ready'));
+        for (const resolve of host.__viewerPage.heldShows.splice(0)) resolve(result);
+      }, failed('load_failed'));
+      // The new load asked for its own show (the first load asked once), which succeeded.
+      await expect.poll(showAsks).toBe(2);
+      await expect(failure).toHaveCount(0);
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('a show that threw, whose presence answer comes after the page loaded again, reports nothing', async () => {
+      const heldPresenceCount = () => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.heldPresences.length);
+      await loadViewer({ show: `throw ${USER_TEXT}`, presence: 'held' });
+      await expect.poll(heldPresenceCount).toBe(1);
+      // One synchronous step: the page loads again and the held answer arrives, so the show's
+      // continuation runs in a microtask, before React commits the new load and cancels the old show.
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerHost;
+        host.__viewerPage.show = { ok: true };
+        host.__viewerPage.presence = 'present';
+        document.querySelector('[data-testid="artifact-viewer-webview"]')?.dispatchEvent(new Event('dom-ready'));
+        for (const resolve of host.__viewerPage.heldPresences.splice(0)) resolve('present');
+      });
+      // The new load asked for its own show (the first load asked once), which succeeded.
+      await expect.poll(showAsks).toBe(2);
+      await expect(failure).toHaveCount(0);
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('a poll answered after the page loaded again reports nothing', async () => {
+      await loadViewer({ polls: ['held'] });
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerHost).__viewerPage.heldPolls.length)).toBe(1);
+      // One synchronous step, as above: the old page's events arrive before React stops its loop.
+      await page.evaluate((event) => {
+        const host = window as unknown as ViewerHost;
+        document.querySelector('[data-testid="artifact-viewer-webview"]')?.dispatchEvent(new Event('dom-ready'));
+        for (const resolve of host.__viewerPage.heldPolls.splice(0)) resolve([event]);
+      }, failedEvent('load_failed'));
+      await expect.poll(showAsks).toBe(2);
+      await expect(failure).toHaveCount(0);
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('an event that throws reports viewer_event, and the event after it is still heard', async () => {
+      await page.evaluate((message) => {
+        const localArtifacts = window.electronAPI.localArtifacts as unknown as { pickElement: unknown };
+        (window as unknown as { __realPickElement: unknown }).__realPickElement = localArtifacts.pickElement;
+        localArtifacts.pickElement = () => { throw new TypeError(message); };
+      }, LEAKY_TYPE_ERROR_MESSAGE);
+      try {
+        const pick = { type: 'pick', pickId: 1, board: 0, boardTitle: USER_TEXT, frameUrl: '', x: 1, y: 1 };
+        await loadViewer({ polls: [[pick, failedEvent('not_found')]] });
+        await expect(failure).toContainText("This version's files are gone.");
+        await expectOneReport(page, artifacts('viewer_event', 'TypeError'));
+      } finally {
+        await page.evaluate(() => {
+          const localArtifacts = window.electronAPI.localArtifacts as unknown as { pickElement: unknown };
+          localArtifacts.pickElement = (window as unknown as { __realPickElement: unknown }).__realPickElement;
+        });
+      }
+    });
+
+    await test.step('a poll that fails while the viewer is there is asked again, and reports viewer_events_lost only once it keeps failing', async () => {
+      await loadViewer({ polls: ['throw', 'throw', [failedEvent('not_found')]] });
+      await expect(failure).toContainText("This version's files are gone.");
+      expect(await readReports(page)).toEqual([]);
+      await loadViewer({ polls: [`throw ${USER_TEXT}`, `throw ${USER_TEXT}`, `throw ${USER_TEXT}`] });
+      await expectOneReport(page, artifacts('viewer_events_lost'));
+    });
+
+    await test.step('a poll that answers clears the count of failed polls, so failures with an answer between them report nothing', async () => {
+      // Two failures, an answer, two failures: four failed polls in all, never three in a row.
+      // The first answer is a harmless `live` event. The last is a version gone, which shows and
+      // reports nothing, so the failure on screen shows the loop read its last entry.
+      await loadViewer({ polls: ['throw', 'throw', [{ type: 'live', board: 0 }], 'throw', 'throw', [failedEvent('not_found')]] });
+      await expect(failure).toContainText("This version's files are gone.");
+      // Every failed poll asked whether the viewer is there.
+      expect(await presenceAsks()).toBe(4);
+      expect(await readReports(page)).toEqual([]);
+    });
+
+    await test.step('a viewer page that does not load shows and reports viewer_page_load, and an aborted or inner load does not', async () => {
+      const failLoad = (errorCode: number, isMainFrame: boolean) => page.evaluate((fields) => {
+        const event = Object.assign(new Event('did-fail-load'), { ...fields, validatedURL: 'http://127.0.0.1/Fix Acme billing' });
+        document.querySelector('[data-testid="artifact-viewer-webview"]')?.dispatchEvent(event);
+      }, { errorCode, isMainFrame });
+      await loadViewer({});
+      await expect(failure).toHaveCount(0);
+      await failLoad(-3, true);
+      await failLoad(-102, false);
+      await expect(failure).toHaveCount(0);
+      expect(await readReports(page)).toEqual([]);
+
+      await failLoad(-102, true);
+      await expect(failure).toContainText("Couldn't load this artifact.");
+      await expectOneReport(page, artifacts('viewer_page_load'));
+      expect((await readReports(page))[0].contexts).toEqual({ viewer_page: { error_code: -102 } });
+    });
+
+    await page.getByTestId('artifacts-view-toggle').click();
+    await closeTaskWindow();
+  });
+
   test('Conversation viewer: a live poll that throws in the renderer reports conversation/live_poll', async () => {
     // The first poll tick is 2.5 s after the viewer mounts.
     test.slow();
@@ -921,7 +1155,7 @@ test.describe('failure reports from the renderer, on a running task', () => {
       await page.getByTestId('command-terminal-earlier-menu-resume').click();
     };
 
-    await page.keyboard.press('Control+Shift+P');
+    await openCommandTerminal(page);
     await expect(commandWindow).toHaveCount(1, { timeout: 5000 });
     await expect(page.getByTestId('command-terminal-earlier-row')).toHaveCount(2, { timeout: 5000 });
 
@@ -949,7 +1183,7 @@ test.describe('failure reports from the renderer, on a running task', () => {
       await clearReports(page);
       await clearToasts(page);
       await setSpawnMode('none');
-      await page.keyboard.press('Control+Shift+P');
+      await openCommandTerminal(page);
       await expect(commandWindow).toHaveCount(1, { timeout: 5000 });
       await setSpawnMode('branch');
       await page.getByTestId('branch-picker-chip').click();

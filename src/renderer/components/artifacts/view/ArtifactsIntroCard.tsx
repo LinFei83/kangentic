@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { ArrowRight, ArrowUp, Check, Scan } from 'lucide-react';
+import { ArrowRight, ArrowUp, Check, Maximize, Maximize2 } from 'lucide-react';
 import { focusIsInTypingSurface } from '../../../utils/terminal-arrival-focus';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { ArtifactSourceIcon } from './ArtifactCard';
@@ -18,7 +18,8 @@ function FeatureTile({ picture, title, line }: { picture: ReactNode; title: Reac
       >
         {picture}
       </div>
-      <div className="px-3 py-2">
+      {/* Balanced: a translation that needs a second line never leaves one character on it. */}
+      <div className="text-balance px-3 py-2">
         <div className="text-sm font-medium text-fg">{title}</div>
         <div className="text-xs text-fg-muted">{line}</div>
       </div>
@@ -91,7 +92,7 @@ export function ArtifactsIntroCard({ onDismiss }: ArtifactsIntroCardProps) {
         ref={cardRef}
         role="dialog"
         aria-labelledby="artifacts-intro-title"
-        className="flex max-h-full w-full max-w-[860px] flex-col gap-3 overflow-y-auto rounded-xl border border-edge bg-surface-raised p-4 shadow-xl [scrollbar-width:thin]"
+        className="flex max-h-full w-full max-w-[860px] flex-col gap-3 overflow-y-auto rounded-xl border border-edge bg-surface-raised p-4 shadow-xl"
         data-testid="artifacts-intro-card"
       >
         <div>
@@ -152,7 +153,9 @@ export function ArtifactsIntroCard({ onDismiss }: ArtifactsIntroCardProps) {
               <span className="flex h-8 items-center overflow-hidden rounded-lg border border-edge bg-surface-raised text-xs text-fg-tertiary shadow">
                 <span className="px-2 tabular-nums">{i18n.number(0.8, { style: 'percent' })}</span>
                 <span className="h-full w-px bg-edge" />
-                <span className="flex h-full items-center bg-surface-hover px-2.5 text-fg"><Scan size={13} /></span>
+                <span className="flex h-full items-center px-2.5"><Maximize size={13} /></span>
+                <span className="h-full w-px bg-edge" />
+                <span className="flex h-full items-center bg-surface-hover px-2.5 text-fg"><Maximize2 size={13} /></span>
               </span>
             )}
           />

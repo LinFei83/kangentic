@@ -43,6 +43,7 @@ import type {
   SessionIdHookLoadPhase,
   SessionIdLoginEvidence,
   SessionIdStoreEvidence,
+  SpawnFolderTrust,
   SpawnHookTrust,
 } from '../../shared/types';
 import {
@@ -53,12 +54,12 @@ import {
 } from './lifecycle/session-id-manager';
 import { cliIdentitySinceDetection, type CliIdentitySinceDetection } from '../agent/shared/cli-identity';
 import { cliVersionTag } from '../agent/shared/cli-version-tag';
-import { batchShimEnvironmentOf, batchShimGiveUpDetailOf, isWindowsBatchShim, type BatchShimGiveUpDetail } from '../agent/shared/npm-shim-target';
+import { batchShimEnvironmentOf, batchShimGiveUpDetailOf, batchShimProgramsOf, isNpmShimCandidate, isWindowsBatchShim, shimProgramStateOf, type BatchShimGiveUpDetail } from '../agent/shared/npm-shim-target';
 import { isPlainSetupScriptExit, WorktreeSetupScriptError } from '../git/worktree-errors';
 import { isAgentAccountKind } from '../../shared/agent/agent-accounts';
 import { isPermissionMode } from '../../shared/workflows/workflow-run-settings';
 import type { AgentProcessPresence } from './host/agent-process-presence';
-import { classifyLaunchOutput, isLaunchOutputClass, launchOutputDetailTags, type LaunchOutputClass } from './launch-output-class';
+import { classifyLaunchOutput, isLaunchOutputClass, launchOutputDetailTags, type LaunchOutputClass, type TypedInput } from './launch-output-class';
 import { networkStateIfKnown, networkStateNow, type NetworkState } from './launch-network-state';
 import { AGENT_READY_CEILING_MS, AGENT_START_CEILING_MS } from './lifecycle/agent-output-tracker';
 import { parseWslShellSpec } from './process-tag/task-process-tag';
@@ -191,6 +192,22 @@ function checkableCliPathOf(session: ManagedSession): string | null {
 }
 
 /**
+ * What kind of file the command's head is, by its extension alone: an `exe`, a `batch`
+ * shim cmd runs a program of its own from, the `ps1` one PowerShell runs in its place
+ * (`resolveShimLaunch`), or `other`, which every POSIX CLI is.
+ * Sentry DESKTOP-76 and 3Q on 0.72.0 could not say: with `unrecognized_term` `other`,
+ * an `exe` head rules out a shim whose program is gone. `unknown` when no path was
+ * recorded, or a bare name the shell looks up. Nothing is read from the file.
+ */
+function commandHeadKindTag(session: ManagedSession): string {
+  const head = session.agentCliPath;
+  if (!head || !/[\\/]/.test(head)) return 'unknown';
+  if (isWindowsBatchShim(head)) return 'batch';
+  if (/\.ps1$/i.test(head)) return 'ps1';
+  return /\.exe$/i.test(head) ? 'exe' : 'other';
+}
+
+/**
  * Whether the command head still resolves to the file detection found
  * (`cli-identity.ts`): `changed` is a CLI replaced, repointed or removed under a
  * running app since detection, which the macOS install behind DESKTOP-2E and
@@ -208,6 +225,11 @@ function commandHeadSinceDetectionTag(session: ManagedSession): CliIdentitySince
 function shellPrintedTag(session: ManagedSession): string {
   if (typeof session.agentOutputAt === 'number') return 'after_launch';
   return typeof session.firstOutputAt === 'number' ? 'before_launch' : 'none';
+}
+
+/** Whether a person typed into the session (`Session.hasUserInput`). */
+function userInputTag(session: ManagedSession): string {
+  return session.hasUserInput === true ? 'yes' : 'no';
 }
 
 /** The attempt a session is: a retry is the second, and there is no third. */
@@ -234,6 +256,8 @@ function resumeEvidenceTagsOf(session: ManagedSession): Record<string, string> {
     ...(evidence.account ? { resume_account: evidence.account } : {}),
     ...(evidence.transcriptFolder ? { resume_transcript_folder: evidence.transcriptFolder } : {}),
     ...(evidence.transcriptMessages ? { resume_transcript_messages: evidence.transcriptMessages } : {}),
+    // Which step of the proof that the conversation is gone refused (DESKTOP-7D).
+    ...(evidence.goneCheck ? { resume_gone_check: evidence.goneCheck } : {}),
   };
 }
 
@@ -266,11 +290,14 @@ export function launchTagsOf(session: ManagedSession, now: number = Date.now()):
     // `shim_direct`: a `.cmd` head the line stepped around, so cmd never read it (DESKTOP-4Z).
     typed_route: session.typedRoute ?? 'none',
     command_head: commandHeadTag(session),
+    command_head_kind: commandHeadKindTag(session),
     command_head_since_detection: commandHeadSinceDetectionTag(session),
     shell_printed: shellPrintedTag(session),
     first_output_s: typeof firstOutputAt === 'number' ? secondsBucket(firstOutputAt - startedAtMs) : 'none',
     session_age_s: secondsBucket(now - startedAtMs),
     typed_line_bytes: String(session.typedLineBytes ?? 0),
+    // A person typed into the session, so its last output may answer them (DESKTOP-7Q).
+    user_input: userInputTag(session),
     overlay_ceiling: typeof session.readyCeilingAt === 'number' ? 'tripped' : 'no',
     // The mode and the account kind: a Claude folder account whose settings lost its
     // bypass acceptance stops bypass launches at a warning (DESKTOP-2J). Both are checked
@@ -282,6 +309,7 @@ export function launchTagsOf(session: ManagedSession, now: number = Date.now()):
     // whose hooks are its only start sign ever runs (DESKTOP-76).
     ...(session.hooksRunNode === true ? { node_on_path: nodeOnPathAtSpawnTag(session) } : {}),
     ...hookTrustTagsOf(session),
+    ...folderTrustTagsOf(session),
   };
 }
 
@@ -299,6 +327,22 @@ export function hookTrustTagsOf(session: Pick<ManagedSession, 'hookTrust'>): Rec
   const hookTrust = session.hookTrust;
   if (hookTrust === null || hookTrust === undefined) return {};
   return { hook_trust: SPAWN_HOOK_TRUST_WORDS.has(hookTrust) ? hookTrust : 'other' };
+}
+
+// A Record over the union, as above, so a new word fails typecheck until it is listed here.
+const SPAWN_FOLDER_TRUST_WORDS: ReadonlySet<string> = new Set(Object.keys({
+  written: true, already_trusted: true, already_untrusted: true, untrusted_root: true, quote_in_path: true, write_failed: true, unknown: true,
+} satisfies Record<SpawnFolderTrust, true>));
+
+/**
+ * What came of recording trust for the session's folder before its spawn (`AgentParser.takeSpawnFolderTrust`),
+ * for an agent that says, so a `startup_screen` of `trust_prompt` can be told from a write that failed or was
+ * skipped (DESKTOP-4C). Never the folder itself. No tag for an agent that does not say.
+ */
+export function folderTrustTagsOf(session: Pick<ManagedSession, 'folderTrust'>): Record<string, string> {
+  const folderTrust = session.folderTrust;
+  if (folderTrust === null || folderTrust === undefined) return {};
+  return { folder_trust: SPAWN_FOLDER_TRUST_WORDS.has(folderTrust) ? folderTrust : 'other' };
 }
 
 const HOOK_NODE_STATES: ReadonlySet<string> = new Set<HookNodeState>(['yes', 'login_shell', 'no', 'unknown']);
@@ -372,16 +416,6 @@ export function launchNeverStarted(session: ManagedSession): boolean {
 }
 
 /**
- * Classify a session's output the one way both readers do: the launch report,
- * and the agent-absence sweep's check for a launch whose output already names
- * its cause (`SessionManager.checkPendingLaunchOutput`). A resuming launch asks
- * its adapter about the conversation it resumed.
- */
-export function classifySessionOutput(session: ManagedSession, rawScrollback: string): LaunchOutputClass {
-  return classifyLaunchOutput(rawScrollback, session.agentParser, session.resuming ? session.agentSessionId : null);
-}
-
-/**
  * True for a class that names a cause, which is evidence for any adapter. A
  * startup screen names a cause too but is not one: the agent is still running
  * and waits on it, and a person watching the terminal can answer it, so the
@@ -398,7 +432,7 @@ export function isUserSetupFailureClass(outputClass: LaunchOutputClass): outputC
 
 /**
  * True for a cause a second launch of the same line cannot change. The shell's
- * own classes (`exec_format`, `killed`, `crashed`, `launcher_unreadable`) keep
+ * own classes (`exec_format`, `file_in_use`, `killed`, `crashed`, `launcher_unreadable`) keep
  * their retry: the file under the command can change between two launches, as
  * a CLI update replaces it, and the CLI identity tag exists because it does.
  */
@@ -432,6 +466,11 @@ export interface LaunchFailure {
   outcomeTags?: Promise<Record<string, string>> | null;
   /** `warning` only for a launch the user saw work (`HandledReportLevel`). Defaults to `error`. */
   level?: HandledReportLevel;
+  /**
+   * A start nobody asked for and nobody saw fail. It goes as a `warning`, latched and
+   * grouped apart, so it neither spends nor lowers the report of one somebody waited on.
+   */
+  unwatched?: boolean;
 }
 
 function builtError(stage: LaunchStage, cause: string): Error {
@@ -534,7 +573,7 @@ function logLaunchFailure(failure: LaunchFailure): void {
 export function claimLaunchReport(failure: LaunchFailure): Record<string, string> | null {
   logLaunchFailure(failure);
   const { stage, cause, tags, error } = failure;
-  const key = `${stage}:${cause}:${tags.attempt ?? '1'}:${tags.agent ?? 'none'}:${isUserConfigurationError(error) ? 'excluded' : 'reported'}`;
+  const key = `${stage}:${cause}:${tags.attempt ?? '1'}:${tags.agent ?? 'none'}:${isUserConfigurationError(error) ? 'excluded' : 'reported'}${failure.unwatched ? ':unwatched' : ''}`;
   if (reported.has(key)) return null;
   reported.add(key);
   return {
@@ -564,7 +603,14 @@ export function reportLaunchFailure(failure: LaunchFailure): void {
       ? error
       : fixedMessageCopyOf(error, stage, cause);
   sendAtOutcome(failure.outcomeTags ?? null, (outcomeTags) => {
-    reportHandledError(sent, { ...eventTags, ...outcomeTags }, {}, ['agent-launch', stage, cause], failure.level ?? 'error');
+    reportHandledError(
+      sent,
+      { ...eventTags, ...outcomeTags },
+      {},
+      ['agent-launch', stage, cause, ...(failure.unwatched ? ['unwatched'] : [])],
+      // report-warning: Kangentic started an unwatched agent ahead of any request, and the next message starts it again.
+      failure.unwatched ? 'warning' : failure.level ?? 'error',
+    );
   });
 }
 
@@ -930,10 +976,10 @@ function sendClassifiedFailure(
   cause: string,
   tags: LaunchTags,
   outputClass: LaunchOutputClass,
-  outcomeTags: LaunchFailure['outcomeTags'] = null,
+  options: Pick<LaunchFailure, 'outcomeTags' | 'unwatched'> = {},
 ): void {
-  const shimTags = SHIM_READ_STAGES.has(stage) && outputClass === 'no_such_file' ? batchShimReportTagsOf(session) : {};
-  sendClassOfFailure(stage, cause, { ...tags, ...shimTags }, outputClass, session.id.slice(0, 8), outcomeTags);
+  const shimTags = SHIM_READ_STAGES.has(stage) && mayNameShimsProgram(outputClass, tags) ? batchShimReportTagsOf(session) : {};
+  sendClassOfFailure(stage, cause, { ...tags, ...shimTags }, outputClass, { ...options, sessionLabel: session.id.slice(0, 8) });
 }
 
 /** The send `sendClassifiedFailure` and a recorded abandoned launch share. */
@@ -942,8 +988,7 @@ function sendClassOfFailure(
   cause: string,
   tags: LaunchTags,
   outputClass: LaunchOutputClass,
-  sessionLabel?: string,
-  outcomeTags: LaunchFailure['outcomeTags'] = null,
+  options: Pick<LaunchFailure, 'sessionLabel' | 'outcomeTags' | 'unwatched'> = {},
 ): void {
   const userSetupFailure = isUserSetupFailureClass(outputClass) ? outputClass : null;
   if (userSetupFailure) trackEvent('spawn_failed', { agent: tags.agent, reason: userSetupFailure });
@@ -951,9 +996,8 @@ function sendClassOfFailure(
     stage,
     cause,
     tags: { ...tags, output_class: outputClass },
-    ...(sessionLabel ? { sessionLabel } : {}),
     ...(userSetupFailure ? { error: new AgentUserSetupError(userSetupFailure) } : {}),
-    outcomeTags,
+    ...options,
   });
 }
 
@@ -969,42 +1013,95 @@ export function reportRecordedAbandonedLaunch(tags: LaunchTags): void {
   sendClassOfFailure('abandoned', causeOf(outputClass), tags, outputClass);
 }
 
-/** The stages whose `no_such_file` reads the head's shim: a launch that never ran, or whose agent died at start. */
-const SHIM_READ_STAGES: ReadonlySet<LaunchStage> = new Set<LaunchStage>(['agent_exited', 'never_started']);
+/**
+ * The stages that read the head's shim: a launch that never ran, whose agent died
+ * at start, or that a person gave up on.
+ */
+const SHIM_READ_STAGES: ReadonlySet<LaunchStage> = new Set<LaunchStage>(['agent_exited', 'never_started', 'abandoned']);
 
 /**
- * What the command head's `.cmd` shim says, for a launch on Windows that
- * printed cmd's "cannot find the path". Read now, with one small read of the
- * shim, as `launchRefusal` reads one. The shell ran cmd only because the head
- * is a shim, so something its chain names is missing (Sentry DESKTOP-4Z, whose
- * 4271-byte line was typed whole, so nothing had read the shim).
+ * Whether what a launch printed can be about a program the head's shim starts: cmd's
+ * "cannot find the path", a program that is there and would not start, or a refused
+ * term that is nowhere in the typed line.
+ */
+const SHIM_PROGRAM_CLASSES: ReadonlySet<LaunchOutputClass> = new Set<LaunchOutputClass>(['no_such_file', 'exec_format', 'file_in_use', 'permission_denied']);
+
+function mayNameShimsProgram(outputClass: LaunchOutputClass, tags: LaunchTags): boolean {
+  if (SHIM_PROGRAM_CLASSES.has(outputClass)) return true;
+  return outputClass === 'command_not_found' && (tags.unrecognized_term === 'shim_program' || tags.unrecognized_term === 'other');
+}
+
+/**
+ * The command head when it is a `.cmd`, `.bat` or `.ps1` shim on this computer's disk, or
+ * null. Off Windows, for a WSL shell or a CLI on a host, it is no file this can read.
+ */
+function localShimHeadOf(session: ManagedSession): string | null {
+  const head = session.agentCliPath;
+  if (process.platform !== 'win32' || !head) return null;
+  if (session.hostId || session.cliTarget || parseWslShellSpec(session.shell) !== null) return null;
+  // A Windows path, read the same way on any host that runs this.
+  return path.win32.isAbsolute(head) && isNpmShimCandidate(head) ? head : null;
+}
+
+/**
+ * What the command head's `.cmd` shim says, for a launch on Windows whose output can
+ * be about the shim's own program (`mayNameShimsProgram`). Read now, with one small
+ * read of the shim, as `launchRefusal` reads one. Sentry DESKTOP-4Z printed cmd's
+ * "cannot find the path" for a 4271-byte line typed whole, so nothing had read the
+ * shim, and DESKTOP-76 and 3Q on 0.72.0 a term nowhere in the line.
  *
  * `batch_shim` is the give-up word, or `resolves` for a shim this would start
  * directly. `batch_shim_shape`, `batch_shim_ps1`, `shim_target` and
- * `shim_target_kind` follow it as for a refusal (`batchShimDetailTags`). Fixed
- * words only, never the shim's text or a path. Empty off Windows, for a WSL
- * shell or a CLI on a host (whose head is not on this disk), and for a head
- * that is not a batch shim. The shim is read against the environment its
- * launch read it against, main's with the adapter's variables on top.
+ * `shim_target_kind` follow it as for a refusal (`batchShimDetailTags`).
+ * `shim_program_state` says what is at the program's path now (`shimProgramStateOf`):
+ * `whole` after a launch that could not start it is an update that has since ended, and
+ * `set_aside` one that was cut short. Fixed words only, never the shim's text or a path.
+ * Empty for a head that is not a shim on this disk (`localShimHeadOf`). The shim is read against the
+ * environment its launch read it against, main's with the adapter's variables on top.
  */
 function batchShimReportTagsOf(session: ManagedSession): Record<string, string> {
-  const head = session.agentCliPath;
-  if (process.platform !== 'win32' || !head) return {};
-  if (session.hostId || session.cliTarget || parseWslShellSpec(session.shell) !== null) return {};
-  // A Windows path, read the same way on any host that runs this.
-  if (!path.win32.isAbsolute(head) || !isWindowsBatchShim(head)) return {};
+  const head = localShimHeadOf(session);
+  if (head === null) return {};
   const detail = batchShimGiveUpDetailOf(head, { environment: batchShimEnvironmentOf(session.adapterEnv) });
-  return detail === null ? { batch_shim: 'resolves' } : batchShimDetailTags(detail);
+  const state = shimProgramStateOf(head);
+  if (detail === null) return { batch_shim: 'resolves', shim_program_state: state };
+  // Why the batch reader gave up says nothing true of a PowerShell script npm did not write.
+  if (state === 'unknown' && !isWindowsBatchShim(head)) return { shim_program_state: state };
+  return { ...batchShimDetailTags(detail), shim_program_state: state };
+}
+
+/**
+ * The programs the command head's shim names (`batchShimProgramsOf`), read the first
+ * time they are asked for and kept for this classification: `classifiedOutputOf` runs on
+ * every check of a pending launch, and nearly all of those never ask.
+ */
+function shimProgramsReaderOf(session: ManagedSession): () => readonly string[] {
+  let programs: readonly string[] | null = null;
+  return () => {
+    if (programs === null) {
+      const head = localShimHeadOf(session);
+      programs = head === null ? [] : batchShimProgramsOf(head, { environment: batchShimEnvironmentOf(session.adapterEnv) });
+    }
+    return programs;
+  };
 }
 
 /**
  * The class of what a launch printed, with the tags it adds. Output that named
  * no cause says who wrote it, when it can: a shell's refusal of the typed line
  * and an agent that ran and left read the same.
+ *
+ * Every reader of a launch's output calls this one: the launch report, and
+ * `SessionManager.checkPendingLaunchOutput`, which ends a launch early on it. The
+ * class and its tags get the same typed line, whether a person typed and the programs
+ * the head's shim names, so the tags describe the line that decided. A resuming launch
+ * asks its adapter about the conversation it resumed.
  */
-function classifiedOutputOf(session: ManagedSession, rawScrollback: string): { outputClass: LaunchOutputClass; readTags: LaunchTags } {
-  const outputClass = classifySessionOutput(session, rawScrollback);
-  return { outputClass, readTags: launchOutputDetailTags(rawScrollback, outputClass, session.agentParser, session.typedLine) };
+export function classifiedOutputOf(session: ManagedSession, rawScrollback: string): { outputClass: LaunchOutputClass; readTags: LaunchTags } {
+  const { agentParser, typedLine } = session;
+  const typed: TypedInput = { typedLine, userTyped: session.hasUserInput === true, onHost: Boolean(session.hostId), shimPrograms: shimProgramsReaderOf(session) };
+  const outputClass = classifyLaunchOutput(rawScrollback, agentParser, session.resuming ? session.agentSessionId : null, typed);
+  return { outputClass, readTags: launchOutputDetailTags(rawScrollback, outputClass, agentParser, typed) };
 }
 
 /** What `reportSessionLaunchFailure` takes. */
@@ -1022,6 +1119,8 @@ export interface SessionLaunchFailure {
    * Left out, the report has no such tag.
    */
   agentProcess?: Promise<AgentProcessPresence>;
+  /** See `LaunchFailure.unwatched`. */
+  unwatched?: boolean;
 }
 
 /**
@@ -1035,7 +1134,7 @@ export interface SessionLaunchFailure {
  * since nothing sent then would land.
  */
 export function reportSessionLaunchFailure(failure: SessionLaunchFailure): void {
-  const { session, stage, readOutput, extraTags, onlyWhenIdentified, agentProcess } = failure;
+  const { session, stage, readOutput, extraTags, onlyWhenIdentified, agentProcess, unwatched } = failure;
   if (session.launchFailureNoted === true) return;
   session.launchFailureNoted = true;
   const tags = { ...launchTagsOf(session), ...extraTags };
@@ -1046,7 +1145,7 @@ export function reportSessionLaunchFailure(failure: SessionLaunchFailure): void 
     if (isShuttingDown()) return outputClass;
     if (onlyWhenIdentified === true && !isIdentifiedFailureClass(outputClass)) return outputClass;
     const judgeTag = networkAtJudge ? {} : networkAtJudgeKnownTag();
-    sendClassifiedFailure(session, stage, causeOf(outputClass), { ...tags, ...laterTags, ...networkTagOf(session), ...judgeTag }, outputClass, networkAtJudge);
+    sendClassifiedFailure(session, stage, causeOf(outputClass), { ...tags, ...laterTags, ...networkTagOf(session), ...judgeTag }, outputClass, { outcomeTags: networkAtJudge, unwatched });
     return outputClass;
   };
   const sendOnceRead = (outputClass: LaunchOutputClass, readTags: LaunchTags = {}): LaunchOutputClass | Promise<LaunchOutputClass> => {
@@ -1486,6 +1585,7 @@ export function noteSessionIdCaptureWindowPassed(
       agent_started: observedTag(session.agentStartObservedAt),
       first_output: observedTag(session.firstOutputAt),
       ...hookTrustTagsOf(session),
+      ...folderTrustTagsOf(session),
     },
     storeEvidence: boundedEvidence(storeCheck, STORE_EVIDENCE_ANSWERS, STORE_EVIDENCE_WAIT_MS),
     storeCheck,
@@ -1727,7 +1827,7 @@ function retiredBySweep(session: ManagedSession): boolean {
  * leaves it `exited` with `intentionalExit` set. The sweep's retirement is the
  * CLI's own end, seen late, so it still counts.
  */
-function endedOnItsOwn(session: ManagedSession): boolean {
+export function endedOnItsOwn(session: ManagedSession): boolean {
   return session.intentionalExit !== true || retiredBySweep(session);
 }
 
@@ -1735,7 +1835,7 @@ function endedOnItsOwn(session: ManagedSession): boolean {
  * How a session that ended on its own ended. `exitCode` is masked to 0 for a
  * shell the sweep retired, so `exit_by` says which one the code belongs to.
  */
-function exitFactTags(session: ManagedSession): LaunchTags {
+export function exitFactTags(session: ManagedSession): LaunchTags {
   return {
     exit_code: session.exitCode === null ? 'unknown' : String(session.exitCode),
     exit_by: retiredBySweep(session) ? 'sweep' : 'pty',
@@ -2102,7 +2202,7 @@ export function reportSessionIdCaptureOutcome(
       // And after the wait above, so the prompt of the id's own turn counts.
       prompt_seen: observedTag(session.promptObservedAt),
       // Whether anyone typed or pasted into it, the fact an untouched session is judged on (DESKTOP-36).
-      user_input: session.hasUserInput === true ? 'yes' : 'no',
+      user_input: userInputTag(session),
       // Whether Kangentic typed a command into it (an auto_command, a typed opening), the fact an
       // untouched board session is judged on beside `user_input` (DESKTOP-36).
       system_submit: session.hasSystemSubmit === true ? 'yes' : 'no',

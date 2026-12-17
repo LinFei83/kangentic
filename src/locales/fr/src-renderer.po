@@ -474,6 +474,11 @@ msgstr "Échec d'une vérification ou d'un build à la dernière actualisation d
 msgid "A new update to Kangentic is available"
 msgstr "Une nouvelle mise à jour de Kangentic est disponible"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Une nouvelle fenêtre s'ouvre sans vos modifications non enregistrées de cette tâche."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Clic"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Fermer"
@@ -1038,6 +1043,11 @@ msgstr "Impossible d'enregistrer la disposition"
 msgid "Couldn't save the task"
 msgstr "Impossible d'enregistrer la tâche"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "Impossible d’envoyer le fichier à l’hôte"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Décrivez la tâche pour l'agent..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Agent de design"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "Processus principal modifié"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Effectuez un premier commit pour que chaque tâche ait sa propre arborescence de travail."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Agrandir"
@@ -1490,7 +1501,7 @@ msgstr "L'accès au microphone a été refusé. Autorisez-le dans les paramètre
 msgid "Middle Click"
 msgstr "Clic central"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Réduire"
@@ -1982,6 +1993,11 @@ msgstr "Enregistrer"
 msgid "Save changes before closing?"
 msgstr "Enregistrer les modifications avant de fermer ?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "Enregistrer d'abord les modifications ?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Compte changé"
 msgid "Switching account"
 msgstr "Changement de compte"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Tâche"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "L'agent refuse toujours ce compte."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "L'automatisation n'a pas démarré."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "La connexion n'a pas pu être établie."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "Ces sessions d'agent actives seront arrêtées puis reprises automatique
 msgid "This action cannot be undone."
 msgstr "Cette action est irréversible."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Cet hôte est utilisé par une autre installation de Kangentic ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Ce projet ne figure plus dans Kangentic."
 msgid "This task is no longer available."
 msgstr "Cette tâche n'est plus disponible."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Cette tâche n'est plus sur le tableau"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

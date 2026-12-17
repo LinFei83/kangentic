@@ -2,8 +2,12 @@
  * An artifact's picture (#1370). The Timeline lays it over the board while its
  * slider moves, so a picture shorter than its board left a white strip below it.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalArtifact } from '../../src/shared/types';
+import { END_ENTRANCES_SCRIPT } from '../../src/main/artifacts/local/board-frames';
+
+const reports = vi.hoisted(() => ({ reportHandledError: vi.fn((..._args: unknown[]) => true) }));
+vi.mock('../../src/main/analytics/error-reporting', () => ({ reportHandledError: reports.reportHandledError }));
 
 const page = vi.hoisted(() => ({
   height: 0,
@@ -24,21 +28,68 @@ const page = vi.hoisted(() => ({
   boardFrameUrl: 'http://127.0.0.1/board',
   /** What the board frame answers a selector query with. */
   selectorAnswer: null as unknown,
+  /** What the board frame answers when asked whether it is drawn: false for a page with scripts of its own. */
+  drawn: (async () => true) as () => Promise<boolean>,
+  videosLoaded: (async () => true) as (script: string) => Promise<unknown>,
+  /** What the board frame was asked, in order: to end its entrance animations, and whether it is drawn. */
+  settling: [] as string[],
   /** The script text the board frame was asked to run. */
   selectorScripts: [] as string[],
+  /** Hidden pages held right now, and the most held at once. */
+  openPages: 0,
+  /** What the page says of itself: `ready`, `failed`, or `pending` for good. */
+  still: 'ready',
+  /** Why a page that failed says it did. */
+  stillReason: '',
+  imageEmpty: false,
+  mostOpenPages: 0,
+  /** The viewer URLs pages were opened on, in the order they opened. */
+  openedUrls: [] as string[],
+  /** How many of the next capturePage calls throw, as Chromium does under load. */
+  captureThrows: 0,
+  /** How many of the next capturePage calls never settle, as one that Chromium never answers. */
+  captureHangs: 0,
+  /** A viewer URL whose page throws before it draws anything. */
+  brokenUrl: null as string | null,
+  /** The addresses of the frames on the page that did not load. */
+  failedFrames: [] as string[],
 }));
 
 vi.mock('../../src/main/browser/browser-lane-manager', () => ({
   withArtifactStillPage: async (
-    input: { height: number },
-    work: (guest: unknown, resize: (width: number, height: number) => void) => Promise<unknown>,
+    input: { height: number; url: string },
+    work: (guest: unknown, resize: (width: number, height: number) => void, failedFrames: () => string[]) => Promise<unknown>,
   ) => {
+    page.openPages += 1;
+    page.mostOpenPages = Math.max(page.mostOpenPages, page.openPages);
+    page.openedUrls.push(input.url);
+    try {
+      // A real page takes a moment to open, which is when a second one would start beside it.
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (input.url === page.brokenUrl) throw new Error('the page is gone');
+      return await drawOn(input, work);
+    } finally {
+      page.openPages -= 1;
+    }
+  },
+}));
+
+const drawOn = vi.hoisted(() => async (
+    input: { height: number },
+    work: (guest: unknown, resize: (width: number, height: number) => void, failedFrames: () => string[]) => Promise<unknown>,
+  ): Promise<unknown> => {
     page.height = input.height;
     page.width = (input as { width?: number }).width ?? 1280;
-    const image = { isEmpty: () => false, resize: ({ width }: { width: number }) => { page.shrunkTo.push(width); return image; }, toJPEG: () => Buffer.from('picture') };
+    const image = { isEmpty: () => page.imageEmpty, resize: ({ width }: { width: number }) => { page.shrunkTo.push(width); return image; }, toJPEG: () => Buffer.from('picture') };
     const boardFrame = {
       url: page.boardFrameUrl,
       executeJavaScript: async (script: string) => {
+        if (script === END_ENTRANCES_SCRIPT) return void page.settling.push('ended');
+        if (script.includes('document.fonts.ready')) {
+          page.settling.push('drawn');
+          return page.drawn();
+        }
+        if (script.includes("querySelectorAll('video')")) return page.videosLoaded(script);
         page.selectorScripts.push(script);
         return page.selectorAnswer;
       },
@@ -48,15 +99,25 @@ vi.mock('../../src/main/browser/browser-lane-manager', () => ({
     const guest = {
       mainFrame,
       executeJavaScript: async (script: string) => {
+        if (script.includes('[data-still-board] iframe')) return page.boardFrameUrl;
         if (script.includes('dataset.stillHeight')) return Number(page.stillHeight);
         if (script.includes('dataset.stillWidth')) return Number(page.stillWidth);
-        if (script.includes('dataset.still')) return 'ready';
+        if (script.includes('dataset.stillReason')) return page.stillReason;
+        if (script.includes('dataset.still')) return page.still;
         if (script.includes("querySelectorAll('iframe')")) return page.framesJson;
         if (script === '[window.innerWidth, window.innerHeight]') return [page.width, page.height];
         if (script.includes('innerHeight')) return page.height;
         return true;
       },
       capturePage: async (rect?: { x: number; y: number; width: number; height: number }) => {
+        if (page.captureHangs > 0) {
+          page.captureHangs -= 1;
+          return new Promise(() => undefined);
+        }
+        if (page.captureThrows > 0) {
+          page.captureThrows -= 1;
+          throw new Error('UnknownVizError');
+        }
         page.capturedAt.push(page.height);
         page.capturedRects.push(rect);
         return image;
@@ -66,11 +127,12 @@ vi.mock('../../src/main/browser/browser-lane-manager', () => ({
       page.resizes.push([width, height]);
       page.width = width;
       page.height = height;
-    });
-  },
-}));
+    }, () => page.failedFrames);
+  });
 
-const { artifactPicture, artifactStill, cropOnPage, keptStillCache, PictureSelectorMiss } = await import('../../src/main/artifacts/local/artifact-still');
+const { artifactPicture, artifactStill, CAPTURE_QUEUE_RELEASE_MS, cropOnPage, draftPicture, keptStillCache, PictureCaptureFailed, PictureSelectorMiss } = await import('../../src/main/artifacts/local/artifact-still');
+
+const { resetPictureReports } = await import('../../src/main/artifacts/local/artifact-picture-report');
 
 const artifact = {
   id: 'aaaaaaaaaaaa',
@@ -99,6 +161,96 @@ describe('artifactStill', () => {
     await takePicture('800');
     expect(page.resizes).toEqual([[1280, 800]]);
     expect(page.capturedAt).toEqual([800]);
+  });
+
+  // Every picture waited 700 ms after its board loaded, so a card drew that much later than it could.
+  it('takes a board as soon as it says it is drawn, and gives one that cannot say the longest wait', async () => {
+    vi.useFakeTimers();
+    try {
+      const takenAfter = async (drawn: () => Promise<boolean>): Promise<number> => {
+        page.drawn = drawn;
+        page.capturedAt = [];
+        const asked = Date.now();
+        const taking = takePicture('800');
+        while (page.capturedAt.length === 0 && Date.now() - asked < 5_000) await vi.advanceTimersByTimeAsync(10);
+        await taking;
+        return Date.now() - asked;
+      };
+      expect(await takenAfter(async () => true)).toBeLessThan(100);
+      // A page with scripts, a frame that throws, and one that never answers.
+      for (const slow of [async () => false, async () => { throw new Error('the frame is gone'); }, () => new Promise<boolean>(() => undefined)]) {
+        const waited = await takenAfter(slow);
+        expect(waited).toBeGreaterThanOrEqual(700);
+        expect(waited).toBeLessThan(900);
+      }
+    } finally {
+      page.drawn = async () => true;
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts that wait once a video has a frame, and takes one that never loads anyway', async () => {
+    vi.useFakeTimers();
+    try {
+      page.drawn = async () => false;
+      const takenAfter = async (videosLoaded: () => Promise<unknown>): Promise<number> => {
+        page.videosLoaded = videosLoaded;
+        page.capturedAt = [];
+        const asked = Date.now();
+        const taking = takePicture('800');
+        while (page.capturedAt.length === 0 && Date.now() - asked < 8_000) await vi.advanceTimersByTimeAsync(10);
+        await taking;
+        return Date.now() - asked;
+      };
+      const loadedLate = await takenAfter(() => new Promise((resolve) => setTimeout(() => resolve(true), 1_500)));
+      expect(loadedLate).toBeGreaterThanOrEqual(2_200);
+      expect(loadedLate).toBeLessThan(2_400);
+      const neverLoaded = await takenAfter(() => new Promise(() => undefined));
+      expect(neverLoaded).toBeGreaterThanOrEqual(3_700);
+      expect(neverLoaded).toBeLessThan(3_900);
+    } finally {
+      page.drawn = async () => true;
+      page.videosLoaded = async () => true;
+      vi.useRealTimers();
+    }
+  });
+
+  // A board that slid in for longer than a picture waits was pictured on its way, and cut short.
+  it('ends a board\'s entrance animations before it asks whether the board is drawn', async () => {
+    page.settling = [];
+    await takePicture('800');
+    expect(page.settling).toEqual(['ended', 'drawn']);
+  });
+
+  // The loading circle belongs to a video's controls and turns on after the video has loaded, so it was in every picture of one.
+  it('takes a video without its controls', async () => {
+    const videos = [{ controls: true, readyState: 4 }, { controls: true, readyState: 0, preload: 'none' }];
+    page.videosLoaded = (script) => new Function('document', `return ${script}`)({ querySelectorAll: () => videos }) as Promise<unknown>;
+    try {
+      await takePicture('800');
+    } finally {
+      page.videosLoaded = async () => true;
+    }
+    expect(videos.map((video) => video.controls)).toEqual([false, false]);
+  });
+
+  it('names the one board a card shows, so the viewer loads no other', async () => {
+    const asked: Array<Record<string, string>> = [];
+    await artifactStill('first-board', artifact, async () => (query) => { asked.push(query); return 'http://127.0.0.1/viewer'; });
+    expect(asked).toEqual([expect.objectContaining({ still: '1', b: '0' })]);
+  });
+
+  // Chromium's PDF viewer draws its own chrome, so a PDF version has no picture and its card keeps an icon.
+  it('answers null, and opens no page, for a version that is a PDF', async () => {
+    const pdfArtifact = {
+      ...artifact,
+      versions: [{ number: 1, savedAt: '2026-12-10T10:00:00.000Z', bytes: 10, pdf: 'report.pdf' }],
+    } as unknown as LocalArtifact;
+    const opened = page.openedUrls.length;
+    const viewerUrl = async () => () => 'http://127.0.0.1/viewer';
+    expect(await artifactStill('pdf-artifact', pdfArtifact, viewerUrl)).toBeNull();
+    expect(await artifactStill('pdf-artifact', pdfArtifact, viewerUrl, 1)).toBeNull();
+    expect(page.openedUrls).toHaveLength(opened);
   });
 
   it('stops at a limit for a very long board', async () => {
@@ -141,29 +293,36 @@ describe('artifactPicture', () => {
   it('draws a copy at its board own width, scaling the height with it', async () => {
     page.stillWidth = '800';
     page.stillHeight = '1000';
-    await artifactPicture(artifact, viewerUrl, 1, 0);
+    await artifactPicture(artifact, viewerUrl, 1, 0, 'copy');
     expect(page.resizes).toEqual([[800, 625]]);
   });
 
   it('holds a copy to the widest a capture takes, and keeps the page width for a board that reports none', async () => {
     page.stillWidth = '9000';
     page.stillHeight = '1000';
-    await artifactPicture(artifact, viewerUrl, 1, 0);
+    await artifactPicture(artifact, viewerUrl, 1, 0, 'copy');
     expect(page.resizes).toEqual([[3840, 3000]]);
     page.resizes = [];
     page.stillWidth = undefined;
-    await artifactPicture(artifact, viewerUrl, 1, 0);
+    await artifactPicture(artifact, viewerUrl, 1, 0, 'copy');
     expect(page.resizes).toEqual([[1280, 1000]]);
   });
 
   it('cuts a copy to a box with room around it', async () => {
-    const picture = await artifactPicture(artifact, viewerUrl, 1, 0, { x: 100, y: 50, width: 200, height: 80 });
+    const picture = await artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { x: 100, y: 50, width: 200, height: 80 });
     expect(picture).not.toBeNull();
     expect(page.capturedRects).toEqual([{ x: 84, y: 34, width: 232, height: 112 }]);
   });
 
+  it('names a frame that did not load by its file in the artifact, and one elsewhere by its address', async () => {
+    page.failedFrames = ['http://127.0.0.1:53245/a/token/v1.rmk2x9f0a/frames/plan%20card.html', 'https://example.com/a'];
+    expect((await artifactPicture(artifact, viewerUrl, 1, 0, 'copy'))?.failedFrames).toEqual(['frames/plan card.html', 'https://example.com/a']);
+    page.failedFrames = [];
+    expect((await artifactPicture(artifact, viewerUrl, 1, 0, 'copy'))?.failedFrames).toEqual([]);
+  });
+
   it('draws nothing for a box off the page', async () => {
-    expect(await artifactPicture(artifact, viewerUrl, 1, 0, { x: 5000, y: 50, width: 40, height: 40 })).toBeNull();
+    expect(await artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { x: 5000, y: 50, width: 40, height: 40 })).toBeNull();
     expect(page.capturedRects).toEqual([]);
   });
 
@@ -173,7 +332,7 @@ describe('artifactPicture', () => {
       { src: 'http://127.0.0.1/board', x: 10, y: 20, zoom: 0.5, shown: 5000 },
     ]);
     page.selectorAnswer = [100, 40, 200, 80];
-    await artifactPicture(artifact, viewerUrl, 1, 0, { selector: '.price"; alert(1)' });
+    await artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { selector: '.price"; alert(1)' });
     // The element is at (60, 40), 100 by 40 on the page, with room around it.
     expect(page.capturedRects).toEqual([{ x: 44, y: 24, width: 132, height: 72 }]);
     // The selector reaches the frame as one quoted string, never as code.
@@ -183,16 +342,214 @@ describe('artifactPicture', () => {
   it('says the selector is not one, or finds nothing, or that no board is shown', async () => {
     page.framesJson = JSON.stringify([{ src: 'http://127.0.0.1/board', x: 0, y: 0, zoom: 1, shown: 5000 }]);
     page.selectorAnswer = 'invalid';
-    await expect(artifactPicture(artifact, viewerUrl, 1, 0, { selector: '((' })).rejects.toMatchObject({ name: 'PictureSelectorMiss', reason: 'invalid' });
+    await expect(artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { selector: '((' })).rejects.toMatchObject({ name: 'PictureSelectorMiss', reason: 'invalid' });
     page.selectorAnswer = null;
-    await expect(artifactPicture(artifact, viewerUrl, 1, 0, { selector: '.none' })).rejects.toBeInstanceOf(PictureSelectorMiss);
+    await expect(artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { selector: '.none' })).rejects.toBeInstanceOf(PictureSelectorMiss);
     page.selectorAnswer = [0, 0, 0, 10];
-    await expect(artifactPicture(artifact, viewerUrl, 1, 0, { selector: '.empty' })).rejects.toMatchObject({ reason: 'missing' });
+    await expect(artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { selector: '.empty' })).rejects.toMatchObject({ reason: 'missing' });
     // A frame with none of it on the page is not the board.
     page.framesJson = JSON.stringify([{ src: 'http://127.0.0.1/board', x: 0, y: 0, zoom: 1, shown: 0 }]);
     page.selectorAnswer = [0, 0, 10, 10];
-    await expect(artifactPicture(artifact, viewerUrl, 1, 0, { selector: '.x' })).rejects.toMatchObject({ reason: 'missing' });
+    await expect(artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { selector: '.x' })).rejects.toMatchObject({ reason: 'missing' });
     expect(page.capturedRects).toEqual([]);
+  });
+});
+
+// Ten pictures asked for at once each held a hidden page, and Chromium failed one with a bare
+// compositor error (#1449).
+describe('pictures drawn one at a time', () => {
+  const viewerUrlFor = (name: string) => async () => () => `http://127.0.0.1/${name}`;
+
+  beforeEach(() => {
+    page.mostOpenPages = 0;
+    page.openedUrls = [];
+    page.capturedAt = [];
+    page.captureThrows = 0;
+    page.brokenUrl = null;
+    page.stillHeight = '900';
+    page.stillWidth = undefined;
+  });
+
+  it('holds one hidden page at a time, in the order the pictures were asked for', async () => {
+    const names = Array.from({ length: 10 }, (_unused, index) => `board-${index}`);
+    const pictures = await Promise.all(names.map((name) => artifactPicture(artifact, viewerUrlFor(name), 1, 0, 'copy')));
+    expect(pictures.every((picture) => picture !== null)).toBe(true);
+    expect(page.mostOpenPages).toBe(1);
+    expect(page.openedUrls).toEqual(names.map((name) => `http://127.0.0.1/${name}`));
+  });
+
+  it('draws the next picture after one whose page threw', async () => {
+    page.brokenUrl = 'http://127.0.0.1/broken';
+    const [broken, next] = await Promise.allSettled([
+      artifactPicture(artifact, viewerUrlFor('broken'), 1, 0, 'copy'),
+      artifactPicture(artifact, viewerUrlFor('next'), 1, 0, 'copy'),
+    ]);
+    expect(broken.status).toBe('rejected');
+    expect(next).toMatchObject({ status: 'fulfilled' });
+    expect(page.capturedAt).toHaveLength(1);
+  });
+
+  it('asks Chromium a second time when a capture throws', async () => {
+    page.captureThrows = 1;
+    expect(await artifactPicture(artifact, viewerUrlFor('retried'), 1, 0, 'copy')).not.toBeNull();
+    expect(page.capturedAt).toHaveLength(1);
+  });
+
+  it('draws files no version holds on the still page of the board asked for, in the same line as every other picture', async () => {
+    const urlFor = (query: Record<string, string>): string => `http://127.0.0.1/draft?${new URLSearchParams(query).toString()}`;
+    const [saved, draft] = await Promise.all([
+      artifactPicture(artifact, viewerUrlFor('saved'), 1, 0, 'copy'),
+      draftPicture(urlFor, 2, { x: 0, y: 0, width: 100, height: 50 }),
+    ]);
+    expect(saved).not.toBeNull();
+    expect(draft).not.toBeNull();
+    expect(page.mostOpenPages).toBe(1);
+    // A saved version asks for its address first, so the draft may open ahead of it.
+    expect([...page.openedUrls].sort()).toEqual(['http://127.0.0.1/draft?v=1&still=1&b=2', 'http://127.0.0.1/saved']);
+  });
+
+  it('says the picture could not be drawn when the second ask throws too', async () => {
+    page.captureThrows = 2;
+    const failure: unknown = await artifactPicture(artifact, viewerUrlFor('failed'), 1, 0, 'copy').catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PictureCaptureFailed);
+    // Chromium's own error rides along for the report, never for the agent.
+    expect((failure as Error).cause).toMatchObject({ message: 'UnknownVizError' });
+  });
+});
+
+// Nothing throws when a picture does not draw, so a viewer that stopped drawing every card reached nobody.
+describe('a picture that did not draw', () => {
+  const SECRET_URL = 'http://127.0.0.1/Fix-Acme-billing';
+  const viewerUrl = async () => () => SECRET_URL;
+  let key = 0;
+  const askers = {
+    card: () => artifactStill(`undrawn-${key += 1}`, artifact, viewerUrl),
+    board: () => artifactStill(`undrawn-${key += 1}`, artifact, viewerUrl, 1),
+    copy: () => artifactPicture(artifact, viewerUrl, 1, 0, 'copy'),
+    agent: () => artifactPicture(artifact, viewerUrl, 1, 0, 'agent'),
+    draft: () => draftPicture(() => SECRET_URL, 0),
+  };
+  const sent = () => reports.reportHandledError.mock.calls.map(([, tags, , fingerprint, level]) => ({ tags, fingerprint, level }));
+
+  beforeEach(() => {
+    reports.reportHandledError.mockClear();
+    resetPictureReports();
+    page.stillHeight = '900';
+    page.stillWidth = undefined;
+  });
+  afterEach(() => {
+    page.still = 'ready';
+    page.stillReason = '';
+    page.imageEmpty = false;
+    vi.useRealTimers();
+  });
+
+  it('reports what it was for and the viewer own reason, an error only for the copy a person asked for', async () => {
+    page.still = 'failed';
+    page.stillReason = 'bad_manifest';
+    for (const [pictureFor, level] of [['card', 'warning'], ['board', 'warning'], ['copy', 'error'], ['agent', 'warning']] as const) {
+      reports.reportHandledError.mockClear();
+      expect(await askers[pictureFor]()).toBeNull();
+      expect(sent()).toEqual([{
+        tags: { source: 'artifact_picture', error_name: 'Error', picture_for: pictureFor, picture_outcome: 'failed', picture_reason: 'bad_manifest' },
+        fingerprint: ['artifact-picture', pictureFor, 'failed'],
+        level,
+      }]);
+      const [error, ...rest] = reports.reportHandledError.mock.calls[0];
+      expect((error as Error).message).toBe('Handled artifact_picture failure: Error');
+      expect(JSON.stringify(rest) + (error as Error).stack).not.toMatch(/acme|Pricing/i);
+      // Once per kind per run.
+      await askers[pictureFor]();
+      expect(reports.reportHandledError).toHaveBeenCalledTimes(1);
+    }
+    // A draft is the agent's picture too, so its repeat is the one already sent.
+    reports.reportHandledError.mockClear();
+    expect(await askers.draft()).toBeNull();
+    expect(reports.reportHandledError).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing the page wrote as its reason', async () => {
+    page.still = 'failed';
+    page.stillReason = 'Fix Acme billing';
+    await askers.card();
+    expect(sent()).toMatchObject([{ tags: { picture_outcome: 'failed', picture_reason: 'unknown' } }]);
+  });
+
+  it('tells a page that never said it was ready from one that drew an empty image', async () => {
+    page.imageEmpty = true;
+    expect(await askers.copy()).toBeNull();
+    page.imageEmpty = false;
+    page.still = 'pending';
+    vi.useFakeTimers();
+    const late = askers.card();
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(await late).toBeNull();
+    expect(sent()).toMatchObject([
+      { tags: { picture_for: 'copy', picture_outcome: 'empty' }, level: 'error' },
+      { tags: { picture_for: 'card', picture_outcome: 'timed_out' }, level: 'warning' },
+    ]);
+  });
+
+  it('sends nothing for a picture that drew, a kind with no picture, a crop off the board, or a version deleted under it', async () => {
+    expect(await askers.copy()).not.toBeNull();
+    expect(await artifactPicture(artifact, viewerUrl, 1, 0, 'copy', { x: 5000, y: 50, width: 40, height: 40 })).toBeNull();
+    for (const kind of ['pdf', 'audio', 'file']) {
+      const original = { ...artifact, versions: [], original: { kind, file: 'a', savedAt: '2026-12-10T10:00:00.000Z', bytes: 10 } } as unknown as LocalArtifact;
+      expect(await artifactPicture(original, viewerUrl, 'original', 0, 'copy')).toBeNull();
+      expect(await artifactStill(`undrawn-${kind}`, original, viewerUrl)).toBeNull();
+    }
+    page.still = 'failed';
+    page.stillReason = 'not_found';
+    expect(await askers.card()).toBeNull();
+    expect(reports.reportHandledError).not.toHaveBeenCalled();
+  });
+});
+
+// One capturePage that never answered held the queue, so no card still, board still, Copy image
+// or picture drew again until restart. The queue waits on a capture for CAPTURE_QUEUE_RELEASE_MS.
+// Ordering while captures end normally is pinned above ('holds one hidden page at a time').
+// This runs last among the capture tests: the hung capture stays pending for the rest of the
+// file (its hidden page is never released), which no later capture test depends on.
+describe('a capture that never ends', () => {
+  const viewerUrlFor = (name: string) => async () => () => `http://127.0.0.1/${name}`;
+
+  beforeEach(() => {
+    page.openedUrls = [];
+    page.capturedAt = [];
+    page.captureHangs = 0;
+    page.brokenUrl = null;
+    page.stillHeight = '900';
+    page.stillWidth = undefined;
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    page.captureHangs = 0;
+  });
+
+  it('holds the next capture until the release, then lets it draw', async () => {
+    page.captureHangs = 1;
+    // Not awaited: it never settles.
+    void artifactPicture(artifact, viewerUrlFor('hung'), 1, 0, 'copy');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(page.openedUrls).toEqual(['http://127.0.0.1/hung']);
+    expect(page.captureHangs).toBe(0);
+
+    const second = artifactPicture(artifact, viewerUrlFor('second'), 1, 0, 'copy');
+    let secondDone = false;
+    void second.then(() => { secondDone = true; });
+
+    // Just short of the release, the second capture has not opened a page.
+    await vi.advanceTimersByTimeAsync(CAPTURE_QUEUE_RELEASE_MS - 1_000);
+    expect(page.openedUrls).toEqual(['http://127.0.0.1/hung']);
+    expect(secondDone).toBe(false);
+
+    // Past it, the second draws and finishes.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await second).not.toBeNull();
+    expect(page.openedUrls).toEqual(['http://127.0.0.1/hung', 'http://127.0.0.1/second']);
+    expect(page.capturedAt).toHaveLength(1);
   });
 });
 

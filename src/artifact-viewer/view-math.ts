@@ -5,8 +5,8 @@
  * (tests/unit/artifact-viewer-math.test.ts).
  */
 
-import type { ViewerInsets, ViewerViewState } from '../shared/artifacts/artifact-viewer-protocol';
-import { clampZoom, zoomAt } from '../shared/artifacts/view-zoom';
+import type { ViewerFit, ViewerInsets, ViewerViewState } from '../shared/artifacts/artifact-viewer-protocol';
+import { MIN_FIT_VIEW_ZOOM, MIN_ZOOM, clampZoom, zoomAt } from '../shared/artifacts/view-zoom';
 
 export { KEYBOARD_ZOOM_STEP, MAX_ZOOM, MIN_ZOOM, clampZoom, wheelPan, wheelZoom, zoomAt } from '../shared/artifacts/view-zoom';
 
@@ -30,13 +30,16 @@ export const MAX_BOARD_HEIGHT = 30000;
  */
 export const MAX_BOARD_HEIGHT_CHANGES = 8;
 
-/** A finite view with its zoom in range, or null. */
+/**
+ * A finite view with its zoom in range, or null. The range goes down to the
+ * least any Fit view takes, since only the viewer knows its own canvas's floor.
+ */
 export function sanitizeView(value: unknown): ViewState | null {
   if (typeof value !== 'object' || value === null) return null;
   const { x, y, zoom } = value as Record<string, unknown>;
   if (typeof x !== 'number' || typeof y !== 'number' || typeof zoom !== 'number') return null;
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(zoom)) return null;
-  return { x, y, zoom: clampZoom(zoom) };
+  return { x, y, zoom: clampZoom(zoom, MIN_FIT_VIEW_ZOOM) };
 }
 
 /**
@@ -95,11 +98,11 @@ export function insetsAtZoom(insets: ViewerInsets, zoom: number): ViewerInsets {
   return { ...insets, top: insets.top + Math.max(0, Math.ceil(HEADER_TOP_ROOM - headerTop)) };
 }
 
-/** Screen room Fit view keeps between the boards and the view's left and right edges. */
-const FIT_SIDE_ROOM = 24;
+/** Screen room both fits keep between the boards and the view's left and right edges: the room between two boards. */
+const FIT_SIDE_ROOM = BOARD_GAP;
 /** Screen room Fit view keeps over the controls at the bottom. */
 const FIT_BOTTOM_ROOM = 8;
-/** A whole canvas smaller than this is too small to read, so Fit view fits its width instead. */
+/** A whole canvas smaller than this is too small to read, so a canvas opens in Fit width instead. */
 export const MIN_FIT_ZOOM = 0.5;
 
 /** The screen rows Fit view has, under the top controls and over the bottom ones. */
@@ -126,33 +129,64 @@ export function viewBetween(from: ViewState, to: ViewState, progress: number): V
 function fitZooms(contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets): { width: number; height: number } {
   const framesHeight = contentHeight - CANVAS_PADDING * 2 - BOARD_HEADER_HEIGHT;
   const rows = fitRows(viewportHeight, insets);
+  const width = (viewportWidth - FIT_SIDE_ROOM * 2) / (contentWidth - CANVAS_PADDING * 2);
   // Zoomed out, the first board's header row keeps its size on screen (`headerScale`).
   const shrunk = (rows.height - HEADER_ROW_HEIGHT) / (framesHeight + HEADER_MARGIN);
-  return {
-    width: (viewportWidth - FIT_SIDE_ROOM * 2) / (contentWidth - CANVAS_PADDING * 2),
-    height: shrunk <= 1 ? shrunk : rows.height / (framesHeight + BOARD_HEADER_HEIGHT),
-  };
+  // Zoomed in, the header grows with the boards.
+  if (shrunk > 1) return { width, height: rows.height / (framesHeight + BOARD_HEADER_HEIGHT) };
+  if (shrunk * MAX_HEADER_SCALE >= 1) return { width, height: shrunk };
+  // Further out than the header grows against the zoom, it shrinks with the rest.
+  return { width, height: rows.height / (framesHeight + HEADER_MARGIN + HEADER_ROW_HEIGHT * MAX_HEADER_SCALE) };
 }
 
 /**
- * The view that shows every board at once, centered between the floating
- * controls, past 100% when there is room. Under MIN_FIT_ZOOM it fits the
- * boards' width instead, never past 100%, and keeps `view`'s place. Null while
- * nothing has a size.
+ * Fit view: every board at once, centered between the floating controls, past
+ * 100% when there is room and as far under MIN_ZOOM as the canvas needs. Null
+ * while nothing has a size.
  */
-export function fitView(view: ViewState, contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets = NO_INSETS): ViewState | null {
+export function fitView(contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets = NO_INSETS): ViewState | null {
   if (contentWidth <= 0 || contentHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return null;
-  const { width: widthZoom, height: heightZoom } = fitZooms(contentWidth, contentHeight, viewportWidth, viewportHeight, insets);
-  const whole = clampZoom(Math.min(widthZoom, heightZoom));
-  if (whole >= MIN_FIT_ZOOM || widthZoom <= heightZoom) {
-    return { x: Math.round((viewportWidth - contentWidth * whole) / 2), y: centeredTop(contentHeight, viewportHeight, whole, insets), zoom: whole };
-  }
-  const zoom = clampZoom(Math.min(1, widthZoom));
-  const kept = zoomAt(view, zoom, viewportWidth / 2, viewportHeight / 2);
-  return clampPan({ ...kept, y: Math.round(kept.y) }, contentWidth, contentHeight, viewportWidth, viewportHeight, insetsAtZoom(insets, zoom));
+  const { width, height } = fitZooms(contentWidth, contentHeight, viewportWidth, viewportHeight, insets);
+  const zoom = clampZoom(Math.min(width, height), MIN_FIT_VIEW_ZOOM);
+  return { x: Math.round((viewportWidth - contentWidth * zoom) / 2), y: centeredTop(contentHeight, viewportHeight, zoom, insets), zoom };
 }
 
-/** The width of the column the boards are centered in. */
+/**
+ * Fit width: the boards as wide as the view, never past 100%, at `view`'s place
+ * down the canvas. `hold` is the part of the view that stays put: its middle, or
+ * its top when the view itself changed size, so a page read from its top still
+ * shows it. Boards that fit top to bottom too are centered, as in Fit view. Null
+ * while nothing has a size.
+ */
+export function fitWidth(view: ViewState, contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets = NO_INSETS, hold: 'middle' | 'top' = 'middle'): ViewState | null {
+  if (contentWidth <= 0 || contentHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return null;
+  const { width } = fitZooms(contentWidth, contentHeight, viewportWidth, viewportHeight, insets);
+  const zoom = clampZoom(Math.min(1, width));
+  const kept = zoomAt(view, zoom, viewportWidth / 2, viewportHeight / 2);
+  const fitInsets = insetsAtZoom(insets, zoom);
+  // The top inset changes with the zoom, so the place is measured from it at each zoom.
+  const y = hold === 'top' ? fitInsets.top + (view.y - insetsAtZoom(insets, view.zoom).top) * (zoom / view.zoom) : kept.y;
+  const restTop = centeredTop(contentHeight, viewportHeight, zoom, insets);
+  return clampPan({ ...kept, y: Math.round(y) }, contentWidth, contentHeight, viewportWidth, viewportHeight, fitInsets, restTop);
+}
+
+/**
+ * Which fit a canvas opens in: Fit view, unless its height makes the whole of
+ * it too small to read. One whose width is the tighter side opens in Fit view
+ * at any zoom, since Fit width would show it no larger.
+ */
+export function openFit(contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets = NO_INSETS): ViewerFit {
+  const { width, height } = fitZooms(contentWidth, contentHeight, viewportWidth, viewportHeight, insets);
+  return Math.min(width, height) >= MIN_FIT_ZOOM || width <= height ? 'view' : 'width';
+}
+
+/** The least this canvas zooms to: MIN_ZOOM, or its Fit view when that is smaller. */
+export function zoomFloor(contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number, insets: ViewerInsets = NO_INSETS): number {
+  const whole = fitView(contentWidth, contentHeight, viewportWidth, viewportHeight, insets);
+  return whole ? Math.min(MIN_ZOOM, whole.zoom) : MIN_ZOOM;
+}
+
+/** The width of the column of boards: the widest one's. */
 export function columnWidth(boardWidths: readonly number[]): number {
   return boardWidths.length === 0 ? 0 : Math.max(...boardWidths);
 }
@@ -177,6 +211,24 @@ export function boardTops(frameHeights: readonly number[]): number[] {
   return tops;
 }
 
+/**
+ * The board a kept place holds on: the one the view's top edge is on, or the first one under it when
+ * the edge is in the padding or a gap. The last board when the edge is past them all, and -1 with
+ * none. `tops` and `frameHeights` are in canvas pixels, as `boardTops` lays them out.
+ */
+export function boardAtViewTop(view: ViewState, tops: readonly number[], frameHeights: readonly number[]): number {
+  const edge = -view.y / view.zoom;
+  for (let index = 0; index < tops.length; index += 1) {
+    if (tops[index] + BOARD_HEADER_HEIGHT + (frameHeights[index] ?? 0) > edge) return index;
+  }
+  return tops.length - 1;
+}
+
+/** The view's y that keeps a board where it was on screen once its top moved from `keptTop` to `top`, at `zoom`. */
+export function yHeldOnBoard(y: number, zoom: number, keptTop: number, top: number): number {
+  return top === keptTop ? y : y - (top - keptTop) * zoom;
+}
+
 /** The height a board's frame starts at, before it reports its own: 16 by 10. */
 export function startingBoardHeight(width: number): number {
   return Math.round(width * 0.625);
@@ -198,15 +250,23 @@ export interface BoardSizing {
  * above other content. A shrink after a shrink is a block sized as a share of
  * the frame (`50vh`), which would halve the board on every report. The cap
  * stops anything else. Returns null when the report changes nothing.
+ *
+ * `ownChange` is a change made while the frame kept its height, so nothing followed the frame: a web
+ * font that loads after the board shrank to its first measure shrinks it again.
  */
-export function acceptBoardHeight(current: BoardSizing, reported: unknown): BoardSizing | null {
+export function acceptBoardHeight(current: BoardSizing, reported: unknown, ownChange = false): BoardSizing | null {
   if (typeof reported !== 'number' || !Number.isFinite(reported)) return null;
   if (current.changes >= MAX_BOARD_HEIGHT_CHANGES) return null;
   const height = Math.min(MAX_BOARD_HEIGHT, Math.max(MIN_BOARD_HEIGHT, Math.ceil(reported)));
   const change = height - current.height;
-  if (Math.abs(change) <= 1) return null;
+  if (change === 0) return null;
+  if (Math.abs(change) <= 1) {
+    // The first report is taken whole, since one pixel too tall is a white row under a dark board.
+    // It counts as no growth or shrink, so it never stops a real one after it.
+    return current.changes === 0 ? { height, changes: 1, lastChange: 0 } : null;
+  }
   const repeatsGrowth = change > 0 && current.lastChange > 0 && Math.abs(change - current.lastChange) <= 2;
   const shrinksAgain = change < 0 && current.lastChange < 0;
-  if (repeatsGrowth || shrinksAgain) return { ...current, changes: MAX_BOARD_HEIGHT_CHANGES };
+  if (!ownChange && (repeatsGrowth || shrinksAgain)) return { ...current, changes: MAX_BOARD_HEIGHT_CHANGES };
   return { height, changes: current.changes + 1, lastChange: change };
 }

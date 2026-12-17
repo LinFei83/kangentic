@@ -77,7 +77,7 @@ src/main/mobile-bridge/       # desktop implementation, consumes @kangentic/prot
     transcript-sync.ts         # per-subscription transcript diff engine: indexed delta upserts, chunking, reset fallback
     read-board.ts              # repository snapshot + the consolidated board-changed bus
     read-diff.ts               # DiffService (bridge-owned DiffWatcher, never IpcContext.diffWatcher)
-    send-user-message.ts       # delivery via TerminalSubmit.submitContent (bracketed paste), not a raw write; held for a task with no running agent
+    send-user-message.ts       # delivery via TerminalSubmit.submitContent (bracketed paste), not a raw write; held for a task whose agent is not running or is still starting
     pull-request-checks.ts     # read-diff's and send-user-message's pull request actions: the checks, and Send to agent
     move-task.ts               # routes through handleTaskMove (task-lifecycle-lock + transition engine)
     move-unsaved-work.ts       # refuses an unconfirmed move to To Do or Done that would delete unsaved work
@@ -89,12 +89,12 @@ src/main/mobile-bridge/       # desktop implementation, consumes @kangentic/prot
     answer-permission-prompt.ts # binds the response to a specific outstanding prompt id
     upload-attachment.ts       # a phone's file in pieces (begin/piece/status/finish/discard), and its paste into a live session
     board-tool.ts                # board-tool-read/board-tool-write - NOT MCP; routes directly into commandHandlers, gated by board-tool-allowlist.ts
-    board-tool-allowlist.ts      # per-tool read/mutate classification (excludes query_db + create_column/delete_column + move_task/reorder_tasks/list_tasks/list_columns/list_backlog + reserve_dev_ports/check_dev_ports + switch_account + link_issue + the automation tools + every workflow tool but list/get/pause/resume; browser/devtools/diagnostics/cross-project tools are absent from commandHandlers, so they are excluded for free)
+    board-tool-allowlist.ts      # per-tool read/mutate classification (excludes query_db + create_column/delete_column + move_task/reorder_tasks/list_tasks/list_columns/list_backlog + reserve_dev_ports/check_dev_ports + switch_account + link_issue + the four prompt tools + the automation tools + every workflow tool but list/get/pause/resume + the eight artifact tools; browser/devtools/diagnostics/cross-project tools are absent from commandHandlers, so they are excluded for free)
     workflow-wire.ts             # a board's workflow facts per task (strip, route, wait, lock), read from the desktop board's own workflow summaries
     register-push.ts             # push registration keyed by the requesting session's roster deviceId
     project-color.ts             # deterministic per-project accent color for read-board
     known-project.ts             # resolves the project a verb names (read-board, read-diff, the task verbs, a command-terminal start), refusing an id the desktop does not know
-    session-refusals.ts          # the session refusals; the unknown-session code is added for a missing row and for an ended (suspended or exited) one
+    session-refusals.ts          # the session refusals; the unknown-session code is added for a missing row and for an ended (suspended or exited) one; session-starting for a send that cannot wait for a starting agent
     index.ts                     # registers every handler with the capability router
     permission-prompt-id.ts      # builds the prompt id answer-permission-prompt binds a response to
     send-event.ts                # pushes one event to a paired phone over its session

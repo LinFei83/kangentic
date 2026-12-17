@@ -208,7 +208,7 @@ function useMonitorWorkspacePersistence(): void {
  * were displaced while it was detached. Closing every detail saves an empty layout,
  * so windows the user deliberately closed do not reappear.
  *
- * Safe to open windows here for the same reason `useEnsureCommandWindow` is: an empty
+ * Safe to open windows here for the same reason `restoreCommandWindows` is: an empty
  * store has committed zero frames, so no window mount effect can race this one.
  */
 function useRestoreMonitorWorkspace(): void {
@@ -324,7 +324,6 @@ function MonitorDetailBridge(): null {
   const sessions = useSessionStore((state) => state.sessions);
   // A task window's shell pane (#1302) is its own session, so it is named too.
   const shellKey = useSessionStore((state) => selectMountedShellPaneKey(state.mountedShellPanes));
-  const terminalsElsewhere = useSessionStore((state) => state.terminalsElsewhere);
   const isDetachedWindow = readPopOutDescriptor() !== null;
   useEffect(() => {
     if (!isDetachedWindow) return;
@@ -333,7 +332,7 @@ function MonitorDetailBridge(): null {
       const parsed = parseMonitorAnchor(managedWindow.anchor);
       if (!parsed) continue;
       const session = findSessionForTask(sessions, parsed.taskId);
-      if (!session || terminalsElsewhere.includes(session.id)) continue;
+      if (!session) continue;
       if (!focusedIds.includes(session.id)) focusedIds.push(session.id);
     }
     for (const shellSessionId of shellPaneSessionIdsFromKey(shellKey)) {
@@ -342,7 +341,7 @@ function MonitorDetailBridge(): null {
     void window.electronAPI?.sessions?.setFocused(focusedIds);
     // No cleanup: the window's `ErrorBoundary` releases the focus when its
     // tree is gone (see useFocusedSessionsSync for why not an unmount effect).
-  }, [windows, sessions, shellKey, terminalsElsewhere, isDetachedWindow]);
+  }, [windows, sessions, shellKey, isDetachedWindow]);
 
   return null;
 }

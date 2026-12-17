@@ -9,15 +9,15 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ABANDONED_STAGING_MS, localArtifactFs, stagingName } from '../../src/main/artifacts/local/artifact-fs';
 import { hostArtifactFs } from '../../src/main/artifacts/local/host-artifact-fs';
 import { runHostCommand } from '../../src/main/remote/helper/host-command';
 import type { HostCommandAccess } from '../../src/main/remote/host-transfer';
 import { LocalArtifactRefusal, LocalArtifactStore, checkVersionFiles } from '../../src/main/artifacts/local/local-artifact-store';
 import { parseCanvasManifest } from '../../src/shared/artifacts/canvas-manifest';
-import { MAX_ARTIFACT_FILES, MAX_ARTIFACT_VERSION_BYTES, versionsBefore } from '../../src/shared/artifacts/local-artifacts';
-import { readHostSource } from '../../src/main/artifacts/local/artifact-source-files';
+import { MAX_ARTIFACT_FILES, MAX_ARTIFACT_VERSION_BYTES, neverCopied, shownPdf, summarizeLocalArtifact, versionsBefore } from '../../src/shared/artifacts/local-artifacts';
+import { readHostSource, readLocalSource } from '../../src/main/artifacts/local/artifact-source-files';
 
 const TASK_ID = 'e6c16486-2e84-4348-85f6-a36480245a20';
 
@@ -69,6 +69,29 @@ describe('LocalArtifactStore', () => {
 
   afterEach(() => {
     fs.rmSync(projectPath, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  // A board's frame runs no plugin, so a PDF drawn as a page is an empty board.
+  it('says which version is a PDF, so the view opens it in the PDF viewer', async () => {
+    const pdf = path.join(projectPath, 'Project brief.pdf');
+    fs.writeFileSync(pdf, '%PDF-1.4');
+    const { artifact } = await store.saveVersion({ taskId: TASK_ID, name: 'Brief', files: await readLocalSource(pdf) });
+    const withLink = [{ path: 'index.html', bytes: Buffer.from('<a href="Project brief.pdf">The brief</a>') }, { path: 'Project brief.pdf', bytes: Buffer.from('%PDF-1.4') }];
+    await store.saveVersion({ taskId: TASK_ID, artifactId: artifact.id, files: withLink });
+
+    const read = await store.get(TASK_ID, artifact.id);
+    expect(read && shownPdf(read, 1)).toBe('Project brief.pdf');
+    // A page an agent wrote beside a PDF is still a page.
+    expect(read && shownPdf(read, 2)).toBeNull();
+  });
+
+  it('forgets the PDF of a version a later save of the same build replaced with a page', async () => {
+    const pdf = path.join(projectPath, 'Brief.pdf');
+    fs.writeFileSync(pdf, '%PDF-1.4');
+    const { artifact } = await store.saveVersion({ taskId: TASK_ID, name: 'Brief', files: await readLocalSource(pdf) });
+    const saved = await store.saveVersion({ taskId: TASK_ID, artifactId: artifact.id, files: page(), replaceVersion: 1 });
+    expect(saved.replaced).toBe(true);
+    expect(shownPdf(saved.artifact, 1)).toBeNull();
   });
 
   it('saves v1 as a new artifact and later saves as the next numbers', async () => {
@@ -148,6 +171,22 @@ describe('LocalArtifactStore', () => {
     expect(fs.readdirSync(path.join(projectPath, '.kangentic', 'artifacts', TASK_ID, artifact.id)).filter((name) => name.startsWith('.'))).toEqual([]);
   });
 
+  it('lists the others when one artifact is deleted while the list is being read', async () => {
+    const { artifact: kept } = await store.saveVersion({ taskId: TASK_ID, name: 'Kept', files: page() });
+    const { artifact: deleted } = await store.saveVersion({ taskId: TASK_ID, name: 'Deleted', files: page() });
+    const realRead = fs.promises.readFile;
+    // The delete lands after the record was checked and before it is read.
+    const read = vi.spyOn(fs.promises, 'readFile').mockImplementation((async (...args: Parameters<typeof realRead>) => {
+      if (String(args[0]).includes(deleted.id)) fs.rmSync(store.artifactFolder(TASK_ID, deleted.id), { recursive: true, force: true });
+      return realRead(...args);
+    }) as typeof realRead);
+    try {
+      expect((await store.list(TASK_ID)).map((artifact) => artifact.id)).toEqual([kept.id]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('gives the next new version the notes sent for it, and keeps them across a restart and a replace', async () => {
     const { artifact } = await store.saveVersion({ taskId: TASK_ID, name: 'Board', files: page() });
     await store.addPendingPrompt(TASK_ID, artifact.id, ['Bluer']);
@@ -174,6 +213,22 @@ describe('LocalArtifactStore', () => {
     await restarted.deleteVersions(TASK_ID, artifact.id, [2]);
     expect((await store.get(TASK_ID, artifact.id))?.published).toEqual(published);
     expect(await store.setPublished(TASK_ID, 'zzzzzzzzzzzz', published)).toBeNull();
+  });
+
+  it('keeps a published canvas\'s form and file list through a restart, and the row the view gets leaves the files out', async () => {
+    const { artifact } = await store.saveVersion({ taskId: TASK_ID, name: 'Board', files: canvas() });
+    const published = {
+      url: 'https://claude.ai/public/artifacts/0000aaaa-1111-2222-3333-444455556666', version: 1, form: 'canvas' as const,
+      files: ['canvas.json', 'boards/a.html'], publishedAt: '2026-12-10T00:00:00.000Z',
+    };
+    await store.setPublished(TASK_ID, artifact.id, published);
+    const restarted = new LocalArtifactStore(localArtifactFs(projectPath));
+    const read = await restarted.get(TASK_ID, artifact.id);
+    expect(read?.published).toEqual(published);
+    const { files: _files, ...listed } = published;
+    const summary = summarizeLocalArtifact(read!);
+    expect(summary.published).toEqual(listed);
+    expect(summary.published).not.toHaveProperty('files');
   });
 
   it('takes back the notes of a send that failed, and only those', async () => {
@@ -230,6 +285,12 @@ describe('LocalArtifactStore', () => {
     // A copy taken again is no new work: the overview's order and "time ago" stay.
     expect(retaken.artifact.updatedAt).toBe(linked.updatedAt);
 
+    // A canvas that lost a board is copied without it: no file of the copy before stays.
+    await store.retakeOriginal(TASK_ID, linked.id, [...page('<p>signed in</p>'), { path: 'board-02.html', bytes: Buffer.from('<p>second</p>') }]);
+    expect(await store.readFile(TASK_ID, linked.id, 'original', 'board-02.html')).not.toBeNull();
+    await store.retakeOriginal(TASK_ID, linked.id, page('<p>signed in</p>'));
+    expect(await store.readFile(TASK_ID, linked.id, 'original', 'board-02.html')).toBeNull();
+
     await store.saveVersion({ taskId: TASK_ID, artifactId: linked.id, files: page('<p>v1</p>') });
     const frozen = await store.retakeOriginal(TASK_ID, linked.id, page('<p>changed again</p>'));
     expect(frozen.retaken).toBe(false);
@@ -243,6 +304,41 @@ describe('LocalArtifactStore', () => {
     const captured = await store.saveOriginal({ taskId: TASK_ID, name: 'App', kind: 'web', url: 'http://localhost:3000/', captured: true, files: page('<p>signed in app</p>') });
     expect((await store.get(TASK_ID, captured.id))?.original?.captured).toBe(true);
     expect((await store.retakeOriginal(TASK_ID, captured.id, page('<p>sign in</p>'))).retaken).toBe(false);
+  });
+
+  // Opening the overview replaced a good canvas with claude.ai's "Page not found", name and all.
+  it('keeps a good copy and its name when the page taken again only stands in for it', async () => {
+    const linked = await store.saveOriginal({ taskId: TASK_ID, name: 'Checkout canvas', kind: 'claude', url: 'https://claude.ai/artifact/x', files: page('<p>boards</p>') });
+    const kept = await store.retakeOriginal(TASK_ID, linked.id, page('<p>not found</p>'), 'Page not found', true);
+    expect(kept).toMatchObject({ retaken: false, renamed: false, artifact: { name: 'Checkout canvas' } });
+    expect((await store.readFile(TASK_ID, linked.id, 'original', 'index.html'))?.toString()).toBe('<p>boards</p>');
+  });
+
+  it('replaces a copy that was itself provisional, and the page behind it is then kept', async () => {
+    const linked = await store.saveOriginal({ taskId: TASK_ID, name: 'Sign in', kind: 'web', url: 'https://example.com/report', provisional: true, files: page('<p>sign in</p>') });
+    expect((await store.get(TASK_ID, linked.id))?.original?.provisional).toBe(true);
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>sign in again</p>'), 'Sign in', true)).retaken).toBe(true);
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>report</p>'), 'Report')).retaken).toBe(true);
+    expect((await store.get(TASK_ID, linked.id))?.original?.provisional).toBeUndefined();
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>sign in</p>'), 'Sign in', true)).retaken).toBe(false);
+    expect((await store.get(TASK_ID, linked.id))?.name).toBe('Report');
+  });
+
+  // An older build saved a 404 or a sign-in as the copy (#1470). Any copy of the link ends that, a
+  // provisional one too, or a public page with a password field would count as never copied for good.
+  it.each([[false], [true]])('a copy in place of an old stand-in clears its mark, provisional or not (%s)', async (provisional) => {
+    const linked = await store.saveOriginal({ taskId: TASK_ID, name: 'Page not found', kind: 'web', url: 'https://example.com/old', files: page('<p>404</p>') });
+    const recordPath = path.join(projectPath, '.kangentic', 'artifacts', TASK_ID, linked.id, 'artifact.json');
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as { original: Record<string, unknown> };
+    record.original.standIn = true;
+    fs.writeFileSync(recordPath, JSON.stringify(record));
+    const old = await store.get(TASK_ID, linked.id);
+    expect(old && neverCopied(old)).toBe(true);
+
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>report</p>'), 'Report', provisional)).retaken).toBe(true);
+    const filled = await store.get(TASK_ID, linked.id);
+    expect(filled && neverCopied(filled)).toBe(false);
+    expect(filled?.original?.provisional).toBe(provisional ? true : undefined);
   });
 
   // #1452: a retake follows the page's name until a person or an agent names the copy.
@@ -435,6 +531,22 @@ describe.runIf(hasPosixShell)('LocalArtifactStore on a host, through the real sc
     expect(fs.existsSync(path.join(hostProject, '.kangentic', 'artifacts', TASK_ID, artifact.id, 'v1'))).toBe(false);
     await store.deleteTask(TASK_ID);
     expect(fs.existsSync(path.join(hostProject, '.kangentic', 'artifacts', TASK_ID))).toBe(false);
+  });
+
+  it('fills an old stand-in on the host where it is, and keeps that copy from a weaker one', async () => {
+    const store = new LocalArtifactStore(hostArtifactFs(host, hostProject));
+    const linked = await store.saveOriginal({ taskId: TASK_ID, name: 'Page not found', kind: 'web', url: 'https://example.com/old', files: page('<p>404</p>') });
+    const recordPath = path.join(hostProject, '.kangentic', 'artifacts', TASK_ID, linked.id, 'artifact.json');
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as { original: Record<string, unknown> };
+    record.original.standIn = true;
+    fs.writeFileSync(recordPath, JSON.stringify(record));
+
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>report</p>'), 'Report')).retaken).toBe(true);
+    const [filled] = await store.list(TASK_ID);
+    expect(filled).toMatchObject({ id: linked.id, name: 'Report' });
+    expect(neverCopied(filled)).toBe(false);
+    expect((await store.retakeOriginal(TASK_ID, linked.id, page('<p>sign in</p>'), 'Sign in', true)).retaken).toBe(false);
+    expect((await store.readFile(TASK_ID, linked.id, 'original', 'index.html'))?.toString()).toBe('<p>report</p>');
   });
 
   it('copies a file on the host into an Original and reads any span of it back through a handle', async () => {

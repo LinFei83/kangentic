@@ -9,10 +9,10 @@ import { IPC_REJECTION_DUPLICATE_PATTERN } from '../../shared/error-reporting/ip
 import type { HostMemorySample } from '../../shared/types';
 import {
   correctNativeCrashEvent,
-  isBrowserGuestCrashEvent,
+  isGuestPageCrashEvent,
   readMinidumpIdentity,
   restoreOwnRendererProcessTag,
-  toBrowserGuestCrashWarning,
+  toGuestPageCrashWarning,
   type NativeCrashContext,
 } from './native-crash-event';
 import {
@@ -383,12 +383,12 @@ export function filterNativeCrashEvent(event: ErrorEvent, hint: EventHint): Erro
   try {
     // A Browser pane page's crash is reduced before anything reads its dump:
     // the dump is the page's memory, and the event names the page
-    // (toBrowserGuestCrashWarning). With the dump stripped, nothing below runs.
-    if (isBrowserGuestCrashEvent(event)) {
+    // (toGuestPageCrashWarning). With the dump stripped, nothing below runs.
+    if (isGuestPageCrashEvent(event)) {
       hint.attachments = hint.attachments?.filter(
         (attachment) => attachment.attachmentType !== MINIDUMP_ATTACHMENT_TYPE
       );
-      return toBrowserGuestCrashWarning(event);
+      return toGuestPageCrashWarning(event);
     }
     restoreOwnRendererProcessTag(event);
 
@@ -513,7 +513,7 @@ export function tagRunState(event: ErrorEvent, hint: EventHint): ErrorEvent {
   const carriesDump = hint.attachments?.some(
     (attachment) => attachment.attachmentType === MINIDUMP_ATTACHMENT_TYPE
   );
-  if (carriesDump || isBrowserGuestCrashEvent(event)) return event;
+  if (carriesDump || isGuestPageCrashEvent(event)) return event;
   event.tags = { ...runStateTags(), ...event.tags };
   return event;
 }
@@ -628,8 +628,9 @@ export function initErrorReporting(options: { previousRun?: PreviousRun | null }
       // class cannot go in ignoreErrors below.
       beforeSend: beforeSendEvent,
       // Names a Browser pane page's renderer 'browser-guest' (a <webview> guest,
-      // a popup it opened, or an offscreen lane), so beforeSend can reduce its
-      // crash to a warning without the page's URL, JavaScript stack, or memory.
+      // a popup it opened, or an offscreen lane) and the Artifacts viewer's
+      // 'artifact-viewer', so beforeSend can reduce either one's crash to a
+      // warning without the page's URL, JavaScript stack, or memory.
       // Our own windows return undefined. The SDK's live native-crash path turns
       // that into 'unknown' rather than 'renderer', and beforeSend puts
       // 'renderer' back (restoreOwnRendererProcessTag).
@@ -688,11 +689,12 @@ export function initErrorReporting(options: { previousRun?: PreviousRun | null }
         // (a lone crash it relaunches past) fires this integration at all.
         /'GPU' process exited with 'abnormal-exit'/,
         // A Browser pane page's renderer exiting abnormally (getRendererName
-        // above names it 'browser-guest'). It is the user's page, not our UI,
-        // and the message carries nothing that could say why. A pane page that
-        // actually CRASHES still arrives, as the reduced native warning beforeSend
-        // builds; the breadcrumb survives this filter too.
-        /'browser-guest' process exited with/,
+        // above names it 'browser-guest', or 'artifact-viewer' for the Artifacts
+        // viewer). It holds the user's page or an artifact, not our UI, and the
+        // message carries nothing that could say why. One that actually CRASHES
+        // still arrives, as the reduced native warning beforeSend builds; the
+        // breadcrumb survives this filter too.
+        /'(?:browser-guest|artifact-viewer)' process exited with/,
         // The renderer's copy of a rejected `ipcMain.handle` handler. Main's wrap
         // (ipc-handler-report.ts) sees every one of those and reports the defects
         // itself, with main's stack, so the renderer copy is a duplicate, or a

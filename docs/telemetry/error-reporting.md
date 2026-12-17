@@ -7,6 +7,9 @@ sources:
   - resource: src/main/analytics/error-reporting.ts
   - resource: src/main/artifacts/artifact-domain-report.ts
   - resource: src/main/artifacts/local/artifact-publish-report.ts
+  - resource: src/main/artifacts/local/artifact-picture-report.ts
+  - resource: src/main/artifacts/local/claude-layout-report.ts
+  - resource: src/main/artifacts/local/claude-shell-check.ts
   - resource: src/main/artifacts/design-agent-resume-report.ts
   - resource: src/renderer/error-reporting.ts
   - resource: src/shared/error-reporting/sentry-data-collection.ts
@@ -227,9 +230,10 @@ in one Sentry org, one triage surface.
     reported once"). `ignoreErrors` cannot hold this rule, because it cannot see whether
     the app is quitting.
   - The same integration's message for a Browser pane page's renderer,
-    `'browser-guest' process exited with ...`. The page is the user's, not ours, and a pane page
-    that actually crashes still arrives once, as the reduced native warning described under
-    "A Browser pane page's crash becomes a warning without the page" below.
+    `'browser-guest' process exited with ...`, and for the Artifacts viewer's,
+    `'artifact-viewer' process exited with ...`. What either page holds is the user's, not ours,
+    and one that actually crashes still arrives once, as the reduced native warning described
+    under "A Browser pane page's crash becomes a warning without the page" below.
   - `BENIGN_RENDERER_ERRORS` (`src/shared/error-reporting/benign-renderer-errors.ts`) is spread in, so the one
     registry drives the monaco error funnel, the UI-test collector, and Sentry. Patterns there
     must stay unanchored: monaco re-throws as `message + '\n\n' + stack`.
@@ -301,7 +305,7 @@ in one Sentry org, one triage surface.
   exception frames. The SDK's `getRendererName` (`renderer-classification.ts`) names those
   renderers `browser-guest`. Each surface's webContents is marked when it is created and never
   unmarked, because the SDK asks only after the dump has settled, up to 5 s after the crash, and
-  a surface closed by then would otherwise read as ours. `beforeSend` (`toBrowserGuestCrashWarning` in
+  a surface closed by then would otherwise read as ours. `beforeSend` (`toGuestPageCrashWarning` in
   `native-crash-event.ts`) rewrites the event into a warning titled "A Browser pane page crashed",
   grouped by exit reason, with the exception, `crashed_url`, every `crashpad.*` annotation and the
   minidump removed. The exit reason and code, the versions and our own scope stay, so guest crash
@@ -311,6 +315,12 @@ in one Sentry org, one triage surface.
   Our own windows get no name, and the SDK's live native-crash path turns that into
   `event.process: unknown` rather than `renderer`; `beforeSend` puts `renderer` back when the
   dump's `crashpad.process_type` annotation says renderer (`restoreOwnRendererProcessTag`).
+- **An Artifacts viewer's crash is the same warning under its own name.** The viewer is also a
+  webview guest, and the page that draws an artifact's picture is an offscreen window, so both used
+  to read as a Browser pane page. The page is ours, but what it draws is an agent's work or a copied
+  web page, so the event loses the same things. `markArtifactViewerWebContents` names those
+  renderers `artifact-viewer`, and the warning is titled "An artifact viewer page crashed" and
+  grouped by exit reason apart from a pane page's.
 - **Native crashes in processes that are not ours become one warning, and their dumps never
   upload.** This happens in `beforeSend` (`beforeSendEvent` -> `filterNativeCrashEvent`), the only
   hook that can see the minidump attachment. On macOS a task's mach exception ports are inherited
@@ -599,18 +609,45 @@ in one Sentry org, one triage surface.
   path, no query, no fragment, no name, no task. A host that only means something inside a private
   network is never sent (`isPrivateHost`: `localhost`, a bare name, an IP address, and the `.local`,
   `.localhost`, `.internal`, `.intranet`, `.lan`, `.home`, `.home.arpa`, `.corp`, `.test`,
-  `.example` and `.invalid` suffixes). Each install reports a
+  `.example` and `.invalid` suffixes). A Tailscale machine name (`.ts.net`) is never sent
+  either. Tailscale Funnel can make one public, but it is still one person's machine, never a
+  platform to support. Each install reports a
   domain once and at most 100 domains, remembered in `analytics-usage.json`, and nothing is sent
   while error reporting is off. A company's own public domain can still name that company, which is
   the cost of this report, and why Settings > Privacy lists it under what is collected.
-- **Two more `info` reports watch an agent CLI contract no test can run** (#1370). Both are fixed
-  messages, sent once per tag set per run, and carry no link, id, path or agent text.
+- **Three more `info` reports watch an outside contract no test can run** (#1370): an agent CLI's,
+  and claude.ai's page. All are fixed messages, sent once per tag set per run, and carry no link,
+  id, path, agent text or page text.
   - `Artifact publish ended with no link` (`src/main/artifacts/local/artifact-publish-report.ts`): a
-    Publish failed `no-link` or `timed-out`. Tags: `publish_failure`, `agent` (the adapter name),
-    and `publish_tool`, what the Design agent's publish tool did while the Publish waited: `no_link`
-    (it ran and its result held no link, which the bridge marks as `SessionEvent.urlsMissing`),
-    `unrecognised_link` (links to no platform Kangentic knows) or `not_seen`. A Publish reads its
+    Publish failed `no-link`, `timed-out` or `agent-exited`. Tags: `publish_failure`, `agent` (the
+    adapter name), and `publish_tool`, what the Design agent's publish tool did while the Publish
+    waited: `no_link` (it ran and its result held no link, which the bridge marks as
+    `SessionEvent.urlsMissing`), `unrecognised_link` (links to no platform Kangentic knows),
+    `unfinished` (it made a page and did not upload all of it) or `not_seen`. A Publish reads its
     link out of Claude's `Artifact` tool result, so a change there shows here first.
+    `agent-exited` is sent only when nobody asked for the end (`SessionManager.agentDiedUnasked`):
+    a stop, a task move, a typed `/exit` (the agent's SessionEnd announces it), a quit and a lost
+    pty host send nothing. An agent that died and left its shell open is ended by the
+    agent-absence sweep through `kill()`, so the exit's `intentional` flag alone cannot tell them
+    apart. Two gaps: the sweep does not judge a Design agent on WSL or an SSH host, so a death
+    there shows as `timed-out`, and one whose next message replaces its session before the sweep
+    looks is not reported.
+  - `claude.ai artifact page was not laid out as expected`
+    (`src/main/artifacts/local/claude-layout-report.ts`): copying a claude.ai artifact reads that
+    page's own markup, which can change without notice. One tag, `layout_assumption`:
+    `content_frame_timeout` (a frame stayed on the content host for the whole 10 s wait and never
+    became the artifact's), `canvas_without_boards` (the canvas's list names boards and its markup
+    holds none), `no_board_read` (boards are marked and none was read), `boards_missing` (some
+    were read and one was not) or `shell_layout` (`claude-shell-check.ts`: the page around an
+    artifact made in a chat draws nothing of its own and holds a frame that is not the one
+    full-size `srcdoc` frame an HTML artifact is). A slow network can end the same way, so one
+    event proves nothing, and many of one value are the sign of a change. A link the person cannot
+    open, an empty canvas, a board too large to keep, a board that shares its address with another,
+    and a page closed under the copy send nothing. Neither does a shell that draws something beside
+    a frame, or one with no frame at all, since a React artifact can look like either. A React
+    artifact that draws nothing but one embedded page does send `shell_layout`. Two changes stay
+    invisible: content moved to another host reads as a link that won't open, and a warm-up page
+    under a new path is copied as if it were the artifact.
   - `Design agent resume rejected` (`src/main/artifacts/design-agent-resume-report.ts`): a stored
     conversation passed every check before the spawn and the agent still exited or said it has no
     such conversation, so the start went on fresh. Tags: `agent`, `resume_cause` (`exited` or
@@ -654,7 +691,7 @@ in one Sentry org, one triage surface.
   message is `Handled <source> failure: <ErrorName>` over the original frames (`pathFreeCopy`),
   never `error.message`, a runtime error's included: V8 quotes the property it could not read and
   Node's `ERR_INVALID_ARG_*` quotes the value it got, either of which can be a title. Tags are `source`,
-  `error_name`, `errno`, `syscall`, `git_cause`, `git_subcommand`, `az_server_code` and the `paste_*` facts when the error carries them, and the chokepoint's own short enums.
+  `error_name`, `errno`, `syscall`, `git_cause`, `git_subcommand`, `git_binary`, `az_server_code` and the `paste_*` facts when the error carries them, and the chokepoint's own short enums.
   `errno` and `cause_errno` are the error's code when it is a constant such as `ENOENT`, else its
   numeric `errno` (`errnoTagOf`), for a system error libuv has no name for. The number is a tag
   only: the fingerprint, the latch key and the choice to report still read the constant.
@@ -783,8 +820,8 @@ in one Sentry org, one triage surface.
     so Linux always reads `unknown`, and so does a run whose limit never changed. `unknown` never
     means unthrottled. It came after the 0.62.0 Windows event, whose trail was about 100
     `speed-limit-change` crumbs, one every 1 to 2 s, that filled main's ring and evicted every
-    other crumb (see the breadcrumbs section). A timeout on a visible host under a limit below
-    half is counted, not sent (see Counted, not reported). So is a timeout with `hold: armed` in a
+    other crumb (see the breadcrumbs section). A timeout on a visible host or a lane under a limit
+    below half is counted, not sent (see Counted, not reported). So is a timeout with `hold: armed` in a
     background app whose main holds its App Nap activity (`appMayBeDescheduled`, which only macOS
     sets), counted as `not_scheduled` whatever `host_hold` and `guest_hold` read. A settled side
     says that renderer ran, not that the compositor drew a frame while macOS treated the app as
@@ -794,12 +831,16 @@ in one Sentry org, one triage surface.
     offscreen window has no host and is never minimized, so its hold always reads `no_host` and
     the armed rule could not see it. The one macOS lane event, on 0.71.0, waited 15 s for a gap
     line that never came and reported. The lane before it, on 0.65.0, was Windows under a limit
-    below half, which `cpu_limited` covers. A timeout inside which the pty host's own watchdog
-    wrote a `process not scheduled` line counts as `not_scheduled` too: the capture takes the
-    host's mark (`hostSchedulingGap`) when it starts, and the driver asks about it once the agent
-    has its answer. The host writes that line only once the OS runs it again, so a host hidden
-    outright in that background state waits up to 15 s for it (`CAPTURE_HOST_GAP_WAIT_MS`). A
-    focused app, or one holding no activity, reports at once, a lane included.
+    below half, and so was one on 0.72.0 (2026-12-16 14:55Z, not the full-speed 0.72.0 lane event
+    below). Both were sent, because the `cpu_limited` check asked for a visible host and a lane has
+    none. It now also takes a lane, told by `hold: no_host`. A host whose window cannot be read
+    (`host_window: none` with `hold: skipped_hidden`) and a minimized host still report under that
+    limit. A timeout inside which the pty host's own watchdog wrote a `process not scheduled` line
+    counts as `not_scheduled` too: the capture takes the host's mark (`hostSchedulingGap`) when it
+    starts, and the driver asks about it once the agent has its answer. The host writes that line
+    only once the OS runs it again, so a host hidden outright in that background state waits up to
+    15 s for it (`CAPTURE_HOST_GAP_WAIT_MS`). A focused app, or one holding no activity, reports at
+    once, a lane included.
     The ninth, `document_commits` (`none`, `restarted`, `over_cap`), says whether the page committed
     a new document while the capture waited. Two Windows lane events (0.71.0 and 0.72.0, focused
     and in the background, no limit, no gap) started their capture as the page loaded again, and a
@@ -822,7 +863,13 @@ in one Sentry org, one triage surface.
     for a pane that had not reported its size). `widget_size` names where the recorded size came
     from. The refusal checks the image against that recorded size, and the read of the pane taken
     at capture time under an override is not reported. The five tags describe Kangentic's own
-    request and hold no size, selector or page content, so they are not a new data class either. A plain viewport
+    request and hold no size, selector or page content, so they are not a new data class either.
+    Two more go out as detail tags, outside the latch key: `capture_overshoot` (`<1.1`, `1.1-1.6`,
+    `1.6-3`, `>3`), how many times the pane's recorded size the refused image was on its worse axis,
+    and `capture_replan` (`same`, `changed`, `none`), whether the second plan asked for another
+    size, or no second image came back. A clipped capture is planned and taken twice before it is
+    refused, so `same` means a second reading of the page gave a plan of the same size. It does not say
+    the page had taken main's zoom, since the wait for that can run out. A plain viewport
     capture with no override that comes back larger than the recorded pane is returned, not
     refused, and reports nothing. The error's `detail` is never sent. The latch keys on tags, so
     each combination reports once per run, and those reports count toward the source's 25-key
@@ -857,12 +904,30 @@ in one Sentry org, one triage surface.
     `10k+`). They describe what the CLI printed, not anything the user wrote, and Settings >
     Privacy lists them. They say whether skipping text before the first bracket would read the
     answer, which the client deliberately does not try until a report says it would help.
+    The three ladder reads (by number, by branch, by commit) also send `ran_for`, how long the CLI
+    ran (`ranForBucket`), and `caller`, who asked (`PRLookupCaller`): `refresh_poll` (the refresh
+    scheduler), `link_pass` (a link pass whose failed read shows nobody anything: after a push or a
+    commit, a promote, a task save, an agent's task write, a pull request candidate, a re-poll),
+    `person` (Refresh pull request) or `agent` (the `kangentic_link_pr` tool). Both are detail tags.
+    `linkPR` takes the caller as a required option, so a new call site has to pick one, and it rides
+    `PRResolveOptions.lookupCaller` to every connector. GitHub and Azure DevOps send both tags;
+    GitLab and Bitbucket read over HTTP with no CLI to time, so they send `caller` alone. A background
+    caller (`refresh_poll`, `link_pass`) keeps the link on this failure and shows nobody anything, so
+    it sends `warning`; anything else, and a read with no caller, sends `error`. The deciding word is
+    also a tag, `requested_by` (`background` or `person`), so it is in the latch key: a background
+    warning never spends the key a person's later failure of the same kind would report under.
+    Sentry DESKTOP-7M on 0.72.0 was a cut-short reply from the commit read, which could say neither.
   - `board_config` (tag `stage`: `write_back`): the export of the board to `kangentic.json` after
     an edit or a project open threw (`doWriteBack` in `board-config-manager.ts`). Two of its callers,
     a debounce timer and the open path, drop the line it returns, so a board edit that never
     reached the shared file told nobody. The third, `writeBackForProject` (an MCP edit to a project
-    that is not the active one), puts the returned reason into the tool's reply. A skipped write-back (a conflicted or newer file,
-    automations this build cannot read) is a decision, not a throw, and reports nothing.
+    that is not the active one), puts the returned reason into the tool's reply. A remote project's
+    push happens after that return, so its failure reaches Sentry as `host_write` and not the reply. A skipped write-back (a conflicted or newer file,
+    automations this build cannot read) is a decision, not a throw, and reports nothing. A remote
+    project's `kangentic.json` lives on its host, and three more stages cover it: `host_read` (a
+    read of the host's file failed), `host_write` (a push of the board to the host failed) and
+    `host_poll` (the delayed open-time apply, run once the host answers, threw). A dropped link
+    is an expected failure and reports nothing.
   - `remote_session_relay` (tag `stage`): the copy of a host agent's files into this computer's
     session folder (`remote-session-relay.ts`). `watch_files` (the transcript is not copied, so
     the viewer, search and token count stay empty), `resume_seed` (a resumed agent starts with
@@ -1000,7 +1065,9 @@ in one Sentry org, one triage surface.
     the shared `git_cause`, `exit_code` and `timed_out` when git failed. What is skipped, each
     with its own test: a rename onto a branch that exists or from one that is gone, and a remove
     of a branch that is gone or checked out (git's own refusals, read from its English text as
-    `gitFailureCause` does, so a git in another language reports them once a run), a job the
+    `gitFailureCause` does, so a git in another language reports them once a run), a `refs_read`
+    in a folder with no `.git` (a plain project folder has no refs, Sentry DESKTOP-6B; a damaged
+    `.git` still reports, and an SSH host's answer is taken as it is), a job the
     project's close cleared from the queue, a missing folder, a watch the OS refused for
     want of watches or handles (`ENOSPC`, `EMFILE`, `ENFILE`: Linux answers `ENOSPC` once the
     user's inotify limit is spent), a watch Windows refused with `EISDIR` (libuv's mapping of
@@ -1113,7 +1180,7 @@ in one Sentry org, one triage surface.
     `attachment_heal`), `db_open` and
     `db_migration` (tags `database`, `stage`: `open`, `pragma`, `migrate`, `initialize`), `held_messages`, `session_handlers` (tag `stage`),
     `session_transcript_path` (a write of the agent's reported transcript path to its session row
-    that threw; tag `stage`: `status_line`, `session_start_hook`), `accounts`, `agent_list` (a defect in the agent inventory's deferred read of the agents in use; tag `stage`: `in_use_read`), `artifact_detection`, `artifact_server` (the loopback server that serves local artifacts), `local_artifacts` (the store and index behind them; tag `stage`: `prompt` for a send whose notes could not be kept as the next version's prompt), `artifact_file_conversion` (a defect in the reader that draws a Word, Excel or PowerPoint file, or in the thread that turns an HEIC into a PNG, which then shows as its card; tag `file_kind`: `docx`, `xlsx`, `pptx`, `heic`; for the picture thread also `thread_outcome`: `timeout`, `crash`, `failed`, and `thread_error`, the class name of the error the thread hit; nothing of the file is sent), `metrics_snapshot`, `diff_watch_lost` (a Changes panel file watch that
+    that threw; tag `stage`: `status_line`, `session_start_hook`), `accounts`, `agent_list` (a defect in the agent inventory's deferred read of the agents in use; tag `stage`: `in_use_read`), `artifact_detection`, `artifact_link` (a link an agent, a publish or a person added that was lost because the project's database threw; tag `link_source`; a deleted project sends nothing), `artifact_server` (the loopback server that serves local artifacts; tag `stage`: `viewer_file` for one of the viewer's own files missing from the build, with `viewer_file`: `page`, `style`, `script`, and `server_error` for an error on the server once it was up), `artifact_picture` (a picture of an artifact that did not draw, `src/main/artifacts/local/artifact-picture-report.ts`; tags `picture_for`: `card`, `board`, `copy`, `agent`, `picture_outcome`: `failed`, `timed_out`, `empty`, and for `failed` a `picture_reason`: `no_token`, `bad_manifest`, `load_failed`, `no_board`, `unknown`; `error` for Copy image, whose user sees it fail, and `warning` for the rest, so it is fingerprinted by purpose and outcome; a file the viewer has no picture for, a crop outside its board and a version that is gone send nothing), `local_artifacts` (the store and index behind them; tag `stage`: `prompt` for a send whose notes could not be kept as the next version's prompt), `artifact_file_conversion` (a defect in the reader that draws a Word, Excel or PowerPoint file, or in the thread that turns an HEIC into a PNG, which then shows as its card; tag `file_kind`: `docx`, `xlsx`, `pptx`, `heic`; for the picture thread also `thread_outcome`: `timeout`, `crash`, `failed`, and `thread_error`, the class name of the error the thread hit; nothing of the file is sent), `metrics_snapshot`, `diff_watch_lost` (a Changes panel file watch that
     failed after it was armed, which Node emits as an `'error'` on the watcher, DESKTOP-58, as
     against the `diff_watch` stage of `git_worktree` below, a watch that could not be opened; tag
     `watch`: `tree`, `git_meta`, `git_logs`, and `rearm`: `held` when the watch armed again,
@@ -1223,15 +1290,22 @@ in one Sentry org, one triage surface.
     worker bullet below). That line is
     never a held line, so it neither sets `heldStep` nor keeps a late beat from being voided.
     An `answered` stall that was the OS is not sent at all. The host wrote a `process not
-    scheduled` line during the beat and no held line, the host said `held`, main's
-    `app_nap_activity` is `held`, and `app_focused` is `no`: the app held every activity it can
-    ask macOS for, and the host still lost its CPU (the 0.67.0 DESKTOP-43 event answered after
-    11.5 s with four such lines and no held step). It is logged as `[pty-host] answered a heartbeat
+    scheduled` line during the beat and no held line, `app_focused` is `no`, and the host's state
+    and main's `app_nap_activity` are each `held` or `none`. With both `held`, the app held every
+    activity it can ask macOS for, and the host still lost its CPU (the 0.67.0 DESKTOP-43 event
+    answered after 11.5 s with four such lines and no held step). With either `none`, no agent may
+    be working. The activity is held only while one is, so macOS napping an idle app is the design
+    (the 0.72.0 DESKTOP-43 event with no live session answered after 13.7 s). A `none` while an
+    agent works, here or on an SSH host, is a hold that should have been on, so it still reports, as
+    do `failed`, `unreported` and `unsupported`. Whether one works is read from the live sessions
+    when the stall is seen (`anyAgentWorking`). A recent wake does not count on its own. A host the
+    OS left unrun writes the line when it runs again, so a stall with `since_wake` under 2 minutes
+    and no new line still reports. A counted stall is logged as `[pty-host] answered a heartbeat
     after N ms; the OS did not run it...` with a count for the run, and it leaves the once-per-run
-    latch alone, so a real stall later still reports. An answered stall whose host said `held`
-    waits out the same second as a late beat before this is decided, because the host's watchdog
-    writes its line as the host resumes, on another pipe than the answer. When the app is also in
-    the background with main's activity held, that read repeats every second until a gap or held
+    latch alone, so a real stall later still reports. An answered stall whose host said `held` or
+    `none` waits out the same second as a late beat before this is decided, because the host's
+    watchdog writes its line as the host resumes, on another pipe than the answer. When the rest of
+    the rule holds (`stallMayBeOsScheduling`), that read repeats every second until a gap or held
     line arrives, for up to 10 s (`HOST_GAP_LINE_WAIT_MS`). The 0.70.0 DESKTOP-43 event answered
     after 16.4 s and its gap line landed after the one read. The bound stays under the 16 s the next
     beat needs to stall and end, since the settle holds one slot. A quit during it writes the stall
@@ -1310,7 +1384,7 @@ in one Sentry org, one triage surface.
     prompt hook 0.5 s later, with Kangentic's folder trust and hook trust written ahead of it.
     DESKTOP-4C's event came from macOS under zsh, where no run has been made. Codex 0.172.0's own
     source (`rust-v0.172.0`, `codex-rs/tui`) draws three screens before its first turn that wait for
-    a key and hold a command-line prompt: folder trust, which Kangentic's trust entry stops; hooks
+    a key and hold a command-line prompt: folder trust, which Kangentic's trust entry stops unless the user's own answer is there; hooks
     review, for any hook new or changed since trusted, which Kangentic's hook trust covers for its own
     hooks only; and the model migration notice ("Codex just got an upgrade"), which OpenAI's model list
     raises on any version and nothing Kangentic passes stops. None of them is macOS-only. The Codex
@@ -1320,7 +1394,8 @@ in one Sentry org, one triage surface.
     `console.warn` (`startupScreenWaitsOnUser`), when no prompt had reached the agent by the window:
     the wait was the user's, not a missed capture. For Codex that is the model migration notice only.
     A folder trust screen still reports, because Kangentic writes the trust entry to stop it, so it
-    showing means that write failed. So does hooks review: it also shows when Kangentic's own hook
+    showing means that write failed or the folder holds the user's own answer (`folder_trust` says
+    which). So does hooks review: it also shows when Kangentic's own hook
     trust did not take, and its screen gives only a count, which cannot tell those hooks from the
     user's. A late id with plain output and no input is a wait Codex awaits on its own (its server
     start, a required MCP server), and still reports. A never-captured session that is no death at
@@ -1430,7 +1505,7 @@ in one Sentry org, one triage surface.
     exit the capture report's own read sees goes to the launch report too, whatever settled the
     outcome. That is a never-captured session whose settled print reads `other` with
     `other_from` `agent_exited`, read before Kangentic stopped it, with no prompt seen, nothing
-    typed into it, and a store not `present`. A print read after a stop does not count: a stop
+    typed into it by a person or by Kangentic, and a store not `present`. A print read after a stop does not count: a stop
     can type the agent's exit sequence, and the shell's prompt then follows it. Its launch report
     carries that print and its `output_read`. DESKTOP-36 on 0.69.0 was a Codex 0.171.0 under PowerShell that drew its alt
     screen and was gone before the 30 s window read, with its row removed minutes later, so the
@@ -1491,17 +1566,30 @@ in one Sentry org, one triage surface.
     the same terminal, removed about 30 s in, reading `present` from the rollout of a Codex
     started 13 s later in the same folder that had already exited. A second Codex whose id
     nobody captured can still read as this session's, which only moves the answer toward
-    `present`. In that exact case, the same agent in the same folder with spawns under 60 s
-    apart, the filesystem scan drops the second Codex's match as ambiguous, so its id can only
-    come from its hook or its output. For an agent whose scan can match a session however late it
-    was made (Kimi Code's), the same drop applies at any distance in time when the sibling is still
+    `present`. The filesystem scan finds a match ambiguous in that same case: the same agent in the
+    same folder with a sibling launched within 60 s of this session's span from spawn to launch,
+    or one whose typed line has not run yet and could still launch there (up to the 120 s agent
+    start ceiling). What a Codex scan then does with the match is below. A launch is
+    when the shell ran the typed line (the session's `agentOutputAt`), or the spawn while that is
+    not known. For an agent whose scan can match a session however late it
+    was made (Kimi Code's), the match is dropped at any distance in time when the sibling is still
     scanning for its id, or dropped its own match less than 5 minutes after its spawn
     (`folderMatchConflict` in `src/main/pty/lifecycle/session-id-manager.ts`). Codex's scan also
-    waits for a first message, but declares that it only matches a session made near its own spawn
-    (`filesystemMatchWithinSpawnWindow`), so only the 60 s rule applies to a Codex sibling. The
-    match is not cut off at the next spawn in the folder.
-    A session typed into stamps its `session_meta` a few seconds after its own spawn, so a
-    sibling spawned inside that lag would hide the session's own rollout and drop a real miss.
+    waits for a first message, but declares that it only matches a session made near its own launch
+    (`filesystemMatchWithinSpawnWindow`), so only the 60 s rule applies to a Codex sibling.
+    A Codex match found ambiguous was dropped for good, and a dropped Codex went on blocking the
+    others, so DESKTOP-36 came back on 0.72.0 as five Codex sessions started in one folder in 69 s
+    with no id between them (GitHub #1291). A Codex scan now asks about each rollout before it
+    takes it (`mayBeAnotherSessions`) and waits where its match was dropped, until each sibling
+    inside that 60 s is ruled out: the rollout's stamp is more than 1 s before the sibling's spawn
+    or after its close, the sibling has another id, or nobody ever prompted it. A sibling closed
+    with no id still counts. Two prompted sessions started together still get no id from the scan,
+    and their `fs_scan` reads `dropped`. A Codex in a WSL distro keeps the final drop, since its
+    clock can drift from this computer's. The store check's match is not cut off at the next spawn
+    in the folder.
+    A session typed into stamps its `session_meta` at its launch, which a slow shell can put 30 to
+    60 s after its spawn (GitHub #1261), so a sibling launched inside that span would hide the
+    session's own rollout and drop a real miss.
     `hook_seen` plays no part in the rule. That event read `yes` by the window, which is
     unexplained: it ran Codex 0.170.0, which has not been measured. On 0.171.0 a Command Terminal
     with no prompt, closed 32 s in, wrote no rollout at all, at launch or on exit, and its report
@@ -1602,9 +1690,10 @@ in one Sentry org, one triage surface.
     never ran no longer stays in this report when it is still running at the ceiling, and goes to
     the launch report as `id_ceiling`),
     `typed_line_s` (above), `fs_scan` (what the filesystem pathway did: `none`, `pending`,
-    `found`, `empty`, `dropped` for a match another session could own, `failed`), `id_store`
+    `found`, `empty`, `dropped` for a match another session could own, one a Codex scan still
+    waits on included, `failed`), `id_store`
     (`present`, `absent`, `unknown`: whether the agent's own store holds this session, from the
-    adapter's `sessionId.storeEvidence`: for Codex a rollout in today's or yesterday's UTC folder
+    adapter's `sessionId.storeEvidence`: for Codex a rollout in the UTC yesterday, today or tomorrow folder
     made since the spawn in the session's cwd, whose id no other session of this run captured and
     that is no subagent's, for OpenCode a `session` or `session_v2` row
     of `opencode.db` made since the spawn in the session's cwd, which until DESKTOP-3A was only
@@ -1618,7 +1707,8 @@ in one Sentry org, one triage surface.
     `no` and may still run the hooks, so `no` is a hint), `hook_trust` (the launch reports' word
     for whether the spawn passed hooks its CLI confirmed it trusts, below, sent only by an agent that
     says; DESKTOP-4C on 0.72.0 stopped at Codex's "Hooks need review" with `captured_by=hook` and
-    could not say whose hooks the screen listed) and `login` (`signed_in`, `signed_out`, `unknown`: whether the CLI holds a
+    could not say whose hooks the screen listed), `folder_trust` (the launch reports' word for what
+    came of the folder's trust entry, below, sent only by an agent that says) and `login` (`signed_in`, `signed_out`, `unknown`: whether the CLI holds a
     login, from the adapter's `sessionId.loginEvidence`, asked at the window about the home the
     session ran in, its account's folder or the agent's own. Codex reads `auth.json` there and
     runs `codex login status` only when there is none; every other agent, a CLI in a distro or on
@@ -1745,9 +1835,19 @@ in one Sentry org, one triage surface.
     `send_to_backlog`), `new_task` (`create`), `changes` (`pixel_diff_worker`,
     `pixel_diff_compare`), `conversation` (`live_poll`), `description` (`paste_markdown`),
     `markdown` (`pipeline_load`, `code_colorize`, `image_load`), `language` (`suggestion`),
-    `knowledge_graph` (`scene_build`), `icon_picker` (`catalog_load`) and `settings` (`write`).
+    `knowledge_graph` (`scene_build`), `icon_picker` (`catalog_load`), `settings` (`write`) and
+    `artifacts` (below).
     Two hooks: `projects` / `switch_load` (a project opens with none of its windows restored)
     and `terminal` / `frame_hold_answer`.
+    The Artifacts viewer is a page in a webview with no Sentry, so `ArtifactViewerFrame` reports for
+    it as `artifacts`: `viewer_bad_manifest`, `viewer_load_failed` and `viewer_no_token` (the
+    viewer's own reason for the error it shows), `viewer_script_missing` (the page loaded without
+    its script), `viewer_show` (the viewer threw), `viewer_page_load` (the page did not load, with
+    Chromium's `error_code` in a `viewer_page` context), `viewer_event` (one event from the viewer
+    that failed) and `viewer_events_lost` (three polls in a row failed with the viewer still
+    there). The viewer's detail line can quote the artifact, so it is never passed on. A version
+    deleted or replaced under an open view (`not_found`), a show a newer one overtook, and a view
+    that closed or reloaded send nothing.
     The pixel diff runs in a web worker, which cannot report: a failed comparison relays the
     error's class name alone, and the client reports it under that name. A Knowledge Graph scene
     that cannot get a WebGL context throws `WebglRendererUnavailableError` and reports nothing,
@@ -1814,7 +1914,7 @@ in one Sentry org, one triage surface.
   the host, not when main sent it. `host_exited`: the host exited before it answered, or was still
   down when the budget ran out. `host_error`: any other rejection. A failure in
   a scan pass also carries a `pass` tag. `first`: nothing was signalled yet. `second`: the
-  graceful kills went out. `last`: the force pass ran as well, possibly with no target.
+  graceful kills went out. `last`: the survivor check after the force pass, which ran, possibly with no target.
   `reader_load`, the three host codes, `wsl_error`, and a `reap_error` from the home-directory
   lookup (which runs before any scan), carry no `pass` tag. A `window_list` failure also carries a
   `cause` tag saying how `lsappinfo`'s last attempt failed. `spawn_error`: it never started, or the
@@ -1834,8 +1934,19 @@ in one Sentry org, one triage surface.
   reap on a Mac in the background, whose `lsappinfo` ran out of time twice. On 0.70.0 it came back
   with the app in front and `host_gap: no`, which the retry did not cover then. Nothing else reaps
   a Command Terminal's tag, so its reaper also runs a reap that did not finish once more a minute
-  later. `pass`, `cause`, `host_gap` and `retried` stay out of the message and the once-per-launch
-  key, so none of them splits the issue. A Stop
+  later. Every report carries `caller`, who reaped (`TaskReapCaller`): `done_move`, `task_cleanup`,
+  `mcp_delete`, `project_delete`, `startup_sweep`, `command_terminal`, `lost_command_terminal`, or
+  `leftover_list` for a Stop. A caller that reaps again later (the Command Terminal reaper, and the
+  lost-terminal reap after a pty host crash) holds its first reap's reports until the later reap
+  settles them (`TaskReapReportHold`): it sends them once, with `later_reap: failed`, when the later
+  reap fails too, and counts them in usage analytics (`app_error`, `reason`
+  `reap_failed_later_reap_done` or `reap_failed_later_reap_skipped`, once per stage, code and
+  outcome per run) when the later reap finishes, or never runs because a terminal runs under the
+  tag again or the reaper was disposed. A quit drops what is held. Holding spends no key. Sentry
+  DESKTOP-71 on 0.72.0 was a Command Terminal reap reported at its inline retry, before the later
+  reap that may have finished the job.
+  `pass`, `cause`, `host_gap`, `retried`, `caller` and `later_reap` stay out of the message and the
+  once-per-launch key, so none of them splits the issue. A Stop
   that refused a process, such as Kangentic's own tree or a held PTY, is not reported. Neither is
   one that found the process still running after the force kill), an orphan sweep at project open
   that refused to clear most of a folder (`source: orphan_sweep_refused`, `pruneDirectory` in
@@ -1848,7 +1959,7 @@ in one Sentry org, one triage surface.
   `20-99`, `>=100`, how many tasks the database holds, archived ones included). No folder name is
   sent), and a guarded synchronous write that could not
   reach disk (`src/main/config/write-failure-notice.ts`, one report per failing `source` tag per
-  outage: `config`, `config_dirs`, `config_project_override`, `import_source`, `browser_url`, the
+  outage: `config`, `config_dirs`, `config_project_override`, `browser_url`, the
   three `mobile_bridge_*` stores, `asana_credential`, `jira_credential`, `linear_credential`, `trello_credential`, `gitlab_credential`, `bitbucket_credential`, plus `errno` and `syscall` tags when the
   error carries them; `config_dirs` is the one source that is a directory creation rather than a
   write (`ensureDirs()` at config load), and it also carries `config_dir` (`config`, `projects`, `models`),
@@ -2030,10 +2141,13 @@ in one Sentry org, one triage surface.
   `none` with no typed line: how the typed line reached its program; `shim_direct` is a `.cmd` head
   the line stepped around, so cmd never read the line), `command_head` (`present`, `missing`, or `unknown`
   for no recorded path, a bare command name or a WSL shell: whether the CLI path the command builder
-  was handed exists at report time, never the path), `command_head_since_detection` (`same`,
+  was handed exists at report time, never the path), `command_head_kind` (`exe`, `batch` for a
+  `.cmd` or `.bat`, `ps1` for the shim PowerShell runs in its place, `other`, or `unknown` for no recorded path or a bare name: that path's
+  extension and nothing else), `command_head_since_detection` (`same`,
   `changed`, `unknown`, below), `shell_printed` (`none`, `before_launch`,
   `after_launch`, around the spawn's clear), `first_output_s`, `session_age_s` (both buckets),
-  `typed_line_bytes`, `overlay_ceiling`, `permission_mode` (the session's resolved mode, or `none`)
+  `typed_line_bytes`, `user_input` (`yes`, `no`: whether a person typed into the session, as on the
+  capture report), `overlay_ceiling`, `permission_mode` (the session's resolved mode, or `none`)
   and `account_kind` (`default`, `folder`, `key-file`, or `none` with no account). Either of the
   last two reads `other` for a value that is not one of its known words, so no free text is sent.
   They came with Sentry DESKTOP-2J, whose launches could not say they ran in bypass mode on a
@@ -2045,8 +2159,9 @@ in one Sentry org, one triage surface.
   Windows a cmd redirect whose file is not there, which reads the same "cannot find the file"),
   `bad_interpreter` (the command exists and its shebang's interpreter does not),
   `launcher_unreadable` (the shell could not read the launcher file its typed line names, such as
-  `cat: <dir>/launch.sh: No such file or directory`), `exec_format` (the command's file is not a
-  program this machine runs), `bad_cpu_type` (macOS refused the binary for its CPU type, zsh's
+  `cat: <dir>/launch.sh: No such file or directory`), `exec_format` (the command's file, or the
+  program its shim starts, is not a program this machine runs), `file_in_use` (Windows could not start
+  it because another process holds it, below), `bad_cpu_type` (macOS refused the binary for its CPU type, zsh's
   `bad CPU type in executable:`), `killed` (the shell reported the command killed, such as bash's
   and dash's `Killed` or zsh's `killed`), `crashed` (a segmentation fault, bus error, abort or illegal instruction), `unknown_option`, `line_too_long`,
   `conversation_missing`, `startup_screen`, `login_required`, `bad_configuration`, `other`,
@@ -2062,8 +2177,10 @@ in one Sentry org, one triage surface.
   - `shell`: the last lines hold a PowerShell error record (a line that starts with `CategoryInfo`
     or `FullyQualifiedErrorId`), or a line in the shell's own framing sits ahead of its prompt
     again: on a POSIX shell a named shell such as `bash: ` or `fish: `, zsh's `(eval):1: ` inside
-    the launcher's `eval`, or nushell's `Error: nu::`, and on PowerShell the line of `~` that marks
-    where in the typed line the error is (`+   ~~~~`). PowerShell 7 prints that line and no error
+    the launcher's `eval`, or nushell's `Error: nu::`, on cmd its `is not recognized` line,
+    "The system cannot find the path specified." or its lines for a program that would not start
+    (below), and on PowerShell the line of `~` that marks where in the typed line, or in a `.ps1`
+    shim, the error is (`+   ~~~~`, or `|   ~~~~` for a shim under PowerShell 7). PowerShell 7 prints that line and no error
     record. A line PowerShell 7 refused at parse time runs nothing, `Clear-Host` included, so with
     no handoff clear a `ParserError:` header among the last lines reads `shell` too. Either way the
     shell refused the typed line.
@@ -2073,12 +2190,20 @@ in one Sentry org, one triage surface.
     back when the newest line starts with it. On PowerShell the text before `Clear-Host; ` must end
     in `>`, and the prompt is that text up to its first `>`: PSReadLine draws the first typed keys,
     then the prompt's last `>` again ahead of the rest, so the row reads
-    `PS C:\project> C> Clear-Host; ...` under ConPTY on PowerShell 7.7 and 5.1.
+    `PS C:\project> C> Clear-Host; ...` under ConPTY on PowerShell 7.7 and 5.1. On cmd the prompt is
+    a drive or share path ending in `>` in front of the echoed `cls & `. ConPTY sends frames, so a
+    line typed as cmd starts can be cleared before it is ever drawn (no echo in 8 of 8 runs typed
+    at once with a line of up to 1.6 KB, an echo in 12 of 12 typed after 600 ms). A cmd launch with
+    no echo is read by its prompt alone: the folder prompt drawn before the clear, or the one that
+    came back after it.
   - `agent_running`: the prompt did not come back, so the command still holds the terminal.
-  - `unknown`: there is no handoff clear, or no prompt in front of the typed line, as on cmd, or a
+  - `unknown`: there is no handoff clear, or no prompt in front of the typed line, or a
     prompt of one character (`$`, `❯`), which an agent's own lines can start with. It adds
     `other_unknown_by`, which says which: `no_handoff`, `no_echo` (no row before the clear echoes
-    the typed line after a prompt, or the ring trimmed it away) or `short_prompt`. A one-character
+    the typed line after a prompt, or the ring trimmed it away), `echo_cleared` (cmd cleared the
+    line before ConPTY drew it, and no prompt has come back, so the command may still hold the
+    terminal), `short_prompt`, or `user_typed` (a
+    shell's refusal is there, but a word a person typed was refused too, below). A one-character
     prompt is not read even when the newest line is that prompt and nothing else, since an idle
     agent's input row reads the same and `agent_exited` judges a host launch dead
     (`shellAtBarePrompt`). Sentry DESKTOP-4Z on 0.69.0, a zsh launch on macOS, read `unknown` with
@@ -2086,14 +2211,30 @@ in one Sentry org, one triage surface.
     draws the prompt and the line again after the terminal's own echo (`zshTypeaheadBeforePrompt`
     in `launch-output-captures.json`, beside `zshOneCharPrompt`).
 
+  `no_handoff` adds `newest_line`, the shape of the last thing the shell showed, since a shell
+  that never ran the typed line can be waiting on its own startup files. Sentry DESKTOP-5P and 2E
+  on 0.72.0 were zsh launches that said `no_handoff` and nothing more:
+  - `question`: it ends in `?`, in a choice such as `[Y/n]`, or in a `:` with the cursor after it.
+  - `typed_line`: Kangentic's line is there and never ran.
+  - `bare_prompt`: it ends in a prompt mark, with no typed line.
+  - `text`: anything else, a percentage such as `50%` included. A prompt with text drawn at its
+    right edge (zsh's `RPROMPT`) reads `text` too.
+  - `none`: no readable line.
+
+  The terminal echoes the typed line after a question that does not read yet, so the line is cut
+  off before the rest is judged. The shapes come from zsh 5.9 stopped in its startup files
+  (`zshStartupSource` in `launch-output-captures.json`). The question in those captures is a
+  stand-in, not the one the reports came from. Only the word leaves.
+
   A prompt that changes between draws (an exit status, a clock) reads `agent_running` for a command
-  that ended. Through 0.68.0 every PowerShell launch read `unknown` (Sentry DESKTOP-4Z, a Codex on
+  that ended. Through 0.72.0 every cmd launch read `unknown` by `no_echo` (Sentry DESKTOP-2J and
+  2E), because only a POSIX shell's and PowerShell's lines were read. Through 0.68.0 every PowerShell launch read `unknown` (Sentry DESKTOP-4Z, a Codex on
   PowerShell whose `alt_screen` launch read the same whether it died early or the sweep retired it
   while it still drew). The ConPTY captures in `launch-output-captures.json` (`pwsh7*` and
   `powershell51*`: an agent that printed and exited, one that held the terminal, one in the alt
   screen that left it and exited, one that stayed there, and a file that is no program) pin each
-  answer. The SSH host judgment (`shellAtBarePrompt`) still reads only a POSIX shell's prompt, so a
-  PowerShell launch's answer is sent and never judges one.
+  answer, as `cmd*` does for cmd. The SSH host judgment (`shellAtBarePrompt`) still reads only a POSIX shell's prompt, so a
+  PowerShell or cmd launch's answer is sent and never judges one.
 
   Output that is `other` also adds `clear_shape`, the shell's clear as the output shows it
   (`spawnClearShapeOf`, `src/main/pty/buffer/spawn-handoff.ts`): `ed2` (`\x1b[2J`, a POSIX
@@ -2115,14 +2256,62 @@ in one Sentry org, one triage surface.
     pieces.
   - `prelude`: a piece of the clear prelude ahead of the head (`Clear-Host; `), as when the line
     lost its front inside `Clear-Host`.
-  - `other`: none of the line's text.
+  - `shim_program`: none of the line's text, and a program the head's `.cmd` or `.ps1` shim starts.
+    When that file is gone and its folder is not, the shell names it and never the shim
+    (`cmdShimTargetMissing` in `launch-output-captures.json`). An update of an npm-installed Claude
+    leaves exactly that for about 0.75 s (below). Sentry DESKTOP-76 and 3Q on 0.72.0 said `other`
+    with the head present, which fits it. The shim is read only for a term that is nowhere in the
+    line (`batchShimProgramsOf`), and the paths are compared on the machine.
+  - `other`: none of the above.
 
   A term found after the head reads `line_piece` before a term that ends the head reads
   `head_tail`, since a split can start a piece at any byte. It reads `line_piece` before `prelude`
   too, since a short piece such as `e` is in both. Only a local spawn keeps its typed line,
   so a launch on an SSH host and a launch through a launcher file send neither `unrecognized_term`
-  nor the `missing_program` below. A term Windows PowerShell 5.1 wraps across two lines sends no
-  `unrecognized_term` either, since the one-line match cannot read it.
+  nor the `missing_program` below.
+
+  A refusal from before the shell ran the typed line does not decide the class (`startupRefusalsOf`):
+  a cmd `AutoRun` or a profile that names a command the computer lacks, or a program that would not
+  start (cmd's "Access is denied." among them), which the launch does not run. The report then says
+  how the launch itself went, and adds `startup_refused: yes` to an `other`. Through 0.72.0 such a line decided it, so a computer with one read `command_not_found`
+  and `other` for every cmd launch, the two words a missing shim program gave
+  (`cmdStartupCommandMissing` in `launch-output-captures.json`, recorded with `cmd /k` in place of a
+  registry change).
+
+  PowerShell breaks one error over several rows, and the classes read it as one line
+  (`wholeTailLinesOf`). Windows PowerShell 5.1 wraps its error record to the terminal by itself, in
+  the middle of a path in a narrow one, so terms are compared with their spaces out. PowerShell 7
+  prints an error inside a script, which a `.ps1` shim's is, as a `Line |` report with the message
+  behind a gutter. Through 0.72.0 such a launch read `other`, whatever the shell had said.
+
+  A shim's program that is there and would not start has a class of its own. Each was captured from
+  cmd, Windows PowerShell 5.1 and PowerShell 7.7 (`shimTargetSource` in
+  `launch-output-captures.json`). Through 0.72.0 all of them read `other`:
+
+  | What is at the program's path | cmd | Either PowerShell |
+  |---|---|---|
+  | Nothing, its folder there | `command_not_found`, `shim_program` | the same |
+  | Nothing, its folder gone too | `no_such_file` | `command_not_found`, `shim_program` |
+  | The 1 KB placeholder the package ships | `exec_format` | the same |
+  | A program another process holds open | `file_in_use` | the same |
+  | An empty file | `permission_denied`, after about 5 s | `exec_format` |
+  | A program cut off partway | `other`, `agent_running`, with `agent_process` `absent`: cmd prints nothing | `exec_format` |
+
+  cmd's lines name no cause for a launch on an SSH host (`TypedInput.onHost`). A host is always
+  Linux, so there they are text the agent showed, and a host launch is ended on its output with no
+  process check.
+
+  A refusal of a word a person typed does not decide the class (`refusesUserInput`). Sentry
+  DESKTOP-7Q was an agent that left early: the person typed at the bare PowerShell prompt, and the
+  report read `command_not_found` for their word and hid the agent's own ending. When `user_input`
+  is `yes` and the refused term is nowhere in the typed line and no program the head's shim starts,
+  the line is passed over and the older ones are read, in cmd, PowerShell and a POSIX shell alike. Each such
+  word starts the count of 12 final lines again, since a PowerShell 5.1 error record is about six
+  lines and two would hide the agent's ending. With no typed
+  line to compare (an SSH host, a launcher file) the refusal still decides, and so does a missing
+  `node`, which is Claude's hooks in Git Bash. The term is compared on the machine and never sent.
+  The same reading ends a pending launch early (`checkPendingLaunchOutput`), so a person's typing
+  error no longer does that.
 
   A `command_not_found` from a POSIX shell (bash or dash's `<shell>: [line N: ]<term>: [command ]not
   found`, zsh's `zsh: command not found: <term>`) adds `missing_program` instead, read off the
@@ -2169,6 +2358,21 @@ in one Sentry org, one triage surface.
   without the hooks. A session on an SSH host answers from that host's own read. Other agents send
   no tag. It says whether a startup screen about hooks counted Kangentic's: Codex's "Hooks need
   review" lists every hook for the folder, the user's own and a plugin's included (DESKTOP-4C).
+
+  Every launch report of an adapter that records trust for the folder before its spawn and says what
+  came of it (`AgentAdapter.takeSpawnFolderTrust`, Codex's entry in `config.toml`) adds
+  `folder_trust`, taken at the spawn (`launchTagsOf`): `written` (the entry was added just before this
+  spawn), `already_trusted` (the folder's entry was there), `already_untrusted` (the folder was
+  recorded at any other level, which is left alone), `untrusted_root` (the user marked the project
+  untrusted, so its worktree got no entry), `quote_in_path` (the path holds a single quote, which the
+  entry cannot hold), `write_failed`, `unknown` (no outcome was kept for the folder), or `other` for a
+  value that is none of these. Never the folder. Other agents send no tag. Read it beside
+  `startup_screen=trust_prompt`: `already_untrusted` and `untrusted_root` are the user's own answer,
+  `quote_in_path` and `write_failed` explain the screen, and `written` or `already_trusted` means
+  Codex did not use an entry that was there, because another program rewrote the file in between or
+  Codex looks the folder up another way. A linked project folder is not that other way on 0.177.4
+  ([Codex CLI](../integrations/agents/codex-cli.md#directory-trust)). On an SSH host, `written` means
+  this computer's copy of the host's file, which is sent to the host before the spawn (DESKTOP-4C).
 
   Sentry DESKTOP-3Q on 0.66.0 said PowerShell did not recognize a term with the head present on
   disk, and could not say which term. Measured on PowerShell 7.7 and 5.1 on 2026-11-30: the typed
@@ -2256,7 +2460,13 @@ in one Sentry org, one triage surface.
   tags over it, which win where both name a fact (`agent`, `agent_cli_version`, `start_path`,
   `shell`), then `output_class`, `other_from` and `clear_shape` as above, `exit_code` (`unknown` with
   none on the row) and `exit_by` (`pty`, or `sweep` for a shell the agent-absence sweep retired,
-  whose code the retirement masks to 0). Until Sentry DESKTOP-4Z it had none of the last four, and
+  whose code the retirement masks to 0). A Design agent that was gone before it reached its input
+  box reports `agent_exited` too (`SessionManager.noteDesignAgentExitedAtStart`, with `start_path`
+  `design_agent`), since its start is refused with a `RefusalError` and refusals never report. Its
+  `exit_by` can be `agent`: the CLI left and its shell is still up, so there is no `exit_code`. When
+  a message was waiting it is an `error`. When the agent was only being started as the view opened,
+  it is a `warning` with `unwatched` as a last fingerprint word and its own latch, so it neither
+  spends nor lowers the report of a start someone waited on. Until Sentry DESKTOP-4Z it had none of the last four, and
   could not say why the agent left. On 0.63.0 it said `no_such_file`, cmd's "cannot find the path",
   and still could not say whose path, because it had no `command_head` or `launcher`. Its output is
   read when the ceiling settles it, minutes after the exit, because the host keeps an exited
@@ -2265,12 +2475,20 @@ in one Sentry org, one triage surface.
   cause stays `no_conversation` whatever the class, so one issue holds them all. On 0.64.0 it said
   `command_head=present` beside `no_such_file` under PowerShell, so cmd ran only because the head
   is a `.cmd` shim and a path its chain names was gone. Nothing had read the shim, because the
-  4271-byte line was typed whole. So an `agent_exited` or `never_started` report on Windows whose
-  class is `no_such_file` and whose head is a batch shim (`isWindowsBatchShim`) on this disk (no WSL
+  4271-byte line was typed whole. So an `agent_exited`, `never_started` or `abandoned` report on Windows whose
+  class is `no_such_file`, `exec_format`, `file_in_use` or `permission_denied`, or
+  `command_not_found` with an `unrecognized_term` of `shim_program` or
+  `other`, and whose head is a `.cmd`, `.bat` or `.ps1` shim (`isNpmShimCandidate`) on this disk (no WSL
   shell, no SSH host, no CLI run on another host through `cliTarget`) reads the shim when it reports (`batchShimReportTagsOf`). `batch_shim` is its give-up word as above, or
   `resolves` for a shim this would start directly, with `batch_shim_shape`, `batch_shim_arguments`,
   `batch_shim_starts`, `batch_shim_lines`, `batch_shim_ps1`, `shim_target`, `shim_target_kind`, `batch_shim_variable` and `batch_shim_variable_name` as for a
-  refusal (below). This read expands a shim's `%NAME%` against the environment its launch read it
+  refusal (below). `shim_program_state` says what is at that program's path when the report is sent
+  (`shimProgramStateOf`): `whole`, `not_a_program` (a file with no Windows program header, as the
+  placeholder), `missing`, `set_aside` (missing, with the copy an updater renamed to
+  `<program>.old.<time>` still beside it), `unreadable`, or `unknown` for a shim that names no program
+  of its own. A `.ps1` head the batch reader cannot follow sends the state alone, since that
+  reader's give-up word is about batch files. After a launch that could not start the program, `whole` is an update that has
+  since ended and `set_aside` one that was cut short, which nothing finishes. This read expands a shim's `%NAME%` against the environment its launch read it
   against: main's, with the adapter's variables on top (`ManagedSession.adapterEnv`, kept in main and
   never sent), so a `SET` that names a variable only the adapter adds reads `resolves` here too. `target_missing` alone says an
   npm-shaped shim's own target is gone, and with `absolute_path` and `shim_target=missing` it says a
@@ -2318,7 +2536,11 @@ in one Sentry org, one triage surface.
   on (card reason `shim-unreadable`, DESKTOP-4Z). A command too long for its shell
   (`AgentCommandTooLongError`) is refused by design and its card says `prompt-too-long`, so
   `reportPreflightFailure` counts it as `spawn_failed` and sends nothing, on every path, and spends
-  no key (Sentry DESKTOP-3Z spent the run's one OpenCode resume key on one). A remote start its
+  no key (Sentry DESKTOP-3Z spent the run's one OpenCode resume key on one). An agent set to run
+  on a remote server with no server URL (`resolveExecutionTarget`,
+  `src/main/agent/shared/execution-target.ts`) throws a `UserConfigurationError` whose message
+  names Settings > Agent: a setting the user left empty, so it counts `spawn_failed` and sends
+  nothing (Sentry DESKTOP-2P and DESKTOP-3Z on 0.72.0 were that throw filed as a defect). A remote start its
   host's link refused (`isRemoteLinkRefusal`: a `HostUnreachableError` or `UnsupportedOnHostError`,
   or a `HostRequestUnansweredError` whose `code` is `HOST_LINK_STOPPED` or `HOST_LINK_DOWN`, bare or
   as the `cause` of a wrapper) goes the same way at `preflight`, and at `pty_spawn` `recordSpawnFailure` keeps its
@@ -2335,10 +2557,10 @@ in one Sentry org, one triage surface.
   `connected` throughout, `dropped` and back, `down` at the end, or `unknown` with no report yet), and
   `errno: HOST_NO_ANSWER` from the code. `link_state` checks the link's own split: a `down` on a
   `HOST_NO_ANSWER` event would say the split is wrong. Two tags come from the link itself, each
-  `yes` or `no`: `host_gap` (a drop lost part of the host's stream during the wait) and
+  `yes` or `no`: `host_gap` (a drop lost part of the host's stream during the wait, or the program on the host restarted) and
   `host_took_request` (the host acknowledged the request). Sentry DESKTOP-7F read `connected` and
   nothing said its answer had been sent and lost. An event with `host_gap: no` has another cause. A
-  request whose answer a drop lost (`HOST_REPLY_LOST`) is filed with the same tags. The same wait at
+  request whose answer a drop lost is filed with the same tags and `errno: HOST_REPLY_LOST`. The same wait at
   a host step of the spawn (the relay's registration, or the spawn on the host) reaches `recordSpawnFailure` at `pty_spawn`,
   which sends the same tags (a spawn sends no `link_state`) and `errno` under the cause `host_no_answer`,
   as a `RemoteHostNoAnswerError` from its own line with a fixed message, and keeps its `app_error`
@@ -2455,7 +2677,14 @@ in one Sentry org, one triage surface.
   conversation was written on. An override, or a signed-out or `replaced` conversation account, puts a resume on
   another account, whose config folder holds no such conversation. `changed` says the accounts
   differ, not that the difference lost the conversation. `none` is an agent with no accounts.
-  None of them carries a path or an account id. The stat runs after the cwd migration, so
+  `resume_gone_check` is which step of the adapter's proof that the conversation is gone refused
+  (`ConversationGoneRefusal`, Claude today), sent only when the check asked for the proof and it did
+  not hold: `no_path` (no reported path this computer can look up), `recorded_path` (the recorded
+  file is there, or its absence is not proven), `running_home` (the home this resume runs in may
+  hold it), `other_home` (another home does), `root_unreadable` (a projects folder could not be
+  listed), `no_root` (neither projects folder exists, so nothing was searched) or `error` (the proof
+  threw). Sentry DESKTOP-7D's events fit two of these and could not say which. It decides nothing.
+  None of these tags carries a path or an account id. The stat runs after the cwd migration, so
   `resume_cwd: moved` with `resume_transcript: missing` can be a file the migration moved, not a
   deleted conversation. Only the two task spawn chokepoints run the check, so a workflow agent's
   resume and a Command Terminal's Earlier conversation carry no `resume_*` tags.
@@ -2476,8 +2705,12 @@ in one Sentry org, one triage surface.
   shell but a console host. Main reads it from the pty host's process table where it decides to
   end the launch (`noteAgentProcessBeforeEnd`, in `kill()` and `suspend()`), before the kill or the
   exit sequence reaches the agent, and never waits for it: read at the exit, the hangup would
-  already have ended a live agent. It reads `unknown` when the read fails, when the listing no
-  longer holds the shell, for a WSL shell, and for a quit, where nothing can read. It also reads
+  already have ended a live agent. On Windows the kill can still end the shell before the listing
+  is taken (both kills of Sentry DESKTOP-2J and 76 on 0.72.0 read `unknown`). A listing without the
+  shell reads `present` when it holds a child the pty host vouches for by its creation time, and
+  `unknown` otherwise, never `absent`
+  ([Agent absence sweep](../architecture/sessions/agent-absence-sweep.md)). It also reads `unknown`
+  when the read fails, for a WSL shell, and for a quit, where nothing can read. It also reads
   `unknown` for a launch ended just short of the abandon bound whose exit lands past it: the read
   is posted only for a launch already past the bound, so a quick Stop costs no listing.
 
@@ -2533,6 +2766,24 @@ in one Sentry org, one triage surface.
   `merge-base`, `rev-parse`, `worktree` and so on), else `other`, or `unknown` for an error built
   without its arguments. It is in the chokepoint latch key beside `git_cause`, since every git
   failure throws from one line.
+
+  A local git that could not start at all rejects with a string `code: 'ENOENT'` (the child never
+  ran). When the folder it ran in is still there, `runGitCommand` asks where git is on PATH
+  (`gitBinaryOnPath`, `src/main/git/git-detector.ts`, the same `which` lookup the git detector
+  uses, run only on this failure). No git on PATH throws `GitNotOnPathError`, a
+  `UserConfigurationError` that keeps the spawn error's message and `code`: a user's setup, so the
+  churn read, the branch list and every other chokepoint skip it, and a launch counts it as
+  `spawn_failed`. A git that is on PATH and still could not start keeps reporting, with a
+  `git_binary` tag read from the found file's extension alone, never its path: `exe` (`.exe` or `.com`,
+  or no extension off Windows), `script_shim` (`.cmd` or `.bat`) or `other`. It is in the latch key
+  beside `git_subcommand`. Sentry DESKTOP-5S on 0.72.0 was a churn read's `spawn git ENOENT` in a
+  folder that was there, with nothing to say which. Probed on Windows 11 with a scratch folder holding
+  only `git.cmd` on PATH: `which` finds the shim and `execFile('git')` fails ENOENT, because
+  `execFile` never starts a `.cmd`. So a git installed only as a shim (scoop, a version manager)
+  reads `script_shim`. Starting git through its shim is its own change and is not made here.
+  `tests/unit/error-reporting-session-steps-behavior.test.ts` and
+  `error-reporting-ipc-misc-behavior.test.ts` run both outcomes through the real churn read and
+  branch list.
 
   Sentry DESKTOP-5N, a churn read's `git status` that exited 128 with `git_cause=other`, was
   probed with the churn read's exact arguments in a linked worktree on git 2.51.0 (the same test
@@ -2967,11 +3218,11 @@ this".
   (`src/main/browser/browser-pane-driver.ts`) sends a `ScreenshotNotComposited` whose cause is the
   computer and not the app to usage analytics as `browser_capture_unavailable`, with `shape` and the
   capture's `surface`, once per pair per run, and never to Sentry. `cpu_limited` is a visible host
-  while the OS held the CPU below half speed (`isCpuLimitedTimeout` in `cdp/cdp.ts`).
+  or a lane while the OS held the CPU below half speed (`isCpuLimitedTimeout` in `cdp/cdp.ts`).
   `not_scheduled` is a timeout inside which the pty host's watchdog wrote a `process not scheduled`
   line, read once the host runs again, or any armed hold or lane in a background app with main's
   App Nap activity held (the `browser_driver` bullet above). Every other timeout still reports with its
-  eight tags and `host_gap`. The agent gets the error's own message either way.
+  nine tags and `host_gap`. The agent gets the error's own message either way.
   Decision 44 in `docs/architecture/embedded-browser/decision-log.md` holds the measurement.
 - **User-configuration errors are a deliberate exclusion.** `reportHandledError`
   early-returns on a `UserConfigurationError` (`src/shared/error-reporting/user-configuration-error.ts`). A
@@ -2987,6 +3238,14 @@ this".
   permissions are not a defect in the app (Sentry DESKTOP-28 was this folder arriving through the
   config write instead). The Add project flow turns the sentinel into a toast, and nothing is
   registered, so `project_create` does not fire either.
+- **A reap failure a later reap settled is counted, not reported.** A Command Terminal's reap, and
+  a lost terminal's after a pty host crash, run once more a minute later when the first did not
+  finish. The first reap's failure reports wait on a `TaskReapReportHold`
+  (`src/main/pty/task-reap-failure-report.ts`) until that later reap settles. A later reap that
+  finishes sends `app_error` with `reason: reap_failed_later_reap_done`, and one skipped because a
+  terminal runs under the tag again sends `reap_failed_later_reap_skipped`. Each carries `stage`,
+  `code`, `platform` and `caller`, once per stage, code and outcome per run. A later reap that fails
+  too sends the held reports, tagged `later_reap: failed` (the `pty` bullet above).
 - **A worktree the task's reap left a process in, or that no probe can explain, is counted, not
   reported.** Every terminal transition runs `reapTaskLeftovers`
   (`src/main/ipc/helpers/task-cleanup.ts`) before it removes the task's worktree. The reap keeps some processes on purpose (shared, outside, a visible app, under

@@ -128,7 +128,7 @@ async function openTaskWindow(withArtifacts: boolean | Record<string, unknown>, 
   return page;
 }
 
-interface ViewerStub { setLiveCalls: number; shows: number; resets: number; fits: number; focuses: number; glides: string[]; tools: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[] }
+interface ViewerStub { setLiveCalls: number; shows: number; shown: string; shownAll: string[]; returnedView: { x: number; y: number; zoom: number } | null; marksMoved: boolean; picture: string[]; resets: number; widthFits: number; fits: number; focuses: number; glides: string[]; tools: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[] }
 type ViewerStubWindow = Window & { __viewerStub: ViewerStub; __pushViewerEvent: (event: unknown) => void; __mockArtifactPick: unknown };
 
 /** The mock has no viewer page: stand in for its commands, its event queue, and where its marks are. */
@@ -136,7 +136,7 @@ async function stubViewer(page: Page): Promise<void> {
   await page.getByTestId('artifact-viewer-webview').waitFor({ state: 'attached' });
   await page.evaluate(() => {
     const element = document.querySelector('[data-testid="artifact-viewer-webview"]') as HTMLElement & { executeJavaScript: (code: string) => Promise<unknown>; getWebContentsId: () => number };
-    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, resets: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
+    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, shown: '', shownAll: [] as string[], returnedView: null as { x: number; y: number; zoom: number } | null, marksMoved: true, resets: 0, widthFits: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], picture: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
     const host = window as unknown as { __viewerStub: typeof state; __pushViewerEvent: (event: unknown) => void };
     host.__viewerStub = state;
     host.__pushViewerEvent = (event) => {
@@ -151,6 +151,8 @@ async function stubViewer(page: Page): Promise<void> {
     element.executeJavaScript = (code) => {
       if (code.includes('.show(')) {
         state.shows += 1;
+        state.shown = code;
+        state.shownAll.push(code);
         return Promise.resolve({ ok: true });
       }
       if (code.includes('.setLive(null)')) state.setLiveCalls += 1;
@@ -158,11 +160,24 @@ async function stubViewer(page: Page): Promise<void> {
         state.resets += 1;
         return Promise.resolve({ x: 0, y: 0, zoom: 1 });
       }
-      if (code.includes('.fit(')) {
+      if (code.includes('.fitView(')) {
         state.fits += 1;
-        return Promise.resolve({ x: 0, y: 0, zoom: 0.8, fitted: true });
+        return Promise.resolve({ x: 0, y: 0, zoom: 0.8, fit: 'view' });
+      }
+      if (code.includes('.fitWidth(')) {
+        state.widthFits += 1;
+        return Promise.resolve({ x: 0, y: 0, zoom: 0.9, fit: 'width' });
       }
       if (code.includes('.glideTo(')) state.glides.push(code);
+      // The view moves for a send's picture, and goes back once it is taken.
+      if (code.includes('.showMarks()')) {
+        state.picture.push('showMarks');
+        return Promise.resolve(state.marksMoved);
+      }
+      if (code.includes('.returnFromMarks()')) {
+        state.picture.push('returnFromMarks');
+        return Promise.resolve(state.returnedView);
+      }
       const tool = /\.setTool\("(\w+)"\)$/.exec(code);
       if (tool) state.tools.push(tool[1]);
       const marks = /\.setMarks\((.*)\)$/s.exec(code);
@@ -184,6 +199,12 @@ async function stubViewer(page: Page): Promise<void> {
   });
 }
 
+/** A move made by something other than a drag, as an automation or an agent makes one. */
+async function moveTask(page: Page, taskId: string, laneId: string): Promise<void> {
+  await page.evaluate(([movedTaskId, targetSwimlaneId, projectId]) =>
+    window.electronAPI.tasks.move({ taskId: movedTaskId, targetSwimlaneId, targetPosition: 0 }, projectId), [taskId, laneId, PROJECT_ID]);
+}
+
 test.afterEach(async () => {
   while (browsers.length > 0) await browsers.pop()?.close();
 });
@@ -195,7 +216,6 @@ test.describe('Artifacts view', () => {
     const toggle = page.getByTestId('artifacts-view-toggle');
     await toggle.click();
     await expect(page.getByTestId('artifacts-view-empty')).toBeVisible();
-    await expect(page.getByTestId('artifacts-view')).toHaveAttribute('data-layout', 'full');
     await expect(page.getByTestId('task-detail-body-slot')).toHaveAttribute('inert', '');
 
     await test.step('a file sent to a host shows what has crossed, and Cancel keeps nothing and says nothing', async () => {
@@ -237,6 +257,19 @@ test.describe('Artifacts view', () => {
     await expect(page.getByTestId('artifacts-view-empty')).toHaveCount(0);
     await expect(page.getByTestId('artifacts-view-name')).toContainText('Release bundle');
     await expect(page.getByText("Couldn't bring it in")).toHaveCount(0);
+
+    await test.step('several files dropped at once are all added, and the overview stays', async () => {
+      await page.getByTestId('artifacts-view-back').click();
+      const cards = page.getByTestId('artifacts-view-card');
+      await expect(cards).toHaveCount(1);
+      await cards.first().evaluate((card) => {
+        const transfer = new DataTransfer();
+        for (const name of ['Orders.csv', 'Notes.md', 'Logo.png']) transfer.items.add(new File([new Uint8Array([0x41])], name));
+        card.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      });
+      await expect(cards).toHaveCount(4);
+      for (const name of ['Orders', 'Notes', 'Logo']) await expect(cards.filter({ hasText: name })).toHaveCount(1);
+    });
   });
 
   test('the first open shows the intro card once, and Escape puts it away for good', async () => {
@@ -382,6 +415,554 @@ test.describe('Artifacts view', () => {
       await expect(overlay).toHaveCount(0);
       await expect.poll(shows).toBeGreaterThan(settled);
     });
+
+    await test.step('the mouse back button in the page goes through its own history first, then leaves live', async () => {
+      // The page takes the mouse, so main sends the press back, as it does for a Browser pane.
+      const pressBack = (guestId: number) => page.evaluate((webContentsId) => {
+        const { __mockBrowser } = window as unknown as { __mockBrowser: { emitGuestMouseButton: (id: number, button: string, phase: string, at: number) => void } };
+        const at = Date.now();
+        __mockBrowser.emitGuestMouseButton(webContentsId, 'back', 'down', at);
+        __mockBrowser.emitGuestMouseButton(webContentsId, 'back', 'up', at + 40);
+      }, guestId);
+      const pressForward = (guestId: number) => page.evaluate((webContentsId) => {
+        const { __mockBrowser } = window as unknown as { __mockBrowser: { emitGuestMouseButton: (id: number, button: string, phase: string, at: number) => void } };
+        const at = Date.now();
+        __mockBrowser.emitGuestMouseButton(webContentsId, 'forward', 'down', at);
+        __mockBrowser.emitGuestMouseButton(webContentsId, 'forward', 'up', at + 40);
+      }, guestId);
+      const pagesBack = () => page.evaluate(() => (window as unknown as { __livePagesBack: number }).__livePagesBack);
+      const pagesForward = () => page.evaluate(() => (window as unknown as { __livePagesForward: number }).__livePagesForward);
+      await goLive();
+      await page.evaluate(() => {
+        const counted = window as unknown as { __livePagesBack: number; __livePagesForward: number; __liveCanGoForward: boolean };
+        counted.__livePagesBack = 0;
+        counted.__livePagesForward = 0;
+        counted.__liveCanGoForward = false;
+        const element = document.querySelector('[data-testid="artifact-live-link-webview"]');
+        Object.assign(element as HTMLElement, {
+          canGoBack: () => counted.__livePagesBack === 0,
+          goBack: () => { counted.__livePagesBack += 1; },
+          canGoForward: () => counted.__liveCanGoForward,
+          goForward: () => { counted.__livePagesForward += 1; },
+        });
+      });
+      // The forward button does nothing while the page has no forward history, and the page stays live.
+      await pressForward(GUEST_ID);
+      await expect(overlay).toBeVisible();
+      expect(await pagesForward()).toBe(0);
+      await page.evaluate(() => { (window as unknown as { __liveCanGoForward: boolean }).__liveCanGoForward = true; });
+      // Another guest's press is not this page's.
+      await pressForward(7);
+      expect(await pagesForward()).toBe(0);
+      await pressForward(GUEST_ID);
+      await expect.poll(pagesForward).toBe(1);
+      await expect(overlay).toBeVisible();
+      // A back press on the app's own UI (the Live chip) is the host's, never given to the live page.
+      await page.evaluate(() => {
+        document.querySelector('[data-testid="artifact-live-link-chip"]')?.dispatchEvent(new PointerEvent('pointerdown', { button: 3, bubbles: true }));
+      });
+      await expect(overlay).toBeVisible();
+      expect(await pagesBack()).toBe(0);
+      // Another guest's press is not this page's.
+      await pressBack(7);
+      expect(await pagesBack()).toBe(0);
+      await pressBack(GUEST_ID);
+      await expect.poll(pagesBack).toBe(1);
+      await expect(overlay).toBeVisible();
+      await pressBack(GUEST_ID);
+      await expect(overlay).toHaveCount(0);
+      expect(await pagesBack()).toBe(1);
+      await expect(page.getByTestId('task-detail-dialog')).toBeVisible();
+    });
+  });
+
+  test.describe('opening a link (#1470)', () => {
+    const FIRST = 'https://example.com/first';
+    const SECOND = 'https://example.com/second';
+    const PASTED = 'https://example.com/pasted';
+    const opening =(page: Page) => page.getByTestId('artifact-link-opening');
+    const spinner = (page: Page) => page.getByTestId('artifact-link-spinner');
+    const overview = (page: Page) => page.getByTestId('artifacts-view-overview');
+    const live = (page: Page) => page.getByTestId('artifact-live-link');
+    const linkCard = (page: Page, url: string) => page.locator(`[data-testid="artifacts-view-link-card"][data-artifact-url="${url}"]`);
+
+    type LinkPlan = { failure?: string; unopened?: boolean };
+    type LinkWindow = Window & {
+      __mockLinkCopies: Record<string, LinkPlan & { gate?: Promise<void> }>;
+      __openLinkGates: Record<string, () => void>;
+      __mockSnapshotOriginalCalls?: { url: string }[];
+    };
+    /** Hold a link's copy until `release`, which can say how it ends. */
+    const hold = (page: Page, url: string) => page.evaluate((link) => {
+      const host = window as unknown as LinkWindow;
+      host.__openLinkGates = host.__openLinkGates ?? {};
+      const gate = new Promise<void>((resolve) => { host.__openLinkGates[link] = resolve; });
+      host.__mockLinkCopies = { ...host.__mockLinkCopies, [link]: { gate } };
+    }, url);
+    const release = (page: Page, url: string, plan: LinkPlan = {}) => page.evaluate(([link, ending]) => {
+      const host = window as unknown as LinkWindow;
+      host.__mockLinkCopies = { ...host.__mockLinkCopies, [link]: ending };
+      host.__openLinkGates[link]();
+    }, [url, plan] as const);
+    const plan = (page: Page, url: string, ending: LinkPlan) => page.evaluate(([link, next]) => {
+      const host = window as unknown as LinkWindow;
+      host.__mockLinkCopies = { ...host.__mockLinkCopies, [link]: next };
+    }, [url, ending] as const);
+    const copiesAsked = (page: Page) => page.evaluate(() => ((window as unknown as LinkWindow).__mockSnapshotOriginalCalls ?? []).map((call) => call.url));
+    const listed = (page: Page) => page.evaluate(async (projectId) => (await window.electronAPI.localArtifacts.list('task-art', projectId)).length, PROJECT_ID);
+
+    type PageEvent = { name: string; isMainFrame?: boolean };
+    const dispatchPageEvents = (page: Page, events: PageEvent[]) => page.getByTestId('artifact-live-link-webview').evaluate((element, sent) => {
+      for (const { name, ...details } of sent) element.dispatchEvent(Object.assign(new Event(name), details));
+    }, events);
+    /** The live page as Electron reports it: the link loading, then each `later` event. */
+    const livePageEvents = (page: Page, later: PageEvent[] = []) => dispatchPageEvents(page, [{ name: 'did-navigate' }, { name: 'did-stop-loading' }, ...later]);
+    /**
+     * Holds back the timers the live page's cover cap and the jar sync cap set (both 3000 ms), so the
+     * cover lifts only on `did-stop-loading` until `release` runs them. No wall-clock is read.
+     */
+    const holdCoverCap = (page: Page) => page.evaluate(() => {
+      type Held = { held: Map<number, () => void>; hold: boolean };
+      const host = window as unknown as { __coverCap: Held };
+      const held = new Map<number, () => void>();
+      host.__coverCap = { held, hold: true };
+      let nextId = -1;
+      const realSetTimeout = window.setTimeout.bind(window);
+      const realClearTimeout = window.clearTimeout.bind(window);
+      window.setTimeout = ((callback: () => void, delay?: number, ...rest: unknown[]) => {
+        if (host.__coverCap.hold && delay === 3000) {
+          nextId -= 1;
+          held.set(nextId, callback);
+          return nextId;
+        }
+        return realSetTimeout(callback, delay, ...rest);
+      }) as unknown as typeof window.setTimeout;
+      window.clearTimeout = ((id?: number) => {
+        if (typeof id === 'number' && held.delete(id)) return;
+        realClearTimeout(id);
+      }) as typeof window.clearTimeout;
+    });
+    const releaseCoverCap = (page: Page) => page.evaluate(() => {
+      const state = (window as unknown as { __coverCap: { held: Map<number, () => void>; hold: boolean } }).__coverCap;
+      state.hold = false;
+      const callbacks = Array.from(state.held.values());
+      state.held.clear();
+      for (const callback of callbacks) callback();
+      return callbacks.length;
+    });
+    const SIGN_IN = [{ name: 'did-navigate' }, { name: 'did-stop-loading' }];
+
+    const LINKS_SCRIPT = `window.__mockPreConfigure(function (state) {
+      state.tasks.find(function (task) { return task.id === 'task-art'; }).artifacts = ${JSON.stringify([
+        { url: FIRST, name: 'First page', source: 'user', added_at: '2026-12-01T10:00:00.000Z' },
+        { url: SECOND, name: 'Second page', source: 'user', added_at: '2026-12-01T10:00:00.000Z' },
+      ])};
+    });`;
+
+    async function openLinkedTask(seed: Record<string, unknown> = {}): Promise<Page> {
+      const page = await openTaskWindow(seed, LINKS_SCRIPT);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(overview(page)).toBeVisible();
+      return page;
+    }
+
+    test('a click opens the link at once, and a copy that ends late moves nothing on screen', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+
+      await test.step('the link shows its name, the way back and a spinner, and nothing that needs a copy', async () => {
+        await hold(page, FIRST);
+        await linkCard(page, FIRST).click();
+        await expect(spinner(page)).toBeVisible();
+        await expect(page.getByTestId('artifact-link-opening-name')).toHaveText('First page');
+        for (const testId of ['artifacts-view-edit', 'artifact-viewer-frame', 'artifact-zoom-value', 'artifacts-view-corner']) {
+          await expect(page.getByTestId(testId)).toHaveCount(0);
+        }
+      });
+
+      await test.step('Back works while it loads, its card spins, and New canvas stays usable', async () => {
+        await page.getByTestId('artifacts-view-back').click();
+        await expect(overview(page)).toBeVisible();
+        await expect(linkCard(page, FIRST).getByTestId('artifacts-view-link-card-busy')).toBeVisible();
+        await expect(page.getByTestId('artifacts-view-new-canvas')).toBeEnabled();
+      });
+
+      await test.step('the copy that ends now is kept, and the overview stays', async () => {
+        await release(page, FIRST);
+        await expect(linkCard(page, FIRST).getByTestId('artifact-card-age')).toBeVisible();
+        await expect(linkCard(page, FIRST).getByTestId('artifacts-view-link-card-busy')).toHaveCount(0);
+        await expect(overview(page)).toBeVisible();
+        await expect(opening(page)).toHaveCount(0);
+      });
+    });
+
+    test('a second link opens while the first is still copied, and the first ending leaves it on screen', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      await hold(page, FIRST);
+      await linkCard(page, FIRST).click();
+      await expect(spinner(page)).toBeVisible();
+      await page.getByTestId('artifacts-view-back').click();
+
+      await test.step('the second opens its own view, then its copy in the same place', async () => {
+        await hold(page, SECOND);
+        await linkCard(page, SECOND).click();
+        await expect(page.getByTestId('artifact-link-opening-name')).toHaveText('Second page');
+        await release(page, SECOND);
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('Second page');
+        await expect(opening(page)).toHaveCount(0);
+      });
+
+      await test.step('the first is saved, and the second stays', async () => {
+        await release(page, FIRST);
+        await expect.poll(() => listed(page)).toBe(2);
+        // The list the save asked for has landed, so a jump would have shown by now.
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('Second page');
+      });
+    });
+
+    test('a link that can\'t be opened shows its live page, and leaving it copies again only once the page has moved', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      await plan(page, FIRST, { unopened: true });
+      // The cover's 3 s cap is held back, so only the page's own events can lift the cover until a step lets it run.
+      await holdCoverCap(page);
+
+      await test.step('the live page comes up and nothing is saved', async () => {
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await expect(page.getByTestId('artifact-live-link-webview')).toHaveAttribute('src', FIRST);
+        await expect(page.getByTestId('artifact-live-link-webview')).toHaveAttribute('partition', 'persist:kng-projartifactsview-taskart');
+        expect(await listed(page)).toBe(0);
+      });
+
+      await test.step('the app\'s own surface covers the page until it has loaded, so no white box shows', async () => {
+        const covering = page.getByTestId('artifact-live-link-loading');
+        await expect(covering).toBeVisible();
+        // The link itself, then a router rewriting its address and a frame loading, all before the page has
+        // loaded. None of them lifts the cover, and none of them counts as the person moving the page.
+        await dispatchPageEvents(page, [
+          { name: 'did-navigate' },
+          { name: 'did-navigate-in-page', isMainFrame: true },
+          { name: 'did-frame-navigate', isMainFrame: false },
+        ]);
+        await expect(covering).toBeVisible();
+        // Only the page finishing loading lifts it here, since the cap is held.
+        await dispatchPageEvents(page, [{ name: 'did-stop-loading' }]);
+        await expect(covering).toHaveCount(0);
+        // A frame inside the page that moves is not the page moving.
+        await dispatchPageEvents(page, [{ name: 'did-navigate-in-page', isMainFrame: false }]);
+      });
+
+      await test.step('Escape from a page only looked at goes straight to the overview, with no second copy', async () => {
+        // Held, so a copy asked for here would keep its spinner up.
+        await hold(page, FIRST);
+        await page.keyboard.press('Escape');
+        await expect(overview(page)).toBeVisible();
+        expect(await copiesAsked(page)).toEqual([FIRST]);
+        await expect(live(page)).toHaveCount(0);
+        await expect(page.getByTestId('task-detail-dialog')).toBeVisible();
+        await expect(linkCard(page, FIRST).getByTestId('artifact-card-age')).toHaveCount(0);
+        expect(await listed(page)).toBe(0);
+      });
+
+      await test.step('leaving one that moved copies once more, and one still not opened ends on the overview', async () => {
+        await plan(page, FIRST, { unopened: true });
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await livePageEvents(page, [{ name: 'did-navigate-in-page', isMainFrame: true }]);
+        await page.keyboard.press('Escape');
+        await expect(overview(page)).toBeVisible();
+        await expect(live(page)).toHaveCount(0);
+        expect(await copiesAsked(page)).toEqual([FIRST, FIRST, FIRST]);
+        expect(await listed(page)).toBe(0);
+      });
+
+      await test.step('a sign-in form in a frame of the page counts as moving it, once the page has loaded', async () => {
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await livePageEvents(page, [{ name: 'did-frame-navigate', isMainFrame: false }]);
+        await page.keyboard.press('Escape');
+        await expect(overview(page)).toBeVisible();
+        await expect(live(page)).toHaveCount(0);
+        // The click copied once, and so did leaving a page that moved.
+        expect(await copiesAsked(page)).toEqual([FIRST, FIRST, FIRST, FIRST, FIRST]);
+      });
+
+      await test.step('the cover lifts after its cap even when the page never reports it has loaded', async () => {
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await expect(page.getByTestId('artifact-live-link-loading')).toBeVisible();
+        // Only the link itself arrived: no did-stop-loading, as for a page that keeps loading.
+        await dispatchPageEvents(page, [{ name: 'did-navigate' }]);
+        await expect(page.getByTestId('artifact-live-link-loading')).toBeVisible();
+        expect(await releaseCoverCap(page)).toBeGreaterThan(0);
+        await expect(page.getByTestId('artifact-live-link-loading')).toHaveCount(0);
+        // The cap uncovered it without any move, so leaving asks for no copy beyond the click's own.
+        await page.keyboard.press('Escape');
+        await expect(overview(page)).toBeVisible();
+        expect(await copiesAsked(page)).toEqual([FIRST, FIRST, FIRST, FIRST, FIRST, FIRST]);
+      });
+
+      await test.step('leaving it after a sign-in shows the spinner, then the copied artifact', async () => {
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await livePageEvents(page, SIGN_IN);
+        await hold(page, FIRST);
+        await page.getByTestId('artifact-live-link-chip').click();
+        await expect(live(page)).toHaveCount(0);
+        await expect(spinner(page)).toBeVisible();
+        await release(page, FIRST);
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('First page');
+        expect(await listed(page)).toBe(1);
+      });
+    });
+
+    test('the live page takes the keyboard only while the person has not moved it since the click', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      const loadLivePage = () => page.getByTestId('artifact-live-link-webview').evaluate((element) => {
+        const guest = element as HTMLElement & { getWebContentsId: () => number; focus: () => void };
+        const host = window as unknown as { __liveFocuses: number };
+        host.__liveFocuses = 0;
+        guest.getWebContentsId = () => 77;
+        guest.focus = () => { host.__liveFocuses += 1; };
+        guest.dispatchEvent(new Event('dom-ready'));
+        return host.__liveFocuses;
+      });
+
+      await plan(page, FIRST, { unopened: true });
+      await linkCard(page, FIRST).click();
+      await expect(live(page)).toBeVisible();
+      expect(await loadLivePage()).toBe(1);
+      await page.getByTestId('artifact-live-link-chip').click();
+      await expect(overview(page)).toBeVisible();
+
+      await hold(page, SECOND);
+      await linkCard(page, SECOND).click();
+      await expect(spinner(page)).toBeVisible();
+      await page.evaluate(() => {
+        const field = document.createElement('textarea');
+        document.body.append(field);
+        field.focus();
+      });
+      await release(page, SECOND, { unopened: true });
+      await expect(live(page)).toBeVisible();
+      expect(await loadLivePage()).toBe(0);
+    });
+
+    test('a copy that fails says why in place and can be tried again, and says it in a toast once left', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      const REASON = 'claude.ai did not show this canvas\'s boards in time.';
+
+      await test.step('the reason is in the view, with no toast', async () => {
+        await plan(page, FIRST, { failure: REASON });
+        await linkCard(page, FIRST).click();
+        await expect(page.getByTestId('artifact-link-failure')).toContainText(REASON);
+        expect(await toastCountRightNow(page)).toBe(0);
+      });
+
+      await test.step('trying again copies and shows it', async () => {
+        await hold(page, FIRST);
+        await page.getByTestId('artifact-link-retry').click();
+        await expect(spinner(page)).toBeVisible();
+        await release(page, FIRST);
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('First page');
+      });
+
+      await test.step('a failure after the person went back is a toast, and the overview stays', async () => {
+        await page.getByTestId('artifacts-view-back').click();
+        await hold(page, SECOND);
+        await linkCard(page, SECOND).click();
+        await expect(spinner(page)).toBeVisible();
+        await page.getByTestId('artifacts-view-back').click();
+        await release(page, SECOND, { failure: REASON });
+        await expect(page.getByText("Couldn't bring it in")).toBeVisible();
+        await expect(overview(page)).toBeVisible();
+      });
+    });
+
+    test('popped out: a late copy moves nothing, and Escape leaves the live page without closing the window', async () => {
+      test.setTimeout(45_000);
+      await waitForViteReady(VITE_URL);
+      const browser = await chromium.launch({ headless: true });
+      browsers.push(browser);
+      const page = await (await browser.newContext({ viewport: { width: 1200, height: 820 } })).newPage();
+      await page.addInitScript({ path: MOCK_SCRIPT });
+      await page.addInitScript(preConfigScript({}));
+      await page.addInitScript(`${LINKS_SCRIPT}
+        window.electronAPI.popOut.descriptor = { kind: 'task-detail', params: {
+          taskId: 'task-art', projectId: '${PROJECT_ID}', taskDisplayId: 1, taskTitle: 'Artifacts task', artifactsView: true,
+        } };
+        window.__windowCloses = 0;
+        window.electronAPI.window.close = function () { window.__windowCloses += 1; };`);
+      await gotoVite(page, VITE_URL);
+      await expect(overview(page)).toBeVisible();
+
+      await test.step('a link opens at once, Back works, and the second stays as the first ends', async () => {
+        await hold(page, FIRST);
+        await linkCard(page, FIRST).click();
+        await expect(spinner(page)).toBeVisible();
+        await page.getByTestId('artifacts-view-back').click();
+        await linkCard(page, SECOND).click();
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('Second page');
+        await release(page, FIRST, { unopened: true });
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('Second page');
+      });
+
+      await test.step('the live page, Escape with no sign-in, then a sign-in', async () => {
+        await page.getByTestId('artifacts-view-back').click();
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(overview(page)).toBeVisible();
+        expect(await page.evaluate(() => (window as unknown as { __windowCloses: number }).__windowCloses)).toBe(0);
+        await linkCard(page, FIRST).click();
+        await expect(live(page)).toBeVisible();
+        await livePageEvents(page, SIGN_IN);
+        await plan(page, FIRST, {});
+        await page.getByTestId('artifact-live-link-chip').click();
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('First page');
+      });
+    });
+
+    test('a link pasted while a file is being brought in still opens, and the file that lands later stays a card', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      // A file with a path on disk is held by the mock until __mockFinishArtifactImport() is called.
+      await page.evaluate(() => { (window as unknown as { __mockArtifactImportToHost: { totalBytes: number } }).__mockArtifactImportToHost = { totalBytes: 1000 }; });
+      await hold(page, FIRST);
+
+      await test.step('a dropped file is being brought in, and a pasted link opens beside it', async () => {
+        await overview(page).evaluate((element) => {
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['x'], 'brief.txt', { type: 'text/plain' }));
+          element.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+        });
+        await expect.poll(() => page.evaluate(() => typeof (window as unknown as { __mockFinishArtifactImport?: unknown }).__mockFinishArtifactImport)).toBe('function');
+        await page.evaluate((link) => {
+          const transfer = new DataTransfer();
+          transfer.setData('text/plain', link);
+          document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }));
+        }, FIRST);
+        await expect(spinner(page)).toBeVisible();
+        await expect(page.getByTestId('artifact-link-opening-name')).toHaveText('First page');
+      });
+
+      await test.step('the file lands after the person moved on: the link stays open and the file is a card', async () => {
+        await page.evaluate(() => (window as unknown as { __mockFinishArtifactImport: () => void }).__mockFinishArtifactImport());
+        await expect.poll(() => listed(page)).toBe(1);
+        // The list the import asked for has landed, so a jump to the file would have shown by now.
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(spinner(page)).toBeVisible();
+        await expect(page.getByTestId('artifacts-view-name')).toHaveCount(0);
+        await page.getByTestId('artifacts-view-back').click();
+        await expect(overview(page)).toBeVisible();
+        await expect(page.getByTestId('artifacts-view-card')).toHaveCount(1);
+        await expect(page.getByTestId('artifacts-view-card')).toContainText('brief');
+      });
+    });
+
+    test('the mouse back button leaves a link being opened, and the forward button does not jump to the artifact left before', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask(LOCAL_ARTIFACTS);
+      // Leave an artifact first, so the forward button has somewhere to go.
+      await page.getByTestId('artifacts-view-card').first().click();
+      await expect(page.getByTestId('artifact-version-chip')).toBeVisible();
+      await page.getByTestId('artifacts-view-back').click();
+      await expect(overview(page)).toBeVisible();
+
+      await hold(page, FIRST);
+      await linkCard(page, FIRST).click();
+      await expect(spinner(page)).toBeVisible();
+
+      await test.step('forward does nothing while the link is open', async () => {
+        // Playwright's mouse has no back or forward button, so the press is dispatched as the browser sends it.
+        await opening(page).dispatchEvent('mouseup', { button: 4, bubbles: true });
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(spinner(page)).toBeVisible();
+        await expect(page.getByTestId('artifact-version-chip')).toHaveCount(0);
+      });
+
+      await test.step('back returns to the overview', async () => {
+        await opening(page).dispatchEvent('mouseup', { button: 3, bubbles: true });
+        await expect(overview(page)).toBeVisible();
+        await expect(opening(page)).toHaveCount(0);
+      });
+
+      await test.step('the link did not take the place of the artifact left before it, which forward opens', async () => {
+        await overview(page).dispatchEvent('mouseup', { button: 4, bubbles: true });
+        await expect(page.getByTestId('artifact-version-chip')).toBeVisible();
+      });
+    });
+
+    test('a live page that goes with its window is not loaded again when the window reopens', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask();
+      await plan(page, FIRST, { unopened: true });
+      await linkCard(page, FIRST).click();
+      await expect(live(page)).toBeVisible();
+
+      // The window closing is not a way of leaving the page: it goes with its window. A pointer press
+      // outside the page would leave it first, so the close button is pressed from the keyboard.
+      await page.getByTestId('task-detail-close').focus();
+      await page.keyboard.press('Enter');
+      await expect(page.getByTestId('task-detail-dialog')).toHaveCount(0);
+
+      await page.locator('[data-task-id="task-art"]').getByText('Artifacts task').first().click();
+      await page.getByTestId('task-detail-dialog').waitFor({ state: 'visible', timeout: 5000 });
+      await expect(overview(page)).toBeVisible();
+      await expect(live(page)).toHaveCount(0);
+      await expect(opening(page)).toHaveCount(0);
+    });
+
+    test('a page an older build saved in a link\'s place has no picture, loads nothing, and a click tries the link', async () => {
+      test.setTimeout(45_000);
+      const page = await openLinkedTask({
+        'task-art': [{
+          id: 'art-old', taskId: 'task-art', name: 'Page not found', kind: 'page',
+          original: { kind: 'web', url: FIRST, file: 'index.html', bytes: 10, savedAt: '2026-12-01T10:00:00.000Z', standIn: true },
+          versions: [], nextVersion: 1, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z',
+        }, {
+          id: 'art-good', taskId: 'task-art', name: 'Second page', kind: 'page',
+          original: { kind: 'web', url: SECOND, file: 'index.html', bytes: 10, savedAt: '2026-12-01T10:00:00.000Z' },
+          versions: [], nextVersion: 1, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z',
+        }, {
+          // A link the person pasted, so no task link carries it: its record has a card of its own.
+          id: 'art-pasted', taskId: 'task-art', name: 'Sign in', kind: 'page',
+          original: { kind: 'web', url: PASTED, file: 'index.html', bytes: 10, savedAt: '2026-12-01T10:00:00.000Z', standIn: true },
+          versions: [], nextVersion: 1, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z',
+        }],
+      });
+      const ownCard = page.getByTestId('artifacts-view-card');
+
+      // The good copy is taken again as before, so once it is, the old one had its turn and was passed over.
+      await expect.poll(() => page.evaluate(() => ((window as unknown as { __mockRetakeOriginalCalls?: { artifactId: string }[] }).__mockRetakeOriginalCalls ?? []).map((call) => call.artifactId))).toEqual(['art-good']);
+      await expect(linkCard(page, SECOND).getByTestId('artifacts-view-link-card-busy')).toHaveCount(0);
+      expect(await copiesAsked(page)).toEqual([]);
+      await expect(linkCard(page, FIRST).getByTestId('artifact-card-age')).toHaveCount(0);
+      await expect(linkCard(page, FIRST).getByTestId('artifact-card-still')).toHaveCount(0);
+
+      await linkCard(page, FIRST).click();
+      await expect(page.getByTestId('artifacts-view-name')).toBeVisible();
+      expect(await copiesAsked(page)).toEqual([FIRST]);
+      // It is filled in where it was: no second card, no second record.
+      expect(await listed(page)).toBe(3);
+
+      await test.step('one with a card of its own shows no picture or age either, and its click tries the link', async () => {
+        await page.getByTestId('artifacts-view-back').click();
+        await expect(ownCard).toContainText('Sign in');
+        await expect(ownCard.getByTestId('artifact-card-age')).toHaveCount(0);
+        await expect(ownCard.getByTestId('artifact-card-still')).toHaveCount(0);
+        await ownCard.click();
+        await expect(page.getByTestId('artifacts-view-name')).toContainText('Sign in');
+        expect(await copiesAsked(page)).toEqual([FIRST, PASTED]);
+        expect(await listed(page)).toBe(3);
+      });
+    });
   });
 
   test('an artifact opens on its newest version, and a version delete is confirmed', async () => {
@@ -519,6 +1100,101 @@ test.describe('Artifacts view', () => {
       // In an open artifact there is nothing to go forward to.
       await chip.dispatchEvent('mouseup', { button: 4, bubbles: true });
       await expect(chip).toBeVisible();
+    });
+  });
+
+  test('images: a paste or a drop on the message box becomes a row with a thumbnail, sent by its path', async () => {
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    const box = page.getByTestId('artifact-notes');
+    const field = page.getByTestId('artifact-notes-input');
+    const notes = page.getByTestId('artifact-note');
+    const sends = () => page.evaluate(() => (window as unknown as { __mockArtifactSends?: Array<{ input: { notes: Array<{ number: number; text: string }>; images: Array<{ number: number; path: string }> } }> }).__mockArtifactSends ?? []);
+    /**
+     * One event carrying a file, as a browser makes it for a paste or a drag over `testId`, with
+     * `text` beside it on the clipboard when given. Answers whether the app took the event.
+     */
+    const carry = (testId: string, type: string, mediaType: string, text?: string) => page.evaluate(async ({ target, eventType, fileType, beside }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 120;
+      canvas.height = 300;
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([blob as Blob], 'shot', { type: fileType }));
+      if (beside !== null) transfer.setData('text/plain', beside);
+      const init = { bubbles: true, cancelable: true };
+      const event = eventType === 'paste'
+        ? new ClipboardEvent(eventType, { ...init, clipboardData: transfer })
+        : new DragEvent(eventType, { ...init, dataTransfer: transfer });
+      document.querySelector(`[data-testid="${target}"]`)?.dispatchEvent(event);
+      return event.defaultPrevented;
+    }, { target: testId, eventType: type, fileType: mediaType, beside: text ?? null });
+
+    await test.step('a paste adds Image 1, whose tip shows the whole image', async () => {
+      await field.fill('Like this');
+      expect(await carry('artifact-notes-input', 'paste', 'image/png')).toBe(true);
+      await expect(notes).toHaveCount(1);
+      await expect(notes.nth(0)).toContainText('Image 1');
+      await expect(field).toHaveValue('Like this');
+      await notes.nth(0).getByTestId('artifact-note-image').hover();
+      await expect(page.getByTestId('artifact-note-image-whole')).toBeVisible();
+    });
+
+    await test.step('text beside a picture on the clipboard, as a copied spreadsheet cell is, pastes as text', async () => {
+      // Left to the browser, which pastes the text. A paste the box takes is prevented at once.
+      expect(await carry('artifact-notes-input', 'paste', 'image/png', 'A1')).toBe(false);
+      await expect(notes).toHaveCount(1);
+    });
+
+    await test.step('an image held over the box lights it, and any other file does not', async () => {
+      await carry('artifact-notes', 'dragover', 'text/plain');
+      await expect(box).not.toHaveAttribute('data-image-over');
+      await carry('artifact-notes', 'dragover', 'image/png');
+      await expect(page.getByTestId('artifact-notes-drop-hint')).toHaveText('Drop to add it as a note');
+      await carry('artifact-notes', 'drop', 'image/png');
+      await expect(box).not.toHaveAttribute('data-image-over');
+      await expect(notes).toHaveCount(2);
+      await expect(notes.nth(1)).toContainText('Image 2');
+    });
+
+    await test.step('four notes fit, and a fifth scrolls with the app\'s own scrollbar', async () => {
+      const list = page.getByTestId('artifact-notes-list');
+      const overflow = () => list.evaluate((element) => element.scrollHeight - element.clientHeight);
+      await carry('artifact-notes', 'drop', 'image/png');
+      await carry('artifact-notes', 'drop', 'image/png');
+      await expect(notes).toHaveCount(4);
+      expect(await overflow()).toBe(0);
+      await carry('artifact-notes', 'drop', 'image/png');
+      await expect(notes).toHaveCount(5);
+      expect(await overflow()).toBeGreaterThan(0);
+      // scrollbar-width turns every ::-webkit-scrollbar style off, which left a white system scrollbar.
+      expect(await list.evaluate((element) => getComputedStyle(element).scrollbarWidth)).toBe('auto');
+      for (let count = 4; count >= 2; count -= 1) {
+        await notes.nth(count).getByRole('button').last().click();
+        await expect(notes).toHaveCount(count);
+      }
+    });
+
+    await test.step('a drop beside the box does nothing', async () => {
+      await carry('artifacts-view', 'drop', 'image/png');
+      await carry('artifact-notes', 'drop', 'text/plain');
+      await expect(notes).toHaveCount(2);
+    });
+
+    await test.step('a send held for the next agent keeps the images, and one an agent takes clears them', async () => {
+      await page.evaluate(() => { (window as unknown as { __mockArtifactSendResult: unknown }).__mockArtifactSendResult = { outcome: 'held', sessionId: null, imagesNotSent: [1, 2] }; });
+      await field.press('Enter');
+      await expect.poll(async () => (await sends()).length).toBe(1);
+      const [first] = await sends();
+      // The message is the third row, after the two images.
+      expect(first.input.notes.map((note) => [note.number, note.text])).toEqual([[3, 'Like this']]);
+      expect(first.input.images.map((image) => image.number)).toEqual([1, 2]);
+      await expect(notes).toHaveCount(2);
+      await page.evaluate(() => { (window as unknown as { __mockArtifactSendResult: unknown }).__mockArtifactSendResult = { outcome: 'sent', sessionId: 'session-1' }; });
+      await field.press('Enter');
+      await expect(notes).toHaveCount(0);
+      await page.evaluate(() => { delete (window as unknown as { __mockArtifactSendResult?: unknown }).__mockArtifactSendResult; });
     });
   });
 
@@ -678,9 +1354,10 @@ test.describe('Artifacts view', () => {
       await expect.poll(sentTool).toBe('draw');
     });
 
-    await test.step('the zoom control: the percentage goes to 100%, and Fit view stays lit until a drag or a second click', async () => {
+    await test.step('the zoom control: the percentage goes to 100%, and one fit at a time stays lit until a drag or a second click', async () => {
       const percent = page.getByTestId('artifact-zoom-value');
       const fitView = page.getByTestId('artifact-fit-view');
+      const fitWidth = page.getByTestId('artifact-fit-width');
       const size = async () => {
         const box = await page.getByTestId('artifact-zoom').boundingBox();
         return [box?.x, box?.width];
@@ -703,15 +1380,58 @@ test.describe('Artifacts view', () => {
       expect(await size()).toEqual(atFull);
       await push({ type: 'view', x: 0, y: 40, zoom: 0.8 });
       await expect(fitView).toHaveAttribute('aria-pressed', 'false');
-      await push({ type: 'view', x: 0, y: 0, zoom: 0.8, fitted: true });
+      await push({ type: 'view', x: 0, y: 0, zoom: 0.8, fit: 'view' });
+      await expect(fitView).toHaveAttribute('aria-pressed', 'true');
+      await fitWidth.click();
+      await expect(percent).toHaveText('90%');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'true');
+      await expect(fitView).toHaveAttribute('aria-pressed', 'false');
+      expect(await size()).toEqual(atFull);
+      await fitView.click();
       await expect(fitView).toHaveAttribute('aria-pressed', 'true');
       await fitView.click();
       await expect(percent).toHaveText('100%');
       await expect(fitView).toHaveAttribute('aria-pressed', 'false');
       expect(await page.evaluate(() => {
-        const { resets, fits } = (window as unknown as ViewerStubWindow).__viewerStub;
-        return { resets, fits };
-      })).toEqual({ resets: 2, fits: 1 });
+        const { resets, widthFits, fits } = (window as unknown as ViewerStubWindow).__viewerStub;
+        return { resets, widthFits, fits };
+      })).toEqual({ resets: 2, widthFits: 1, fits: 2 });
+    });
+
+    await test.step('a stroke takes the keyboard, and a save landing while the person types moves no key (#1482)', async () => {
+      // A save reloads the page, which clears its marks until the view sends them again: a place
+      // read in between finds no mark, as the real viewer's did in /preview.
+      const saveLands = async () => {
+        await page.evaluate(() => {
+          (window as unknown as ViewerStubWindow).__viewerStub.marks = [];
+          (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x: 0, y: 0, zoom: 1 });
+        });
+        await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.marks.length)).toBe(0);
+        await push({ type: 'loaded', version: 3, kind: 'canvas', boards: 1 });
+        await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.marks.some((mark) => mark.pending))).toBe(true);
+      };
+      await push({ type: 'stroke', board: 0, boardTitle: 'Pricing', points: [{ x: 10, y: 300 }, { x: 110, y: 340 }], boardWidth: 1280, boardHeight: 800 });
+      await expect(markField).toBeFocused();
+      await page.keyboard.type('Wider');
+      await markField.evaluate((element) => { element.dataset.probe = 'kept'; });
+      await saveLands();
+      await page.keyboard.type(' gap');
+      await expect(markField).toHaveValue('Wider gap');
+      await expect(markField).toBeFocused();
+      await expect(markField).toHaveAttribute('data-probe', 'kept');
+
+      // The message box keeps the keyboard too: the mark's field coming back takes nothing.
+      await field.click();
+      await page.keyboard.type('Overall');
+      await saveLands();
+      await page.keyboard.type(' too');
+      await expect(field).toHaveValue('Overall too');
+      await expect(field).toBeFocused();
+      await expect(markField).toHaveValue('Wider gap');
+      await field.fill('');
+      await markField.press('Escape');
+      await expect(markField).toHaveCount(0);
+      await expect(notes).toHaveCount(1);
     });
 
     await test.step('the draft is still there after the overview and back', async () => {
@@ -719,6 +1439,52 @@ test.describe('Artifacts view', () => {
       await expect(page.getByTestId('artifacts-view-overview')).toBeVisible();
       await page.getByTestId('artifacts-view-card').first().click();
       await expect(notes).toHaveCount(1);
+    });
+
+    await test.step('Escape clears a typed message and keeps the notes, the view and the window', async () => {
+      await field.fill('Never mind');
+      await field.press('Escape');
+      await expect(field).toHaveValue('');
+      await expect(field).toBeFocused();
+      await expect(notes).toHaveCount(1);
+      await expect(page.getByTestId('artifacts-view')).toBeVisible();
+      await expect(taskWindow).toBeVisible();
+    });
+
+    await test.step('a message typed and not sent is still there after the view is put away and shown again', async () => {
+      await field.fill('Half a thought');
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(field).toHaveValue('Half a thought');
+      await stubViewer(page);
+    });
+
+    await test.step('text typed at a mark is still there after the view is put away and shown again', async () => {
+      await pick('h3');
+      await markField.fill('Half a note');
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await stubViewer(page);
+      await expect(markField).toHaveValue('Half a note');
+      await markField.press('Escape');
+      await expect(markField).toHaveCount(0);
+      await expect(notes).toHaveCount(1);
+    });
+
+    await test.step('a note being rewritten keeps the rewrite after the view is put away and shown again', async () => {
+      await push({ type: 'mark', number: 1 });
+      await expect(markField).toHaveValue('Drop the fourth plan');
+      await markField.fill('Drop the fifth plan');
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await stubViewer(page);
+      await expect(markField).toHaveValue('Drop the fifth plan');
+      await markField.press('Enter');
+      await expect(notes.nth(0)).toContainText('Drop the fifth plan');
+      await expect(markField).toHaveCount(0);
     });
 
     await test.step('Enter in the message field sends every note with the message as the last, then clears', async () => {
@@ -733,9 +1499,11 @@ test.describe('Artifacts view', () => {
       expect(sends[0].input.artifactId).toBe('art-pricing');
       expect(sends[0].input.version).toBe(3);
       expect(sends[0].input.notes.map((note) => [note.number, note.text])).toEqual([
-        [1, 'Drop the fourth plan'],
+        [1, 'Drop the fifth plan'],
         [2, 'Say the total on the button'],
       ]);
+      // The canvas moved so the picture holds every mark, and went back to where the user left it.
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.picture)).toEqual(['showMarks', 'returnFromMarks']);
     });
 
     const sendCount = () => page.evaluate(() => ((window as unknown as { __mockArtifactSends?: unknown[] }).__mockArtifactSends ?? []).length);
@@ -860,11 +1628,8 @@ test.describe('Artifacts view', () => {
     // New canvas comes before every artifact, so a long list never pushes it out of view.
     const overviewTiles = page.locator('[data-testid="artifacts-view-new-canvas"], [data-testid="artifacts-view-card"]');
     await expect(overviewTiles.first()).toHaveAttribute('data-testid', 'artifacts-view-new-canvas');
-    // Pop-out belongs to an open artifact, so no strip stands empty above the cards.
-    await expect(page.getByTestId('pop-out-button-artifacts')).toHaveCount(0);
     await page.getByTestId('artifacts-view-new-canvas').click();
     await expect(page.getByTestId('artifact-pill')).toContainText('Untitled canvas');
-    await expect(page.getByTestId('pop-out-button-artifacts')).toBeVisible();
     await expect(page.getByTestId('artifact-version-chip')).toHaveText('v1');
     await page.getByTestId('artifacts-view-back').click();
     await expect(cards).toHaveCount(2);
@@ -916,6 +1681,8 @@ test.describe('Artifacts view', () => {
       expect(await insideCanvas(page.getByTestId('artifacts-view-new-canvas'))).toBe(true);
       expect(await insideCanvas(cards.last())).toBe(true);
       await expect(page.getByTestId('artifact-fit-view')).toHaveAttribute('aria-pressed', 'true');
+      // The cards wrap to the width by themselves.
+      await expect(page.getByTestId('artifact-fit-width')).toHaveCount(0);
       await expect(page.getByTestId('artifact-zoom-value')).toHaveText(`${Math.round(fittedZoom * 100)}%`);
     });
 
@@ -1106,9 +1873,10 @@ test.describe('Artifacts view', () => {
       await patchDesignSession({ hasUserInput: false });
       await expect(handle).toHaveCount(0);
       await page.evaluate(() => {
-        const target = window as unknown as { __openSendGate: () => void };
+        const target = window as unknown as { __openSendGate: () => void; __sentArtifact: { artifactId: string; projectId: string } };
         const gate = new Promise<void>((resolve) => { target.__openSendGate = resolve; });
-        window.electronAPI.localArtifacts.send = async () => {
+        window.electronAPI.localArtifacts.send = async (_taskId, input, projectId) => {
+          target.__sentArtifact = { artifactId: input.artifactId, projectId };
           await gate;
           return { outcome: 'sent', sessionId: 'sess-design' };
         };
@@ -1136,6 +1904,14 @@ test.describe('Artifacts view', () => {
       await expect(mark).toHaveAttribute('data-mark', 'agent-working');
       expect(await page.evaluate(() => (window as unknown as { __marksSeen: string[] }).__marksSeen)).toEqual([]);
       await setActivity('sess-design', 'idle');
+      // Main says the turn that read the message ended, so nothing is on its way to the agent.
+      await page.evaluate(() => {
+        const target = window as unknown as {
+          __sentArtifact: { artifactId: string; projectId: string };
+          __mockEndArtifactBuild: (event: object) => void;
+        };
+        target.__mockEndArtifactBuild({ ...target.__sentArtifact, taskId: 'task-art', sessionId: 'sess-design' });
+      });
       await expect(mark).toHaveAttribute('data-mark', 'agent-idle');
       await setActivity('sess-design', 'thinking');
       await setDesignAgent(null);
@@ -1227,57 +2003,373 @@ test.describe('Artifacts view', () => {
     });
   });
 
-  test('a terminal a popped-out Artifacts window holds is not drawn in the task window', async () => {
+  test('a window kept out of sight and shown again opens its canvas at the last place, not where the artifact was opened', async () => {
     const page = await openTaskWindow(true);
-    const pushHeld = (sessionIds: string[]) => page.evaluate((held) => {
-      (window as unknown as { __mockTerminalsElsewhere: (ids: string[]) => void }).__mockTerminalsElsewhere(held);
-    }, sessionIds);
-    const taskWindow = page.getByTestId('task-detail-dialog');
-    await expect(taskWindow.locator('.xterm')).toHaveCount(1);
-    await pushHeld(['sess-art']);
-    await expect(page.getByTestId('task-terminal-elsewhere')).toHaveText('Open in the Artifacts window');
-    await expect(page.locator('.xterm')).toHaveCount(0);
-    await pushHeld([]);
-    await expect(taskWindow.locator('.xterm')).toHaveCount(1);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+    // Where the canvas came to rest after the artifact was opened.
+    await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x: 12, y: -340, zoom: 0.7 }));
+    await expect.poll(() => page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } } }).__zustandStores;
+      return stores.session.getState().artifactsPlace['task-art']?.zoom ?? null;
+    })).toBe(0.7);
+    /** Retained the way a project switch keeps a window whose Browser pane is open: mounted, hidden, and its canvas taken down. */
+    const retain = (anchors: string[]) => page.evaluate(([projectId, taskIds]) => {
+      const stores = (window as unknown as { __zustandStores: { window: { getState: () => { retainWindows: (project: string, anchors: readonly string[]) => void } } } }).__zustandStores;
+      stores.window.getState().retainWindows(projectId, taskIds);
+    }, [PROJECT_ID, anchors] as const);
+    await retain(['task-art']);
+    await expect(page.getByTestId('artifact-viewer-webview')).toHaveCount(0);
+    await retain([]);
+    await stubViewer(page);
+    await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.shown)).toContain('"view":{"x":12,"y":-340,"zoom":0.7}');
   });
 
-  test('popped out: the agent bar opens its terminal, and the Timeline keeps Escape from closing the window', async () => {
+  test('only the first show and a reload of the viewer page carry a place, a later save or Timeline pick carries none', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    const chip = page.getByTestId('artifact-version-chip');
+    await expect(chip).toHaveText('v3');
+    await stubViewer(page);
+    const shownCodes = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.shownAll);
+    await expect.poll(async () => (await shownCodes()).length).toBeGreaterThan(0);
+    await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x: 12, y: -340, zoom: 0.7 }));
+    await expect.poll(() => page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } } }).__zustandStores;
+      return stores.session.getState().artifactsPlace['task-art']?.zoom ?? null;
+    })).toBe(0.7);
+
+    await test.step('a new save of the artifact shows with no place, so the viewer keeps its own', async () => {
+      const before = (await shownCodes()).length;
+      // The mock has no save call: the list answers with a v4 the next time it is read, and a delete announces the change.
+      await page.evaluate(() => {
+        const api = window.electronAPI.localArtifacts;
+        const readList = api.list.bind(api);
+        api.list = async (taskId, projectId) => {
+          const artifacts = await readList(taskId, projectId);
+          return artifacts.map((artifact) => artifact.id !== 'art-pricing' ? artifact : {
+            ...artifact,
+            versions: [...artifact.versions, { number: 4, savedAt: '2026-12-05T10:00:00.000Z', bytes: 512 }],
+            nextVersion: 5,
+          });
+        };
+        return api.deleteVersion('task-art', 'art-pricing', 2, 'proj-artifacts-view');
+      });
+      await expect(chip).toHaveText('v4');
+      await expect.poll(async () => (await shownCodes()).length).toBeGreaterThan(before);
+      const later = (await shownCodes()).slice(before);
+      expect(later.some((code) => code.includes('"version":4'))).toBe(true);
+      for (const code of later) expect(code).not.toContain('"view":');
+    });
+
+    await test.step('a version picked in the Timeline shows with no place', async () => {
+      const before = (await shownCodes()).length;
+      await page.getByTestId('artifacts-view-timeline').click();
+      await expect(page.getByTestId('artifact-timeline')).toBeVisible();
+      await page.keyboard.press('ArrowLeft');
+      await expect(chip).toHaveText('v3');
+      await expect.poll(async () => (await shownCodes()).length).toBeGreaterThan(before);
+      for (const code of (await shownCodes()).slice(before)) expect(code).not.toContain('"view":');
+    });
+
+    await test.step('a reload of the viewer page shows with the last kept place', async () => {
+      const before = (await shownCodes()).length;
+      await page.getByTestId('artifact-viewer-webview').evaluate((element) => element.dispatchEvent(new Event('dom-ready')));
+      await expect.poll(async () => (await shownCodes()).length).toBeGreaterThan(before);
+      const reloaded = (await shownCodes()).at(-1) ?? '';
+      expect(reloaded).toContain('"view":{"x":12,"y":-340,"zoom":0.7}');
+    });
+  });
+
+  test('a send that takes a picture keeps the place the viewer returns, and a send whose view did not move has nothing to return', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await expect(page.getByTestId('artifact-version-chip')).toHaveText('v3');
+    await stubViewer(page);
+    const field = page.getByTestId('artifact-notes-input');
+    const place = () => page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { x: number; y: number; zoom: number }> } } } }).__zustandStores;
+      return stores.session.getState().artifactsPlace['task-art'] ?? null;
+    });
+    const picture = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.picture);
+    await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x: 12, y: -340, zoom: 0.7 }));
+    await expect.poll(async () => (await place())?.zoom).toBe(0.7);
+
+    await test.step('the view the viewer returns after the picture is the place the renderer keeps', async () => {
+      await page.evaluate(() => { (window as unknown as ViewerStubWindow).__viewerStub.returnedView = { x: 7, y: -55, zoom: 0.42 }; });
+      await field.fill('Say the total on the button');
+      await field.press('Enter');
+      await expect.poll(picture).toEqual(['showMarks', 'returnFromMarks']);
+      await expect.poll(place).toMatchObject({ x: 7, y: -55, zoom: 0.42 });
+    });
+
+    await test.step('a canvas that did not move for the picture is not put back, and keeps its place', async () => {
+      await page.evaluate(() => {
+        const stub = (window as unknown as ViewerStubWindow).__viewerStub;
+        stub.picture.length = 0;
+        stub.marksMoved = false;
+        stub.returnedView = { x: 1, y: 1, zoom: 0.11 };
+      });
+      await field.fill('A second note');
+      await field.press('Enter');
+      await expect.poll(picture).toEqual(['showMarks']);
+      await expect(field).toHaveValue('');
+      expect(await place()).toMatchObject({ x: 7, y: -55, zoom: 0.42 });
+    });
+  });
+
+  test('Open in new window takes the whole task, on the artifact, version and place on screen, and closing it reads the view back', async () => {
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    // In the task header beside Maximize, in every view, and never on the canvas.
+    const popOut = page.getByTestId('task-detail-titlebar').getByTestId('pop-out-button-task-detail');
+    await expect(page.getByTestId('artifacts-view-card').first()).toBeVisible();
+    await expect(popOut).toBeVisible();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await expect(page.getByTestId('artifacts-view').getByTestId('pop-out-button-task-detail')).toHaveCount(0);
+    expect(await popOut.evaluate((button) => button.nextElementSibling?.getAttribute('data-testid'))).toBe('task-detail-maximize');
+    await stubViewer(page);
+    await page.getByTestId('artifact-version-chip').click();
+    await page.getByTestId('artifact-version-row').filter({ hasText: 'v2' }).click();
+    await expect(page.getByTestId('artifact-version-chip')).toContainText('v2');
+    await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x: 12, y: 34, zoom: 0.5 }));
+
+    const opened = () => page.evaluate(() => (window as unknown as { __mockPopOut: { getCalls: () => { type: string; kind: string; params: unknown }[] } }).__mockPopOut.getCalls().filter((call) => call.type === 'open'));
+    await expect.poll(() => page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } } }).__zustandStores;
+      return stores.session.getState().artifactsPlace['task-art']?.zoom ?? null;
+    })).toBe(0.5);
+    await popOut.click();
+    await expect.poll(async () => (await opened()).length).toBe(1);
+    expect((await opened())[0]).toMatchObject({
+      kind: 'task-detail',
+      params: {
+        taskId: 'task-art', projectId: PROJECT_ID, taskDisplayId: 1, taskTitle: 'Artifacts task',
+        artifactsView: true, artifactId: LOCAL_ARTIFACTS['task-art'][0].id, version: 2, place: { x: 12, y: 34, zoom: 0.5 },
+      },
+    });
+
+    // From the terminal it names the task alone, so the window opens on the terminal.
+    await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+    await popOut.click();
+    await expect.poll(async () => (await opened()).length).toBe(2);
+    expect((await opened())[1].params).toEqual({ taskId: 'task-art', projectId: PROJECT_ID, taskDisplayId: 1, taskTitle: 'Artifacts task' });
+    await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifacts-view')).toBeVisible();
+
+    // The window saved its own view, so the board reads the task's again once it closes.
+    const firePopOuts = (keys: string[]) => page.evaluate((openKeys) => {
+      (window as unknown as { __mockFirePopOutChanged: (keys: string[]) => void }).__mockFirePopOutChanged(openKeys);
+    }, keys);
+    const artifactsOpen = () => page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsOpenTasks: Set<string> } } } }).__zustandStores;
+      return stores.session.getState().artifactsOpenTasks.has('task-art');
+    });
+    const card = page.locator('[data-task-id="task-art"]');
+    // The panel's selected session outlines its card too, so nothing is selected here.
+    await page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { session: { setState: (patch: { activeSessionId: null }) => void } } }).__zustandStores;
+      stores.session.setState({ activeSessionId: null });
+    });
+    await expect(card).not.toHaveClass(/border-fg-faint/);
+    await firePopOuts([`task-detail:${PROJECT_ID}:task-art`]);
+    await expect(card, 'the card keeps the open-window outline').toHaveClass(/border-fg-faint/);
+    await page.evaluate(([projectId, taskId]) => window.electronAPI.tasks.setDetailViewState(taskId, JSON.stringify({ artifactsOpen: false }), projectId), [PROJECT_ID, 'task-art']);
+    expect(await artifactsOpen()).toBe(true);
+    await firePopOuts([]);
+    await expect.poll(artifactsOpen).toBe(false);
+    await expect(card).not.toHaveClass(/border-fg-faint/);
+  });
+
+  test('popped out on macOS: the header ends in no divider, since the system draws the window buttons', async () => {
     await waitForViteReady(VITE_URL);
     const browser = await chromium.launch({ headless: true });
     browsers.push(browser);
-    const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 } })).newPage();
+    // A running task has the session header, and an unstarted one the edit form's title bar.
+    for (const [taskId, divider] of [['task-art', 'task-detail-controls-divider'], ['task-todo', 'edit-titlebar-divider']]) {
+      for (const platform of ['darwin', 'win32'] as const) {
+        await test.step(`${taskId} on ${platform}`, async () => {
+          const page = await (await browser.newContext({ viewport: { width: 1200, height: 820 } })).newPage();
+          await page.addInitScript((shown) => { window.__mockPlatform = shown; }, platform);
+          await page.addInitScript({ path: MOCK_SCRIPT });
+          await page.addInitScript(preConfigScript(TWO_ARTIFACTS));
+          await page.addInitScript(`window.electronAPI.popOut.descriptor = { kind: 'task-detail', params: {
+            taskId: '${taskId}', projectId: '${PROJECT_ID}', taskDisplayId: 1, taskTitle: 'Sample task',
+          } };`);
+          await gotoVite(page, VITE_URL);
+          await expect(page.getByTestId('artifacts-view-toggle')).toBeVisible();
+          const drawn = platform === 'darwin' ? 0 : 1;
+          await expect(page.getByTestId('popout-close')).toHaveCount(drawn);
+          await expect(page.getByTestId(divider)).toHaveCount(drawn);
+          await page.close();
+        });
+      }
+    }
+  });
+
+  test('popped out: the whole task opens on its Artifacts view, the button shows its agent and comes back, and Escape yields to the terminal', async () => {
+    test.setTimeout(45_000);
+    await waitForViteReady(VITE_URL);
+    const browser = await chromium.launch({ headless: true });
+    browsers.push(browser);
+    const page = await (await browser.newContext({ viewport: { width: 1200, height: 820 } })).newPage();
     await page.addInitScript({ path: MOCK_SCRIPT });
-    await page.addInitScript(preConfigScript(LOCAL_ARTIFACTS));
+    await page.addInitScript(preConfigScript(TWO_ARTIFACTS));
     await page.addInitScript(`
-      window.electronAPI.popOut.descriptor = { kind: 'artifacts', params: { taskId: 'task-art', projectId: '${PROJECT_ID}' } };
+      window.electronAPI.popOut.descriptor = { kind: 'task-detail', params: {
+        taskId: 'task-art', projectId: '${PROJECT_ID}', taskDisplayId: 1, taskTitle: 'Artifacts task',
+        artifactsView: true, artifactId: '${LOCAL_ARTIFACTS['task-art'][0].id}', version: 2,
+      } };
       window.__windowCloses = 0;
+      window.__windowMaximizes = 0;
+      window.__windowMinimizes = 0;
       window.electronAPI.window.close = function () { window.__windowCloses += 1; };
+      window.electronAPI.window.maximize = function () { window.__windowMaximizes += 1; };
+      window.electronAPI.window.minimize = function () { window.__windowMinimizes += 1; };
     `);
     await gotoVite(page, VITE_URL);
     const closes = () => page.evaluate(() => (window as unknown as { __windowCloses: number }).__windowCloses);
+    const chip = page.getByTestId('artifact-version-chip');
 
-    await page.getByTestId('artifacts-view-card').first().click();
-    await stubViewer(page);
-    await expect(page.getByTestId('pop-out-button-artifacts')).toHaveCount(0);
+    await test.step('it opens on the artifact and version, under the task\'s own header', async () => {
+      await stubViewer(page);
+      await expect(chip).toContainText('v2');
+      await expect(page.getByTestId('task-detail-titlebar')).toHaveCount(1);
+      await expect(page.getByTestId('task-detail-titlebar')).toContainText('Artifacts task');
+      await expect(page.getByTestId('pop-out-button-task-detail')).toHaveCount(0);
+      await expect(page.getByTestId('task-detail-maximize')).toHaveCount(0);
+      await expect(page.getByTestId('task-detail-close')).toHaveCount(0);
+      const [bar, frame] = await Promise.all([page.getByTestId('task-detail-titlebar').boundingBox(), page.getByTestId('task-detail-dialog').boundingBox()]);
+      expect(bar?.y ?? 99).toBeLessThan(4);
+      expect(frame?.width ?? 0).toBeGreaterThan(1190);
+      expect(frame?.height ?? 0).toBeGreaterThan(810);
+    });
 
-    await test.step("the bar names the task's own agent, and opens its terminal here", async () => {
-      await expect(page.locator('.xterm')).toHaveCount(0);
-      await page.getByTestId('artifact-agent-drawer-handle').click();
-      await expect(page.getByTestId('artifact-agent-drawer-body').locator('.xterm')).toHaveCount(1);
-      await page.getByTestId('artifact-agent-drawer-handle').click();
-      await expect(page.locator('.xterm')).toHaveCount(0);
+    await test.step('this window reports the task as its own', async () => {
+      await expect.poll(() => page.evaluate((key) => {
+        const api = window.electronAPI.taskDetailOwnership as unknown as { __owners: Record<string, { host: string }> };
+        return api.__owners[key]?.host ?? null;
+      }, `${PROJECT_ID}:task-art`)).toBe('task-pop-out');
+    });
+
+    await test.step('the header\'s minimize, maximize and close act on the OS window', async () => {
+      await page.getByTestId('task-detail-titlebar').getByRole('button', { name: 'Minimize' }).click();
+      expect(await page.evaluate(() => (window as unknown as { __windowMinimizes: number }).__windowMinimizes)).toBe(1);
+      await page.getByTestId('task-detail-titlebar').getByRole('button', { name: 'Maximize' }).click();
+      expect(await page.evaluate(() => (window as unknown as { __windowMaximizes: number }).__windowMaximizes)).toBe(1);
+      await page.getByTestId('popout-close').click();
+      await expect.poll(closes).toBe(1);
+      await page.evaluate(() => { (window as unknown as { __windowCloses: number }).__windowCloses = 0; });
+    });
+
+    await test.step('an agent\'s kangentic_artifact_open lands in this window', async () => {
+      const show = (artifactId: string) => page.evaluate(([projectId, shown]) => {
+        (window as unknown as { __mockAgentShowsArtifact: (projectId: string, taskId: string, artifactId: string, version: number | null) => void }).__mockAgentShowsArtifact(projectId, 'task-art', shown, null);
+      }, [PROJECT_ID, artifactId]);
+      await show('art-notes');
+      await expect(page.getByTestId('artifacts-view')).toContainText('Release notes');
+      await show('art-pricing');
+      await expect(page.getByTestId('artifacts-view')).toContainText('Pricing page');
+      await stubViewer(page);
+      await page.getByTestId('artifact-version-chip').click();
+      await page.getByTestId('artifact-version-row').filter({ hasText: 'v2' }).click();
+      await expect(chip).toContainText('v2');
+      await expect(page.getByTestId('artifact-version-row')).toHaveCount(0);
     });
 
     await test.step('the keys step the Timeline, and Escape closes it but not the window', async () => {
       const slider = page.getByTestId('artifact-timeline-slider');
       await page.getByTestId('artifacts-view-timeline').click();
-      await expect(slider).toHaveAttribute('aria-valuetext', 'v3');
-      await page.keyboard.press('ArrowLeft');
       await expect(slider).toHaveAttribute('aria-valuetext', 'v2');
+      await page.keyboard.press('ArrowLeft');
+      await expect(slider).toHaveAttribute('aria-valuetext', 'v1');
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('artifact-timeline')).toHaveCount(0);
-      await expect(page.getByTestId('artifact-version-chip')).toContainText('v3');
       expect(await closes()).toBe(0);
+    });
+
+    await test.step("the Artifacts button shows the task's agent, whose terminal keeps Escape", async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      const terminal = page.getByTestId('task-detail-dialog').locator('.xterm');
+      await expect(terminal).toHaveCount(1);
+      await terminal.locator('.xterm-helper-textarea').focus();
+      await page.keyboard.press('Escape');
+      expect(await closes()).toBe(0);
+      await expect(page.getByTestId('task-detail-dialog')).toBeVisible();
+    });
+
+    await test.step('an agent\'s browser pane opens and closes in this window, and another task\'s is left alone', async () => {
+      // The main window leaves this task's pane requests to this window.
+      const openPane = (taskId: string) => page.evaluate(([projectId, shown]) => {
+        (window as unknown as { __mockBrowser: { emitPaneOpenRequest: (projectId: string, taskId: string) => void } }).__mockBrowser.emitPaneOpenRequest(projectId, shown);
+      }, [PROJECT_ID, taskId]);
+      const openPanes = () => page.evaluate(() => {
+        const stores = (window as unknown as { __zustandStores: { session: { getState: () => { browserOpenTasks: Set<string> } } } }).__zustandStores;
+        return [...stores.session.getState().browserOpenTasks];
+      });
+      // A task with no URL yet shows the pane's empty state.
+      const pane = page.getByTestId('task-detail-dialog').getByTestId('browser-empty-state');
+      await openPane('task-todo');
+      expect(await openPanes()).toEqual([]);
+      await openPane('task-art');
+      await expect(pane).toBeVisible();
+      await page.evaluate(([projectId]) => {
+        (window as unknown as { __mockBrowser: { emitPaneCloseRequest: (projectId: string, taskIds: string[]) => void } }).__mockBrowser.emitPaneCloseRequest(projectId, ['task-art']);
+      }, [PROJECT_ID]);
+      await expect(pane).toHaveCount(0);
+    });
+
+    await test.step('a second press comes back to the same artifact', async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(chip).toBeVisible();
+    });
+
+    await test.step('a move between two agent columns shows the terminal in this window too', async () => {
+      await moveTask(page, 'task-art', 'lane-executing');
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await expect(page.getByTestId('task-detail-dialog').locator('.xterm')).toHaveCount(1);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(chip).toBeVisible();
+    });
+
+    await test.step('a view change still on its debounce is saved to the task\'s project as the window is closed from outside', async () => {
+      await stubViewer(page);
+      // One evaluate, so the debounce cannot fire between the change and the unload.
+      const written = await page.evaluate(async () => {
+        const host = window as unknown as {
+          __pushViewerEvent: (event: unknown) => void;
+          __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } };
+        };
+        const calls: unknown[][] = [];
+        const save = window.electronAPI.tasks.setDetailViewState;
+        window.electronAPI.tasks.setDetailViewState = (...args: Parameters<typeof save>) => {
+          calls.push(args);
+          return save(...args);
+        };
+        host.__pushViewerEvent({ type: 'view', x: 5, y: 6, zoom: 0.3 });
+        const deadline = Date.now() + 2000;
+        while (host.__zustandStores.session.getState().artifactsPlace['task-art']?.zoom !== 0.3) {
+          if (Date.now() > deadline) throw new Error('The view change never reached the store.');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        const before = calls.length;
+        window.dispatchEvent(new Event('beforeunload'));
+        const atUnload = calls.slice(before);
+        window.electronAPI.tasks.setDetailViewState = save;
+        return atUnload.map(([taskId, state, projectId]) => ({ taskId, state: JSON.stringify(state), projectId }));
+      });
+      expect(written).toEqual([{ taskId: 'task-art', state: expect.stringContaining('"zoom":0.3'), projectId: PROJECT_ID }]);
+    });
+
+    await test.step('Escape with nothing to close closes the window', async () => {
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
       await page.keyboard.press('Escape');
       await expect.poll(closes).toBe(1);
     });
@@ -1490,8 +2582,24 @@ test.describe('Artifacts view', () => {
     await expect(chip).toContainText('v4');
     await expect(line).toHaveCount(0);
 
-    await setActivity('idle');
-    await expect(line).toBeVisible();
+    await test.step('the end of the turn that was running when the notes arrived says nothing', async () => {
+      // kangentic.com #188, 04:45: the notes landed as the turn wrote its last text, it stopped,
+      // and Claude ran them as the next turn. Main sends no build end for that Stop.
+      await setActivity('idle');
+      await setActivity('thinking');
+      await expect(line).toHaveCount(0);
+      await expect(chip).toContainText('v4');
+    });
+
+    await test.step('the end of the turn that read them, with no save, says so', async () => {
+      await setActivity('idle');
+      await page.evaluate(() => {
+        (window as unknown as { __mockEndArtifactBuild: (event: object) => void }).__mockEndArtifactBuild({
+          projectId: 'proj-artifacts-view', taskId: 'task-art', artifactId: 'art-pricing', sessionId: 'sess-art',
+        });
+      });
+      await expect(line).toBeVisible();
+    });
 
     // An agent's save, played as the push test above plays it.
     await page.evaluate(() => {
@@ -1511,6 +2619,90 @@ test.describe('Artifacts view', () => {
   const agentSavesFirst = (page: Page) => page.evaluate(({ projectId, artifact }) => {
     (window as unknown as { __mockAgentSavesArtifact: (projectId: string, artifact: unknown) => void }).__mockAgentSavesArtifact(projectId, artifact);
   }, { projectId: PROJECT_ID, artifact: TWO_ARTIFACTS['task-art'][1] });
+
+  test('a move between two agent columns shows the terminal, and no other move switches', async () => {
+    test.setTimeout(30_000);
+    const page = await openTaskWindow(true);
+    const view = page.getByTestId('artifacts-view');
+    const terminal = page.getByTestId('task-detail-dialog').locator('.xterm');
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+
+    await moveTask(page, 'task-art', 'lane-executing');
+    await expect(view).toHaveCount(0);
+    await expect(terminal).toHaveCount(1);
+    await expect(page.getByTestId('task-detail-dialog')).toBeVisible();
+    // The view opens again on the artifact it had.
+    await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifact-version-chip')).toHaveText('v3');
+
+    // A place in the same column is not a move to another agent column.
+    await moveTask(page, 'task-art', 'lane-executing');
+    await expect(view).toBeVisible();
+  });
+
+  test('a pop-out from a form with unsaved edits asks first, and Save opens the window only after the save', async () => {
+    const page = await bootBoard({});
+    await page.locator('[data-task-id="task-todo"]').getByText('Unstarted task').first().click();
+    const form = page.getByTestId('task-detail-edit-scroll');
+    const popOut = page.getByTestId('pop-out-button-task-detail');
+    const confirm = page.getByTestId('task-detail-unsaved-confirm');
+    const opened = () => page.evaluate(() => (window as unknown as { __mockPopOut: { getCalls: () => { type: string; params: { taskTitle?: string } }[] } }).__mockPopOut.getCalls().filter((call) => call.type === 'open').map((call) => call.params.taskTitle));
+    await expect(form).toBeVisible();
+    await page.getByTestId('task-detail-dialog').getByRole('textbox').first().fill('Renamed task');
+
+    await popOut.click();
+    await expect(confirm).toBeVisible();
+    expect(await opened()).toEqual([]);
+    await confirm.getByRole('button', { name: 'Keep editing' }).click();
+    await expect(confirm).toHaveCount(0);
+    await expect(form).toBeVisible();
+    expect(await opened()).toEqual([]);
+
+    // Count every write to the task, and let a test make the next one fail.
+    await page.evaluate(() => {
+      const host = window as unknown as { __updateCalls: number; __failUpdates: boolean };
+      host.__updateCalls = 0;
+      host.__failUpdates = false;
+      const tasksApi = window.electronAPI.tasks;
+      const realUpdate = tasksApi.update.bind(tasksApi);
+      tasksApi.update = (...updateArguments: Parameters<typeof tasksApi.update>) => {
+        host.__updateCalls += 1;
+        if (host.__failUpdates) return Promise.reject(new Error('mock save failure'));
+        return realUpdate(...updateArguments);
+      };
+    });
+    const updateCalls = () => page.evaluate(() => (window as unknown as { __updateCalls: number }).__updateCalls);
+    const savedTitle = () => page.evaluate(async () => (await window.electronAPI.tasks.list()).find((task) => task.id === 'task-todo')?.title);
+    const titleField = page.getByTestId('task-detail-dialog').getByRole('textbox').first();
+
+    await popOut.click();
+    await page.getByTestId('task-detail-unsaved-discard').click();
+    await expect(confirm).toHaveCount(0);
+    // Discard opens the window on the SAVED title and writes nothing to the task.
+    await expect.poll(opened).toEqual(['Unstarted task']);
+    expect(await updateCalls()).toBe(0);
+    expect(await savedTitle()).toBe('Unstarted task');
+
+    // A save that fails opens no window, and the form keeps what was typed.
+    await expect(titleField).toHaveValue('Renamed task');
+    await page.evaluate(() => { (window as unknown as { __failUpdates: boolean }).__failUpdates = true; });
+    await popOut.click();
+    await page.getByTestId('task-detail-unsaved-confirm-confirm').click();
+    await expect.poll(updateCalls).toBe(1);
+    await expect(confirm).toHaveCount(0);
+    await expect(form).toBeVisible();
+    await expect(titleField).toHaveValue('Renamed task');
+    expect(await opened()).toEqual(['Unstarted task']);
+    expect(await savedTitle()).toBe('Unstarted task');
+
+    await page.evaluate(() => { (window as unknown as { __failUpdates: boolean }).__failUpdates = false; });
+    await popOut.click();
+    await page.getByTestId('task-detail-unsaved-confirm-confirm').click();
+    await expect.poll(opened).toEqual(['Unstarted task', 'Renamed task']);
+    expect(await savedTitle()).toBe('Renamed task');
+  });
 
   test('an agent\'s first save opens an open task on it once typing stops, and the terminal keeps the keyboard', async () => {
     test.setTimeout(45_000);
@@ -1533,6 +2725,14 @@ test.describe('Artifacts view', () => {
     await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
     await agentSavesFirst(page);
     await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+  });
+
+  test('an agent\'s first save opens over a view left on its empty overview', async () => {
+    const page = await openTaskWindow(false);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifacts-view-empty')).toBeVisible();
+    await agentSavesFirst(page);
+    await expect(page.getByTestId('artifact-version-chip')).toHaveText('v1');
   });
 
   test('an agent\'s first save in a closed task opens no window, and the task opens on it', async () => {
@@ -1567,6 +2767,20 @@ test.describe('Artifacts view', () => {
     await expect(view.getByText(pricing.name).first()).toBeVisible();
     await expect(page.getByTestId('artifact-version-chip')).toHaveText('v2');
     await expect(page.getByTestId('task-detail-dialog')).toHaveCount(1);
+  });
+
+  test('a version that is a PDF is handed to the PDF viewer, with nothing to mark it with', async () => {
+    const [pricing] = LOCAL_ARTIFACTS['task-art'];
+    const page = await openTaskWindow({
+      'task-art': [{ ...pricing, versions: [{ ...pricing.versions[0], pdf: 'Project brief.pdf' }] }],
+    });
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+    await page.evaluate(() => (window as unknown as { __pushViewerEvent: (event: unknown) => void }).__pushViewerEvent({ type: 'ready' }));
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __viewerStub: { shown: string } }).__viewerStub.shown)).toContain('"pdf":"Project brief.pdf"');
+    await expect(page.getByTestId('artifact-notes-input')).toBeVisible();
+    await expect(page.getByTestId('artifact-tool-draw')).toHaveCount(0);
   });
 
   test('the Timeline: the keys step through versions, Escape goes back, Enter and the canvas keep, and a new save waits', async () => {
@@ -1604,6 +2818,15 @@ test.describe('Artifacts view', () => {
       await expect(cards).toHaveCount(4);
       await expect(chosen).toContainText('v3');
       await expect(prompt).toHaveText('Larger type Drop the third plan');
+    });
+
+    await test.step('with Animations off a step moves nothing on its way', async () => {
+      const sliding = () => panel.evaluate((element) => [...element.querySelectorAll('*')]
+        .filter((child) => /left|width|transform/.test(getComputedStyle(child).transitionProperty)).length);
+      await expect.poll(sliding).toBeGreaterThan(0);
+      await page.evaluate(() => document.documentElement.classList.add('no-motion'));
+      expect(await sliding()).toBe(0);
+      await page.evaluate(() => document.documentElement.classList.remove('no-motion'));
     });
 
     await test.step('Left steps back to the Original, and the canvas follows', async () => {
@@ -1749,7 +2972,7 @@ test.describe('Artifacts view', () => {
     await test.step('the button opens the view over the form', async () => {
       await toggle.click();
       await expect(page.getByTestId('artifacts-view-empty')).toBeVisible();
-      await expect(view).toHaveAttribute('data-layout', 'full');
+      await expect(view).toBeVisible();
       await expect(form).toHaveAttribute('inert', '');
     });
 
@@ -2041,6 +3264,11 @@ test.describe('Artifacts view', () => {
     await test.step('when the turn ends the Original is no longer drawn beside it', async () => {
       const shownBefore = (await showRequests()).length;
       await setActivity('idle');
+      await page.evaluate(({ projectId }) => {
+        (window as unknown as { __mockEndArtifactBuild: (event: object) => void }).__mockEndArtifactBuild({
+          projectId, taskId: 'task-art', artifactId: 'art-source', sessionId: 'sess-art',
+        });
+      }, { projectId: PROJECT_ID });
       await expect(chip).not.toHaveAttribute('data-building', 'true');
       await expect.poll(async () => {
         const requests = await showRequests();

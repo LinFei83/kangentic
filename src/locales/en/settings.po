@@ -468,6 +468,7 @@ msgstr "Apply a detected kangentic.json change immediately instead of asking to 
 msgid "Artifact versions"
 msgstr "Artifact versions"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/settings-tabs.ts
 msgid "Artifacts"
@@ -572,6 +573,7 @@ msgctxt "cursor style"
 msgid "Block"
 msgstr "Block"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-tabs.ts
 msgid "Board"
 msgstr "Board"
@@ -599,6 +601,7 @@ msgstr "Branches"
 msgid "Browser"
 msgstr "Browser"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/settings-tabs.ts
 msgid "Browser automation"
@@ -666,6 +669,7 @@ msgid "Checking"
 msgstr "Checking"
 
 #: src/renderer/components/settings/keybindings/KeyCaptureInput.tsx
+#: src/renderer/components/settings/tabs/answer-agent-rows.tsx
 msgid "Checking..."
 msgstr "Checking..."
 
@@ -1169,6 +1173,7 @@ msgstr "Dev triggers"
 msgid "Developer"
 msgstr "Developer"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/tabs/DeveloperTab.tsx
 msgid "Diagnostics"
 msgstr "Diagnostics"
@@ -1394,16 +1399,16 @@ msgid "For a failed automation, its trigger and, for a pasted message, fixed cod
 msgstr "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "For a failed git step, fixed codes for which git command failed, what git refused and the reason the system gave (never git's own text)"
-msgstr "For a failed git step, fixed codes for which git command failed, what git refused and the reason the system gave (never git's own text)"
+msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
+msgstr "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "For a pull request read whose output could not be read, a fixed code for its shape and a size range (never the output)"
-msgstr "For a pull request read whose output could not be read, a fixed code for its shape and a size range (never the output)"
+msgid "For a pull request read whose output could not be read, a fixed code for its shape, a size range, what asked for it and a range for how long it ran (never the output)"
+msgstr "For a pull request read whose output could not be read, a fixed code for its shape, a size range, what asked for it and a range for how long it ran (never the output)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a task folder that could not be removed, whether the app had just stopped a process there and whether what held it was the app's own (never which program)"
@@ -1414,8 +1419,12 @@ msgid "For an agent that failed to start on an SSH host, whether a dropped conne
 msgstr "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "For an agent that failed to start, where its hooks found Node.js and a fixed code for a program the shell could not find (never its name)"
-msgstr "For an agent that failed to start, where its hooks found Node.js and a fixed code for a program the shell could not find (never its name)"
+msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
+msgstr "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For an agent that failed to start, where its hooks found Node.js, the file type of its command, and a fixed code for a program the shell could not start (never its name)"
+msgstr "For an agent that failed to start, where its hooks found Node.js, the file type of its command, and a fixed code for a program the shell could not start (never its name)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For an agent that failed to start, whether the computer was online and could look up names (never which network)"
@@ -1424,6 +1433,10 @@ msgstr "For an agent that failed to start, whether the computer was online and c
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For an agent whose start failed or ran late, whether its CLI trusted Kangentic's hooks"
 msgstr "For an agent whose start failed or ran late, whether its CLI trusted Kangentic's hooks"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For an agent whose start failed or ran late, whether Kangentic marked its folder trusted for its CLI (never which folder)"
+msgstr "For an agent whose start failed or ran late, whether Kangentic marked its folder trusted for its CLI (never which folder)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For dictation that did not finish in time, the engine and model type, a range for how long the hold lasted, and how the dictation process answered (never what was said)"
@@ -2739,6 +2752,7 @@ msgstr "Serves screenshots, input, DOM and state queries to the devtools MCP too
 msgid "Session API cost"
 msgstr "Session API cost"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/tabs/BehaviorTab.tsx
 msgid "Sessions"
@@ -3043,6 +3057,7 @@ msgstr "Task titles, descriptions, or any user-generated content"
 msgid "Task's agent"
 msgstr "Task's agent"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/tabs/KnowledgeGraphTab.tsx
 msgid "Tasks"
 msgstr "Tasks"
@@ -3531,6 +3546,10 @@ msgstr "When an agent finishes its turn, has a question, or needs your approval"
 msgid "When an agent session ends unexpectedly. Desktop alerts on error exits only; toasts cover clean exits too."
 msgstr "When an agent session ends unexpectedly. Desktop alerts on error exits only; toasts cover clean exits too."
 
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "When an artifact or its picture does not draw, or a copied claude.ai page is laid out in a new way, a fixed reason (never the artifact or its link)"
+msgstr "When an artifact or its picture does not draw, or a copied claude.ai page is laid out in a new way, a fixed reason (never the artifact or its link)"
+
 #: src/renderer/components/settings/settings-registry.ts
 msgid "When every task in a workflow reaches Done"
 msgstr "When every task in a workflow reaches Done"
@@ -3655,6 +3674,7 @@ msgstr "Workflow complete"
 msgid "Workflow stalled"
 msgstr "Workflow stalled"
 
+#: src/renderer/components/settings/mcp-tool-manifest.ts
 #: src/renderer/components/settings/settings-tabs.ts
 msgid "Workflows"
 msgstr "Workflows"

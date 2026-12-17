@@ -474,6 +474,11 @@ msgstr "前回の PR 更新時点で、チェックまたはビルドが失敗�
 msgid "A new update to Kangentic is available"
 msgstr "Kangentic の新しいアップデートがあります"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "新しいウィンドウは、このタスクへの未保存の編集が反映されない状態で開きます。"
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "クリック"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "閉じる"
@@ -1038,6 +1043,11 @@ msgstr "レイアウトを保存できませんでした"
 msgid "Couldn't save the task"
 msgstr "タスクを保存できませんでした"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "ファイルをホストに送信できませんでした"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "エージェントへのタスクの説明を入力..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "デザインエージェント"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "メイン プロセスが変更されました"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "最初のコミットを作成すると、タスクごとに専用のワークツリーが使われます。"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "最大化"
@@ -1490,7 +1501,7 @@ msgstr "マイクへのアクセスが拒否されました。OS の設定で許
 msgid "Middle Click"
 msgstr "中クリック"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "最小化"
@@ -1982,6 +1993,11 @@ msgstr "保存"
 msgid "Save changes before closing?"
 msgstr "閉じる前に変更を保存しますか?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "先に変更を保存しますか?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "アカウントを切り替えました"
 msgid "Switching account"
 msgstr "アカウントを切り替えています"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "タスク"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "エージェントは引き続きこのアカウントを拒否してい
 #, fuzzy
 msgid "The automation did not start."
 msgstr "オートメーションは開始されませんでした。"
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "接続がまだ確立されていません。"
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "以下のアクティブなエージェントセッションは停止さ
 msgid "This action cannot be undone."
 msgstr "この操作は元に戻せません。"
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "このホストは別の Kangentic インストール ({ownerName}) が使用中です。"
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "このプロジェクトは Kangentic に存在しません。"
 msgid "This task is no longer available."
 msgstr "このタスクは利用できなくなりました。"
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "このタスクはボード上に存在しません"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

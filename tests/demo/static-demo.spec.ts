@@ -575,9 +575,12 @@ const SCENE_MARKERS: Record<string, (page: Page) => Promise<void>> = {
     expect(new Set(sessionPills).size).toBe(DEMO_COMPLETED_TASK_REPORT.conversations.length);
     // The Runs Total adds back to the row's cost.
     await expect(page.locator('[data-testid="completed-runs-total"]')).toContainText(formatCost(rowSummary.costUsd));
-    // The ledger card, never the derived report's fallback card.
-    await expect(page.locator('[data-testid="completed-model-row"]')).toHaveCount(DEMO_COMPLETED_TASK_REPORT.models?.length ?? 0);
-    await expect(page.locator('[data-testid="completed-models-fallback"]')).toHaveCount(0);
+    // The Agents card reads the seeded ledger, never the derived report's session totals.
+    const agents = page.locator('[data-testid="completed-agents"]');
+    await expect(agents.locator('[data-testid="completed-agent-row"]')).toHaveCount(DEMO_COMPLETED_TASK_REPORT.agents.length);
+    await expect(agents).not.toContainText('From session totals');
+    // Its Total is the strip's Cost.
+    await expect(agents.locator('[data-testid="completed-agents-total"]')).toContainText(formatCost(rowSummary.costUsd));
     // A condition met and a condition not met, in the order they were asked.
     const outcomes = await page.locator('[data-testid="completed-call-outcome"]').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome')));
     expect(outcomes).toEqual(['ran', 'skipped']);
@@ -3213,6 +3216,55 @@ for (const { scene, cycles } of CHOREOGRAPHED_SCENES) {
   });
 }
 
+// A browser keeps one localStorage per origin, so a frame opens on what the last frame of the site
+// stored. artifacts-canvas clicks Select and waits for it to light, and a frame that started with
+// Select stored turned it off instead and posted kangentic-demo-error, every other boot on
+// kangentic.com. demo/boot.js clears the renderer's `kng-` keys at boot. Each Artifacts scene that
+// picks a canvas tool is booted here as a still, which plays its pose and stores the tool it left
+// lit, and then again under loop=1 in the same page, which has to play a whole cycle. A scene that
+// stores nothing already plays its cycle in the choreography loop above.
+const TOOL_STORING_SCENES = CHOREOGRAPHED_SCENES.filter((entry) => entry.scene.name.startsWith('artifacts-')
+  && JSON.stringify(entry.scene.choreography).includes('artifact-tool-select'));
+
+test('the registry carries an Artifacts scene that stores a tool and boots twice in one browser', () => {
+  // Vacuity guard: without one, nothing below runs.
+  expect(TOOL_STORING_SCENES.length).toBeGreaterThan(0);
+});
+
+for (const { scene } of TOOL_STORING_SCENES) {
+  test(`view=${scene.name} boots twice in a row in one browser`, async ({ page }) => {
+    test.setTimeout(firstCycleTimeoutMs(scene) + 45_000);
+    const getUnexpectedErrors = collectUnexpectedErrors(page);
+    await setChoreographyRate(page, CHOREOGRAPHY_TEST_RATE);
+    await gotoScene(page, { view: scene.name, embed: '1' });
+    await expect.poll(() => page.evaluate(() => window.localStorage.getItem('kng-artifact-tool')), {
+      message: 'the still played its pose and left Select stored',
+    }).toBe('select');
+    await gotoScene(page, { view: scene.name, embed: '1', loop: '1' });
+    const root = page.locator('html');
+    await expect(root).toHaveAttribute('data-demo-choreography', 'playing', { timeout: 15_000 });
+    await expect(root).toHaveAttribute('data-demo-cycles', '1', { timeout: firstCycleTimeoutMs(scene) });
+    await expect(root).not.toHaveAttribute('data-demo-choreography', 'stopped');
+    expect(getUnexpectedErrors()).toEqual([]);
+  });
+}
+
+// The build emits each version's still and keys it `id:version` (demo/vite.config.mts,
+// planArtifactStills). A miss is quiet: the mock answers null and the card keeps its icon, so the
+// scene still plays with a clean console.
+test('view=artifacts-timeline draws each version\'s own still on its Timeline card', async ({ page }) => {
+  await gotoScene(page, { view: 'artifacts-timeline', embed: '1', still: '1' });
+  const pictures = () => page.getByTestId('artifact-timeline-card').evaluateAll((cards) => cards.map((card) => {
+    const image = card.querySelector('img');
+    return {
+      version: card.getAttribute('data-version'),
+      drawn: image !== null && image.complete && image.naturalWidth > 0,
+      still: image === null ? null : (/-v(\d+)-[0-9a-f]{8}\.jpg$/.exec(new URL(image.src).pathname)?.[1] ?? image.src),
+    };
+  }));
+  await expect.poll(pictures, { timeout: 15_000 }).toEqual(['1', '2', '3'].map((version) => ({ version, drawn: true, still: version })));
+});
+
 type HostScrollProof = 'a scroll in the frame' | 'the canvas focused';
 
 /** What a cycle did inside a frame hosted half on screen, counted by an init script in the frame. */
@@ -5007,9 +5059,9 @@ test('a new Command Terminal boots the project default agent from the recorded b
   const getUnexpectedErrors = collectUnexpectedErrors(page);
   const getRecordingRequests = recordingRequests(page);
   await gotoScene(page, { view: 'board' });
-  // The toggle reattaches the project's existing Command Terminal (its own recording); "New
+  // Opening the panel reattaches the project's existing Command Terminal (its own recording); "Add
   // terminal" is what spawns another, and that one boots the project's default agent.
-  await page.locator('[data-testid="quick-session-button"]').click();
+  await page.locator('[data-testid="board-command-terminal"]').click();
   await expect(page.locator('[data-testid="command-terminal-new"]')).toBeVisible();
   const streamed = firstStreamedSession(page, 20_000);
   await page.locator('[data-testid="command-terminal-new"]').click();
@@ -5137,7 +5189,8 @@ test('Stop on a Command Terminal ends its recorded boot: no chunk reaches it onc
     ];
   });
   await gotoScene(page, { view: 'board' });
-  // spring-petclinic has no Command Terminal yet, so opening the layer boots one alone.
+  // spring-petclinic has no Command Terminal yet, so the panel opens empty and New conversation
+  // boots one alone.
   await page.locator('[data-testid="sidebar-project-list"]').getByText('spring-pet', { exact: false }).first().click();
   // Chunks are counted at the moment killTransient resolves, in the page: that is after the seed
   // has ended the replay and taken the row, so a chunk between the click and then is legitimate,
@@ -5153,7 +5206,8 @@ test('Stop on a Command Terminal ends its recorded boot: no chunk reaches it onc
     });
     tap.arm();
   });
-  await page.locator('[data-testid="quick-session-button"]').click();
+  await page.locator('[data-testid="board-command-terminal"]').click();
+  await page.locator('[data-testid="command-terminal-start-new"]').click();
   const readTap = () => page.evaluate(() => {
     const { chunks, stopped, killedAt } = (window as unknown as { __stopTap: StopTap }).__stopTap;
     return { chunks: { ...chunks }, stopped, killedAt: { ...killedAt } };
@@ -5162,7 +5216,7 @@ test('Stop on a Command Terminal ends its recorded boot: no chunk reaches it onc
   const stopped = (await readTap()).stopped;
   if (!stopped) throw new Error('the tap never stopped a terminal');
   expect(stopped.rowExisted, 'the Monitor knew the terminal before it was stopped').toBe(true);
-  // A fresh spawn. Had the project switch not landed before the toggle click, the layer would reattach
+  // A fresh spawn. Had the project switch not landed before the panel opened, it would reattach
   // the sample install's own terminal, whose repaints the unmount guard silences and which proves nothing.
   expect(DEMO_SESSIONS.map((session) => session.id), 'a new session, not a seeded one reattached').not.toContain(stopped.sessionId);
   await expect.poll(async () => (await readTap()).killedAt[stopped.sessionId], { message: 'killTransient resolved' }).toBeGreaterThan(0);
@@ -5187,10 +5241,11 @@ test('a Command Terminal that tiles beside a new one repaints from the boot reco
   const maximizedPlace = { x: 0.18, y: 0.15, w: 0.64, h: 0.7, maximized: true };
   const maximizedPanel = { config: { commandTerminalPanelByShape: { one: maximizedPlace, two: maximizedPlace } } };
   await gotoScene(page, { view: 'board', state: encodeState(maximizedPanel) });
-  // spring-petclinic has no Command Terminal yet, so opening the layer boots one alone, at the
+  // spring-petclinic has no Command Terminal yet, so New conversation boots one alone, at the
   // single-window width.
   await page.locator('[data-testid="sidebar-project-list"]').getByText('spring-pet', { exact: false }).first().click();
-  await page.locator('[data-testid="quick-session-button"]').click();
+  await page.locator('[data-testid="board-command-terminal"]').click();
+  await page.locator('[data-testid="command-terminal-start-new"]').click();
   await expect(page.locator('[data-testid="command-terminal-new"]')).toBeVisible();
   const transientIds = () => page.evaluate(async () => {
     const api = (window as unknown as DemoElectronWindow).electronAPI;

@@ -1,10 +1,10 @@
 import { create, type StateCreator } from 'zustand';
 import { refreshPinnedStore } from './hmr-store-pin';
 import { reportRendererFailure } from '../utils/renderer-failure';
-import { latestVersion } from '../../shared/artifacts/local-artifacts';
+import { latestVersion, linkKey } from '../../shared/artifacts/local-artifacts';
 import type { ViewerVersionRef } from '../../shared/artifacts/artifact-viewer-protocol';
 import type { ArtifactNotesDraft } from '../components/artifacts/view/artifact-notes-model';
-import type { ArtifactImportFileInput, ArtifactPublishEndedEvent, ArtifactSendInput, ArtifactSendResult, LocalArtifact, LocalArtifactsChangedEvent } from '../../shared/types';
+import type { ArtifactBuildEndedEvent, ArtifactImportFileInput, ArtifactPublishEndedEvent, ArtifactSendInput, ArtifactSendResult, LocalArtifact, LocalArtifactsChangedEvent } from '../../shared/types';
 
 /**
  * One task's local artifacts (#1370), as main last listed them. Keyed by
@@ -45,9 +45,16 @@ interface LocalArtifactsStore {
   /**
    * An agent working on what the view sent, per task: the session that took
    * it and the artifact it is about. Set when a send reaches a running agent,
-   * ended at that session's turn end (`endBuilding`).
+   * ended when main says the turn that read it ended (`applyBuildEnded`), or
+   * when its session is gone (`endBuilding`).
    */
   building: Record<string, ArtifactBuilding>;
+  /**
+   * The last end per task that matched no build, kept for a send still waiting on its reply. The
+   * reply comes after the paste's proof it submitted, and a short turn can end before that, so its
+   * end can arrive first (`send`).
+   */
+  buildEndsAhead: Record<string, ArtifactBuildEndedEvent>;
   /**
    * The sends on their way per artifact, by `artifactSendKey`. Kept here, so
    * they outlive the view: a send can wait on an agent that is still starting,
@@ -67,16 +74,27 @@ interface LocalArtifactsStore {
   /** Send notes or an Edit. Rejects to its caller, which shows why. */
   send: (projectId: string, taskId: string, input: ArtifactSendInput) => Promise<ArtifactSendResult>;
   endBuilding: (projectId: string, taskId: string) => void;
+  /** The turn that read a send ended. Ends the build only if it is still that send's. */
+  applyBuildEnded: (event: ArtifactBuildEndedEvent) => void;
   /**
    * Bring a dropped file in. A file on disk gets an import id, so a copy to a
    * remote project's host reports its progress in `imports` and can be canceled.
-   * A canceled one rejects with `ArtifactImportCanceled`.
+   * A canceled one rejects with `ArtifactImportCanceled`. The artifact is in this store's list
+   * once it answers.
    */
   importFile: (projectId: string, taskId: string, input: ArtifactImportFileInput) => Promise<LocalArtifact>;
   /** A dropped file copying now, per task. Kept here, so the bar and its Cancel outlive the view. */
   imports: Record<string, ArtifactImport>;
   cancelImport: (projectId: string, taskId: string) => Promise<void>;
-  snapshotOriginal: (projectId: string, taskId: string, url: string) => Promise<LocalArtifact>;
+  /** What each link opened in this run came to, by `artifactLinkCopyKey`. Kept here, so a copy outlives the view that asked. */
+  linkCopies: Record<string, ArtifactLinkCopyState>;
+  /**
+   * Copy a link, unless it is copying already, and answer how that ended (null for the caller
+   * that joined). Several links copy at once. It only records what it came to: what is on screen
+   * is the view's to decide, so a copy that ends late moves nothing (#1470). `showsLive` says
+   * whether the live page may show when the link can't be opened.
+   */
+  copyLink: (projectId: string, taskId: string, url: string, showsLive: boolean) => Promise<ArtifactLinkCopyState | null>;
   /**
    * Copy a link's Original again (#1370 [41]), while it has no version yet.
    * One retake per artifact at a time: asks while one runs make one more run
@@ -131,6 +149,16 @@ export interface ArtifactImport {
   canceled: boolean;
 }
 
+/**
+ * A link's copy, from the click on. `showsLive`: a link that can't be opened shows its live page.
+ * False for the copy taken as a page that moved is left, so leaving it never brings it back.
+ */
+export type ArtifactLinkCopyState =
+  | { status: 'copying'; showsLive: boolean }
+  | { status: 'saved'; artifactId: string }
+  | { status: 'unopened'; showsLive: boolean }
+  | { status: 'failed'; error: unknown };
+
 /** An import the person canceled: its caller shows nothing, since they asked for it. */
 export class ArtifactImportCanceled extends Error {
   constructor() {
@@ -148,6 +176,11 @@ export function artifactSendKey(projectId: string, taskId: string, artifactId: s
   return `${localArtifactsKey(projectId, taskId)}:${artifactId}`;
 }
 
+/** Where the store keeps a link's copy. Two spellings of one address are one link, as in main. */
+export function artifactLinkCopyKey(projectId: string, taskId: string, url: string): string {
+  return `${localArtifactsKey(projectId, taskId)}:${linkKey(url)}`;
+}
+
 /** Where the store keeps an artifact's card picture, or one version's. */
 export function artifactStillKey(projectId: string, artifact: Pick<LocalArtifact, 'id' | 'taskId'>, version?: ViewerVersionRef): string {
   const card = `${localArtifactsKey(projectId, artifact.taskId)}:${artifact.id}`;
@@ -161,6 +194,14 @@ function shownSave(artifact: LocalArtifact, asked?: ViewerVersionRef): string {
     ? artifact.original?.savedAt
     : artifact.versions.find((version) => version.number === shown)?.savedAt;
   return `${shown}:${savedAt ?? ''}`;
+}
+
+/** A record without one key, or the same record when it has none. */
+function withoutKey<Value>(record: Record<string, Value>, key: string): Record<string, Value> {
+  if (!(key in record)) return record;
+  const left = { ...record };
+  delete left[key];
+  return left;
 }
 
 /** The store without one Publish, unless a later one of that artifact replaced it. */
@@ -184,6 +225,21 @@ function withTaskPublishing(publishing: Record<string, number>, taskKey: string,
 /** Newest change first, so the overview leads with what an agent touched last. */
 function newestFirst(artifacts: LocalArtifact[]): LocalArtifact[] {
   return [...artifacts].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+}
+
+/**
+ * The lists with an artifact main just answered with, so a view can open it before the list that
+ * follows the save answers. Any list asked for earlier is dropped (`requestNumbers`), since it
+ * could be read before the save and would take the artifact away again.
+ */
+function withArtifact(state: LocalArtifactsStore, key: string, artifact: LocalArtifact): Partial<LocalArtifactsStore> {
+  const held = state.byKey[key];
+  if (!held?.artifacts) return {};
+  const others = held.artifacts.filter((entry) => entry.id !== artifact.id);
+  return {
+    requestNumbers: { ...state.requestNumbers, [key]: (state.requestNumbers[key] ?? 0) + 1 },
+    byKey: { ...state.byKey, [key]: { ...held, artifacts: newestFirst([...others, artifact]) } },
+  };
 }
 
 const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, get) => ({
@@ -265,7 +321,8 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
 
   newCanvas: async (projectId, taskId) => {
     const artifact = await window.electronAPI.localArtifacts.newCanvas(taskId, projectId);
-    await get().fetchTask(projectId, taskId);
+    set((state) => withArtifact(state, localArtifactsKey(projectId, taskId), artifact));
+    get().applyChanged({ projectId, taskId, artifactId: artifact.id, version: null });
     return artifact;
   },
 
@@ -285,6 +342,8 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
   },
 
   building: {},
+
+  buildEndsAhead: {},
 
   sends: {},
 
@@ -306,10 +365,18 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
     const key = localArtifactsKey(projectId, taskId);
     const artifact = get().byKey[key]?.artifacts?.find((entry) => entry.id === input.artifactId) ?? null;
     const latestAtSend = artifact ? latestVersion(artifact) : null;
+    set((state) => ({ buildEndsAhead: withoutKey(state.buildEndsAhead, key) }));
     const result = await window.electronAPI.localArtifacts.send(taskId, input, projectId);
     if (result.outcome === 'sent' && result.sessionId) {
       const sessionId = result.sessionId;
       set((state) => ({ building: { ...state.building, [key]: { sessionId, artifactId: input.artifactId, latestAtSend, startedAt: Date.now() } } }));
+      const endAhead = get().buildEndsAhead[key];
+      if (endAhead && endAhead.sessionId === sessionId && endAhead.artifactId === input.artifactId) {
+        set((state) => ({ buildEndsAhead: withoutKey(state.buildEndsAhead, key) }));
+        // The turn that read it already ended. The build still shows for a render first: the view
+        // says "ended without saving a version" only when a build it drew goes away.
+        setTimeout(() => get().applyBuildEnded(endAhead), 0);
+      }
     }
     return result;
   },
@@ -324,11 +391,30 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
     });
   },
 
+  applyBuildEnded: (event) => {
+    const key = localArtifactsKey(event.projectId, event.taskId);
+    set((state) => {
+      const current = state.building[key];
+      // No build yet: the send's reply may still be on its way, so its end waits for it.
+      if (!current) return { buildEndsAhead: { ...state.buildEndsAhead, [key]: event } };
+      // A later send to another artifact or agent is building now, and this end is not its.
+      if (current.sessionId !== event.sessionId || current.artifactId !== event.artifactId) return state;
+      const building = { ...state.building };
+      delete building[key];
+      return { building };
+    });
+  },
+
   imports: {},
 
   importFile: async (projectId, taskId, input) => {
-    if (!('sourcePath' in input)) return window.electronAPI.localArtifacts.importFile(taskId, input, projectId);
     const key = localArtifactsKey(projectId, taskId);
+    const keep = (artifact: LocalArtifact): LocalArtifact => {
+      set((state) => withArtifact(state, key, artifact));
+      get().applyChanged({ projectId, taskId, artifactId: artifact.id, version: null });
+      return artifact;
+    };
+    if (!('sourcePath' in input)) return keep(await window.electronAPI.localArtifacts.importFile(taskId, input, projectId));
     const importId = crypto.randomUUID();
     const setImport = (update: (current: ArtifactImport) => ArtifactImport) => set((state) => {
       const current = state.imports[key];
@@ -342,7 +428,7 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
       setImport((current) => ({ ...current, sentBytes: progress.sentBytes, totalBytes: progress.totalBytes }));
     });
     try {
-      return await window.electronAPI.localArtifacts.importFile(taskId, { ...input, importId }, projectId);
+      return keep(await window.electronAPI.localArtifacts.importFile(taskId, { ...input, importId }, projectId));
     } catch (error) {
       if (get().imports[key]?.importId === importId && get().imports[key]?.canceled) throw new ArtifactImportCanceled();
       throw error;
@@ -365,7 +451,40 @@ const localArtifactsStoreInitializer: StateCreator<LocalArtifactsStore> = (set, 
     await window.electronAPI.localArtifacts.cancelImport(running.importId, projectId);
   },
 
-  snapshotOriginal: async (projectId, taskId, url) => window.electronAPI.localArtifacts.snapshotOriginal(taskId, url, projectId),
+  linkCopies: {},
+
+  copyLink: async (projectId, taskId, url, showsLive) => {
+    const copyKey = artifactLinkCopyKey(projectId, taskId, url);
+    const running = get().linkCopies[copyKey];
+    if (running?.status === 'copying') {
+      // Opened again while it copies, perhaps as its live page was left: it may show live again.
+      if (showsLive && !running.showsLive) set((state) => ({ linkCopies: { ...state.linkCopies, [copyKey]: { status: 'copying', showsLive: true } } }));
+      return null;
+    }
+    set((state) => ({ linkCopies: { ...state.linkCopies, [copyKey]: { status: 'copying', showsLive } } }));
+    let ended: ArtifactLinkCopyState;
+    let saved: LocalArtifact | null = null;
+    try {
+      const copy = await window.electronAPI.localArtifacts.snapshotOriginal(taskId, url, projectId);
+      if (copy.outcome === 'saved') {
+        saved = copy.artifact;
+        ended = { status: 'saved', artifactId: copy.artifact.id };
+      } else {
+        const asked = get().linkCopies[copyKey];
+        ended = { status: 'unopened', showsLive: asked?.status === 'copying' ? asked.showsLive : showsLive };
+      }
+    } catch (error) {
+      // report-ok: main's IPC wrap reports a handler's rejection; the view or a toast says why it failed
+      ended = { status: 'failed', error };
+    }
+    // One write: the view opens the artifact the moment both the copy and its place in the list are in.
+    set((state) => ({
+      ...(saved ? withArtifact(state, localArtifactsKey(projectId, taskId), saved) : {}),
+      linkCopies: { ...state.linkCopies, [copyKey]: ended },
+    }));
+    if (saved) get().applyChanged({ projectId, taskId, artifactId: saved.id, version: null });
+    return ended;
+  },
 
   retaking: {},
   retakeAgain: {},

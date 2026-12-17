@@ -6,6 +6,7 @@ import type { TurnEndedPayload } from '../pty/session-manager';
 import { MOVE_MESSAGE_MAX_CHARS } from '../agent/commands/move-message-limit';
 import { getProjectDb } from '../db/database';
 import { createChokepointReporter } from '../analytics/handled-report';
+import { withOneGuide } from '../artifacts/design-guide-block';
 import { SentSessionMessageRepository, type HeldSessionMessage } from '../db/repositories/sent-session-message-repository';
 import { interpolateTaskTemplate } from '../agent/shared';
 import { promptTemplateVarsForTask } from '../board-prompts/prompt-template';
@@ -27,8 +28,10 @@ import { isExpiredRecapSession } from '../automations/turn-end/recap-turns';
  * Producers, all through `holdTaskMessage`: `kangentic_send_session_message`
  * to a task with no live agent, a Move to column message into a column that
  * runs none, the phone's chat (the mobile bridge's `send-user-message`) to a
- * task session that is not writable, a paused one above all, a setup script that
- * failed in the background, a project's Stop script saying what it stopped
+ * task session that is not writable, a paused one above all, or whose agent has
+ * not shown it started (as do a saved prompt, a Changes comment and a pull
+ * request's problems, through `taskSendTarget`), a setup script that failed in
+ * the background, a project's Stop script saying what it stopped
  * (`src/main/stop-script/parked-stop.ts`), and an exit row's message on a move
  * that restarts the agent, held once its session is suspended so the resume
  * carries it (`src/main/ipc/helpers/exit-message-carry.ts`).
@@ -47,14 +50,40 @@ import { isExpiredRecapSession } from '../automations/turn-end/recap-turns';
  * owed column message settles the held rows that message already carries
  * (`rideHeldCarriedByReplay`), so they are not pasted after it. The resume a
  * task's opening makes claims none and waits for the agent to end a turn
- * (`deferHeldUntilTurnEnd`), so opening a task never spends a turn on them. A turn end held by background shells counts.
- * The agent's Stop landed and it sits at its prompt. A drain can be hours and
- * many turns away.
+ * (`deferHeldUntilTurnEnd`), so opening a task never spends a turn on them,
+ * unless a person sends a message to it meanwhile (`sentToSession`). A turn
+ * end held by background shells counts. The agent's Stop landed and it sits at
+ * its prompt. A drain can be hours and many turns away.
  *
  * Clearing: a move to Done or To Do (`clearHeldMessages`, in the move's commit
  * block), and a delete, Backlog demote or move to another project, which take
  * the task's log rows with the task (`TaskRepository.delete`).
  */
+
+/**
+ * Who hears that a paste of held messages went into an agent's input (its Enter
+ * went in), with the held rows it carried. The Artifacts view's answer tracker
+ * reads it: notes held for an agent still starting reach the agent here, not when
+ * they were sent (#1482).
+ */
+type HeldPasteEnteredListener = (sessionId: string, rowIds: readonly string[]) => void;
+const heldPasteEnteredListeners = new Set<HeldPasteEnteredListener>();
+
+export function onHeldPasteEntered(listener: HeldPasteEnteredListener): () => void {
+  heldPasteEnteredListeners.add(listener);
+  return () => heldPasteEnteredListeners.delete(listener);
+}
+
+function heldPasteEntered(sessionId: string, rowIds: readonly string[]): void {
+  for (const listener of heldPasteEnteredListeners) {
+    try {
+      listener(sessionId, rowIds);
+    } catch (error) {
+      // A listener's failure must not fail the paste, whose Enter already went in.
+      heldMessagesReporter.report(error, { tags: { stage: 'held_paste_entered_listener' } });
+    }
+  }
+}
 
 /** What a hold answers its producer. */
 export type HoldOutcome =
@@ -86,6 +115,14 @@ export interface HoldTaskMessageInput {
    * it, so a person's own `{{` text always arrives as written.
    */
   template?: boolean;
+  /**
+   * The session a person sent this to, when it is queued or its agent has not
+   * shown it started. That session gets the message once it can take it, even
+   * one that holds its task's messages back (`deferHeldUntilTurnEnd`, an
+   * expired conversation's recap), and older held messages go with it: the
+   * person asked for a turn now. Never set for a message nobody is waiting on.
+   */
+  sentToSession?: string;
 }
 
 /**
@@ -130,21 +167,31 @@ export function holdTaskMessage(context: IpcContext, input: HoldTaskMessageInput
     caller_project_id: input.callerProjectId ?? null,
   });
   console.log(`[held-messages] Held a message for task ${task.id.slice(0, 8)} (#${task.display_id})`);
-  // An agent that went live while this was being decided would never start
-  // again to collect it, so it is handed over now.
-  flushHeldIfLive(context, input.projectId, task.id);
+  handOverHeldMessages(context, { projectId: input.projectId, taskId: task.id, sentToSession: input.sentToSession });
   return { status: 'held', displayId: task.display_id, rowId: row.id };
+}
+
+/**
+ * Hand a task's held messages to its agent when one is live: an agent that went
+ * live while a hold was being decided would never start again to collect it.
+ * `sentToSession` is the hold's own (`HoldTaskMessageInput`). A sender that
+ * finds the same message already held calls this instead of holding a second copy.
+ */
+export function handOverHeldMessages(context: IpcContext, input: Pick<HoldTaskMessageInput, 'projectId' | 'taskId' | 'sentToSession'>): void {
+  if (input.sentToSession !== undefined) wokenByPerson.add(input.sentToSession);
+  flushHeldIfLive(context, input.projectId, input.taskId);
 }
 
 /**
  * Several held messages as ONE message: oldest first, numbered, a blank line
  * between. A single one goes as written, with no number. No heading and no
  * sender line: a message goes in verbatim, because an attribution prefix made
- * the receiving agent read it as an injection and refuse it.
+ * the receiving agent read it as an injection and refuse it. Notes from the
+ * Artifacts view share one copy of the design guide each was held with.
  */
 export function formatHeldMessages(messages: readonly string[]): string {
   if (messages.length === 1) return messages[0];
-  return messages.map((message, index) => `${index + 1}. ${message}`).join('\n\n');
+  return withOneGuide(messages).map((message, index) => `${index + 1}. ${message}`).join('\n\n');
 }
 
 export interface OpeningMessage {
@@ -210,6 +257,9 @@ const launchRides = new Map<string, HeldClaim>();
 /** Sessions holding their task's messages until the agent ends a turn. */
 const deferredToTurnEnd = new Set<string>();
 
+/** Sessions a person sent a message to before their agent started, so what is held goes to them (`sentToSession`). */
+const wokenByPerson = new Set<string>();
+
 /**
  * Whether a held message is on its way to this session's agent: claimed for a delivery in flight, riding its
  * launch, or waiting for its turn to end. Something that stops the agent on its own (`program-update.ts`)
@@ -218,6 +268,14 @@ const deferredToTurnEnd = new Set<string>();
 export function hasHeldDeliveryPending(sessionId: string, taskId: string | null): boolean {
   if (pendingRides.has(sessionId) || launchRides.has(sessionId) || deferredToTurnEnd.has(sessionId)) return true;
   return taskId !== null && (claimedRowIds.get(taskId)?.size ?? 0) > 0;
+}
+
+/**
+ * Whether a delivery already took this held row and has not settled it: an opening message or a
+ * paste is carrying it. The row still reads `held` until then.
+ */
+export function isHeldRowClaimed(taskId: string, rowId: string): boolean {
+  return claimedRowIds.get(taskId)?.has(rowId) ?? false;
 }
 
 /** How long the flush waits after a session first runs, for a recap mark to land. */
@@ -455,6 +513,7 @@ export function pasteHeldAfterTurn(context: IpcContext, claim: HeldClaim, sessio
     sessionId,
     message: claim.text,
     onOutcome: (report) => settleClaimFromReport(claim, report, { flushOnRelease: true }),
+    onEntered: () => heldPasteEntered(sessionId, claim.ids),
     source: 'held-message',
   });
 }
@@ -533,6 +592,7 @@ export function clearHeldMessages(projectId: string, taskId: string): void {
  * first). Does nothing for a session that opened on an expired conversation's
  * recap: the messages wait for the next start, as the column's do. Nor for one
  * a task's opening resumed, until its agent ends a turn (`deferHeldUntilTurnEnd`).
+ * Neither applies once a person sent a message to the session (`sentToSession`).
  *
  * `acceptHeld` lets the paste land on a turn held only by the background work
  * its agent left (`SessionManager.isTurnHeldByBackgroundWork`). Only the release
@@ -553,10 +613,12 @@ export function flushHeldIfLive(
   try {
     const session = context.sessionManager.findLiveSessionByTaskId(taskId);
     if (!session || session.transient || !context.sessionManager.isWritable(session.id)) return;
-    if (isExpiredRecapSession(session.id)) return;
-    if (deferredToTurnEnd.has(session.id)) return;
+    const holdsMessagesBack = isExpiredRecapSession(session.id) || deferredToTurnEnd.has(session.id);
+    if (holdsMessagesBack && !wokenByPerson.has(session.id)) return;
     const claim = claimHeldMessages(context, projectId, taskId);
     if (!claim) return;
+    // Spent on this hand-over: a message held later, that nobody sent here, waits as before.
+    wokenByPerson.delete(session.id);
     taken = claim;
     console.log(`[held-messages] Handing ${claim.ids.length} held message(s) to the live agent of task ${taskId.slice(0, 8)}`);
     pasteAgentMessageInBackground(context, {
@@ -564,6 +626,7 @@ export function flushHeldIfLive(
       sessionId: session.id,
       message: claim.text,
       onOutcome: (report) => settleClaimFromReport(claim, report, { flushOnRelease: false }),
+      onEntered: () => heldPasteEntered(session.id, claim.ids),
       acceptHeld: options.acceptHeld,
       source: 'held-message',
     });
@@ -614,6 +677,7 @@ export function registerHeldMessageFlush(context: IpcContext): () => void {
     if (session.status !== 'running') {
       if (session.status !== 'queued') {
         deferredToTurnEnd.delete(sessionId);
+        wokenByPerson.delete(sessionId);
         releaseRide(sessionId, true);
         settleLaunchRide(context, sessionId);
       }
@@ -633,6 +697,7 @@ export function registerHeldMessageFlush(context: IpcContext): () => void {
   const onSessionGone = (sessionId: string): void => {
     seenRunning.delete(sessionId);
     deferredToTurnEnd.delete(sessionId);
+    wokenByPerson.delete(sessionId);
     releaseRide(sessionId, true);
     settleLaunchRide(context, sessionId);
   };
@@ -685,4 +750,5 @@ export function resetHeldMessagesForTests(): void {
   pendingRides.clear();
   launchRides.clear();
   deferredToTurnEnd.clear();
+  wokenByPerson.clear();
 }

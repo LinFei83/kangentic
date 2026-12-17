@@ -11,6 +11,7 @@ import { runProjectMigrations } from '../../src/main/db/migrations/project-schem
 import type { InjectionReport } from '../../src/main/transition-engine/terminal-submit-scheduler';
 import type { HeldClaim } from '../../src/main/held-messages/held-messages';
 import { MOVE_MESSAGE_MAX_CHARS } from '../../src/main/agent/commands/move-message-limit';
+import { designGuideBlock } from '../../src/main/artifacts/design-guide-block';
 
 let database: Database.Database;
 
@@ -41,8 +42,12 @@ const {
   deliverOpeningRemainder,
   flushHeldIfLive,
   formatHeldMessages,
+  handOverHeldMessages,
   hasHeldDeliveryPending,
   holdTaskMessage,
+  isHeldRowClaimed,
+  onHeldPasteEntered,
+  pasteHeldAfterTurn,
   registerHeldMessageFlush,
   resetHeldMessagesForTests,
   rideHeldCarriedByReplay,
@@ -144,6 +149,24 @@ describe('formatting the opening message', () => {
   it('numbers several, oldest first, with a blank line between', () => {
     expect(formatHeldMessages(['Two findings need a decision.\n- The retry cap is 5.', 'Lower the cap to 3.']))
       .toBe('1. Two findings need a decision.\n- The retry cap is 5.\n\n2. Lower the cap to 3.');
+  });
+
+  it('gives several artifact notes one design guide, the newest, ahead of the first of them', () => {
+    const note = (guide: string, text: string) => `<artifact>\n${designGuideBlock(guide)}\n${text}\n</artifact>`;
+    const both = `1. ${note('One decision per board.', 'Make it blue.')}\n\n2. <artifact>\nMake it wider.\n</artifact>`;
+    expect(formatHeldMessages([note('One decision per board.', 'Make it blue.'), note('One decision per board.', 'Make it wider.')])).toBe(both);
+    // Edited in Settings between the two: the agent gets only the guide that holds now.
+    expect(formatHeldMessages([note('An older guide.', 'Make it blue.'), note('One decision per board.', 'Make it wider.')])).toBe(both);
+    expect(formatHeldMessages([note('One decision per board.', 'Make it blue.')])).toBe(note('One decision per board.', 'Make it blue.'));
+    // The newest message ends with its guide, so its block has no line end. The older note keeps its own
+    // line end after the moved block, and the newest keeps the line end that stood before its block.
+    const guideLast = `<artifact>\nMake it wider.\n${designGuideBlock('One decision per board.')}`;
+    const moved = formatHeldMessages([note('An older guide.', 'Make it blue.'), guideLast]);
+    expect(moved).toBe(`1. ${note('One decision per board.', 'Make it blue.')}\n\n2. <artifact>\nMake it wider.\n`);
+    expect(moved).toContain('</design_guide>\nMake it blue.');
+    expect(moved.match(/<design_guide>/g)).toHaveLength(1);
+    // A guide that ends the first message stays its end, with no line added after it.
+    expect(formatHeldMessages([guideLast, note('One decision per board.', 'Make it blue.')]).startsWith(`1. ${guideLast}\n\n2. `)).toBe(true);
   });
 
   it('puts the held messages after the column\'s message, a blank line between', () => {
@@ -867,6 +890,125 @@ describe('the session listeners of registerHeldMessageFlush', () => {
     });
   });
 
+  // A phone message sent while the agent boots is held, and the phone is told it
+  // was delivered. The session it was sent to has to get it, even one that keeps
+  // other held messages waiting (DESKTOP-7P).
+  describe('a message a person sent to a session that has not started yet (sentToSession)', () => {
+    function sendTo(context: ReturnType<typeof makeContext>['context'], sentToSession?: string): void {
+      holdTaskMessage(context, { projectId: PROJECT_ID, taskId: TASK_ID, message: 'second', ...(sentToSession ? { sentToSession } : {}) });
+    }
+
+    it('goes to a session the task\'s opening resumed without waiting for a turn to end', () => {
+      const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+      deferHeldUntilTurnEnd('session-next');
+
+      sendTo(context, 'session-next');
+
+      // What was already held goes along, oldest first.
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+      expect(mockPaste).toHaveBeenCalledWith(context, expect.objectContaining({ sessionId: 'session-next', message: '1. first\n\n2. second' }));
+    });
+
+    it('opens the session for that one hand-over: a later message nobody sent to it waits again', () => {
+      const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+      deferHeldUntilTurnEnd('session-next');
+      sendTo(context, 'session-next');
+      mockPaste.mockClear();
+
+      holdTaskMessage(context, { projectId: PROJECT_ID, taskId: TASK_ID, message: 'a note for later' });
+      expect(mockPaste).not.toHaveBeenCalled();
+
+      sendTo(context, 'session-next');
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for the turn end when nobody sent it to the session', () => {
+      const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+      deferHeldUntilTurnEnd('session-next');
+
+      sendTo(context);
+
+      expect(mockPaste).not.toHaveBeenCalled();
+      expect(statuses()).toEqual(['held', 'held']);
+    });
+
+    it('goes to a session that opened on an expired conversation\'s recap', () => {
+      const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+      markRecapSession('session-next');
+
+      sendTo(context, 'session-next');
+
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+    });
+
+    it('goes to a queued session the task\'s opening resumed once it runs', () => {
+      const { context, sessionManager, setLive } = makeContext({ id: 'session-next', status: 'queued', writable: false });
+      deferHeldUntilTurnEnd('session-next');
+      const unsubscribe = registerHeldMessageFlush(context);
+
+      sendTo(context, 'session-next');
+      expect(mockPaste).not.toHaveBeenCalled();
+
+      setLive({ id: 'session-next', status: 'running', writable: true });
+      sessionManager.emit('session-changed', 'session-next', sessionChange());
+      vi.advanceTimersByTime(1_000);
+
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+      unsubscribe();
+    });
+
+    it('keeps the person\'s mark while the session reads queued, so the promotion still delivers', () => {
+      const { context, sessionManager, setLive } = makeContext({ id: 'session-next', status: 'queued', writable: false });
+      deferHeldUntilTurnEnd('session-next');
+      const unsubscribe = registerHeldMessageFlush(context);
+
+      sendTo(context, 'session-next');
+      sessionManager.emit('session-changed', 'session-next', sessionChange({ status: 'queued' }));
+      expect(mockPaste).not.toHaveBeenCalled();
+
+      setLive({ id: 'session-next', status: 'running', writable: true });
+      sessionManager.emit('session-changed', 'session-next', sessionChange());
+      vi.advanceTimersByTime(1_000);
+
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+      expect(mockPaste).toHaveBeenCalledWith(context, expect.objectContaining({ sessionId: 'session-next', message: '1. first\n\n2. second' }));
+      unsubscribe();
+    });
+
+    it('hands an already-held message over only when told which session it was sent to (handOverHeldMessages)', () => {
+      const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+      deferHeldUntilTurnEnd('session-next');
+
+      handOverHeldMessages(context, { projectId: PROJECT_ID, taskId: TASK_ID });
+      expect(mockPaste).not.toHaveBeenCalled();
+      expect(statuses()).toEqual(['held']);
+
+      handOverHeldMessages(context, { projectId: PROJECT_ID, taskId: TASK_ID, sentToSession: 'session-next' });
+      expect(mockPaste).toHaveBeenCalledTimes(1);
+      expect(mockPaste).toHaveBeenCalledWith(context, expect.objectContaining({ sessionId: 'session-next', message: 'first' }));
+    });
+
+    it.each([
+      ['it exits', 'exit', ['session-next']],
+      ['it is removed', 'session-removed', ['session-next']],
+      ['it is suspended', 'session-changed', ['session-next', sessionChange({ status: 'suspended' })]],
+    ])('is forgotten with the session when %s', (_label, eventName, eventArguments) => {
+      const { context, sessionManager, setLive } = makeContext({ id: 'session-next', status: 'queued', writable: false });
+      const unsubscribe = registerHeldMessageFlush(context);
+      sendTo(context, 'session-next');
+
+      sessionManager.emit(eventName, ...eventArguments);
+      // The same id, opened again with nothing sent to it.
+      setLive({ id: 'session-next', status: 'running', writable: true });
+      deferHeldUntilTurnEnd('session-next');
+      flushHeldIfLive(context, PROJECT_ID, TASK_ID);
+
+      expect(mockPaste).not.toHaveBeenCalled();
+      expect(statuses()).toEqual(['held', 'held']);
+      unsubscribe();
+    });
+  });
+
   it.each([
     ['a transient session', { transient: true }],
     ['a session with no task', { taskId: undefined }],
@@ -1199,5 +1341,132 @@ describe('hasHeldDeliveryPending (what the host program update waits on)', () =>
 
     resetHeldMessagesForTests();
     expect(hasHeldDeliveryPending('session-next', null)).toBe(false);
+  });
+});
+
+describe('isHeldRowClaimed', () => {
+  beforeEach(() => {
+    seedTask();
+    seedSession('session-next');
+  });
+
+  function heldRowId(): string {
+    return new SentSessionMessageRepository(database).listHeldForTask(TASK_ID)[0].id;
+  }
+
+  it('is true while a claim holds the row, and false once it commits', () => {
+    holdTaskMessage(makeContext().context, { projectId: PROJECT_ID, taskId: TASK_ID, message: 'first' });
+    const rowId = heldRowId();
+    expect(isHeldRowClaimed(TASK_ID, rowId)).toBe(false);
+
+    const claim = claimHeldMessages(makeContext().context, PROJECT_ID, TASK_ID);
+    if (!claim) throw new Error('nothing claimed');
+    expect(isHeldRowClaimed(TASK_ID, rowId)).toBe(true);
+    expect(isHeldRowClaimed('another-task', rowId)).toBe(false);
+
+    claim.commit('session-next');
+    expect(isHeldRowClaimed(TASK_ID, rowId)).toBe(false);
+  });
+
+  it('is false again once the claim is released', () => {
+    holdTaskMessage(makeContext().context, { projectId: PROJECT_ID, taskId: TASK_ID, message: 'first' });
+    const rowId = heldRowId();
+    const claim = claimHeldMessages(makeContext().context, PROJECT_ID, TASK_ID);
+    if (!claim) throw new Error('nothing claimed');
+    expect(isHeldRowClaimed(TASK_ID, rowId)).toBe(true);
+
+    claim.release();
+    expect(isHeldRowClaimed(TASK_ID, rowId)).toBe(false);
+  });
+});
+
+describe('onHeldPasteEntered', () => {
+  beforeEach(() => {
+    seedTask();
+    seedSession('session-next');
+    holdTaskMessage(makeContext().context, { projectId: PROJECT_ID, taskId: TASK_ID, message: 'first' });
+  });
+
+  /** The `onEntered` the paste site handed to the delivery. */
+  function capturedOnEntered(): () => void {
+    const options = mockPaste.mock.calls[0][1] as { onEntered?: () => void };
+    if (!options.onEntered) throw new Error('the paste site passed no onEntered');
+    return options.onEntered;
+  }
+
+  it('tells a listener the session and the claimed row ids when pasteHeldAfterTurn\'s Enter went in', () => {
+    const { context } = makeContext({ id: 'session-next', status: 'running', writable: true });
+    const claim = claimHeldMessages(context, PROJECT_ID, TASK_ID);
+    if (!claim) throw new Error('nothing claimed');
+    const listener = vi.fn();
+    const unsubscribe = onHeldPasteEntered(listener);
+    try {
+      pasteHeldAfterTurn(context, claim, 'session-next');
+      expect(listener).not.toHaveBeenCalled();
+
+      capturedOnEntered()();
+
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledWith('session-next', claim.ids);
+      expect(claim.ids).toHaveLength(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('tells a listener the live session and the claimed row ids when flushHeldIfLive pastes', () => {
+    const { context } = makeContext({ id: 'session-live', status: 'running', writable: true });
+    const listener = vi.fn();
+    const unsubscribe = onHeldPasteEntered(listener);
+    try {
+      flushHeldIfLive(context, PROJECT_ID, TASK_ID);
+      const rowId = new SentSessionMessageRepository(database).listHeldForTask(TASK_ID)[0].id;
+      expect(listener).not.toHaveBeenCalled();
+
+      capturedOnEntered()();
+
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledWith('session-live', [rowId]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('keeps calling the later listeners when one throws, and reports the throw', () => {
+    const { context } = makeContext({ id: 'session-live', status: 'running', writable: true });
+    const throwing = vi.fn(() => { throw new Error('listener failed'); });
+    const later = vi.fn();
+    const unsubscribeThrowing = onHeldPasteEntered(throwing);
+    const unsubscribeLater = onHeldPasteEntered(later);
+    try {
+      flushHeldIfLive(context, PROJECT_ID, TASK_ID);
+      expect(() => capturedOnEntered()()).not.toThrow();
+
+      expect(throwing).toHaveBeenCalledTimes(1);
+      expect(later).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribeThrowing();
+      unsubscribeLater();
+    }
+  });
+
+  it('stops delivering to a listener once it unsubscribes', () => {
+    const { context } = makeContext({ id: 'session-live', status: 'running', writable: true });
+    const stays = vi.fn();
+    const leaves = vi.fn();
+    const unsubscribeStays = onHeldPasteEntered(stays);
+    const unsubscribeLeaves = onHeldPasteEntered(leaves);
+    try {
+      flushHeldIfLive(context, PROJECT_ID, TASK_ID);
+      unsubscribeLeaves();
+
+      capturedOnEntered()();
+
+      expect(leaves).not.toHaveBeenCalled();
+      expect(stays).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribeStays();
+      unsubscribeLeaves();
+    }
   });
 });

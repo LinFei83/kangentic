@@ -33,6 +33,8 @@ async function bindPublished(context: IpcContext, publish: BoundPublish): Promis
   const artifact = await publish.store.setPublished(publish.taskId, publish.artifactId, {
     url: publish.url,
     version: publish.version,
+    form: publish.form,
+    files: publish.files,
     ...(publish.accountId ? { accountId: publish.accountId } : {}),
     publishedAt: new Date().toISOString(),
   });
@@ -97,6 +99,8 @@ export function registerArtifactPublishing(context: IpcContext): void {
   context.sessionManager.on('artifact-publish-no-link', (sessionId: string) => publisher.onPublishWithoutLink(sessionId));
   // A Design agent's session is transient, so its turn ends on the transient event, never 'turn-ended'.
   context.sessionManager.on('transient-turn-ended', (payload: TransientTurnEndedPayload) => publisher.onTurnEnded(payload.sessionId, payload.turnStartedAt));
-  context.sessionManager.on('exit', (sessionId: string) => publisher.onSessionGone(sessionId));
+  context.sessionManager.on('exit', (sessionId: string) => publisher.onSessionGone(sessionId, context.sessionManager.agentDiedUnasked(sessionId)));
+  // `endDesignAgentSession` removes the row before its exit lands, so a removal is an end of ours and
+  // never a failure. A sweep, a quit and a lost host keep the row, so the `exit` above judges those.
   context.sessionManager.on('session-removed', (sessionId: string) => publisher.onSessionGone(sessionId));
 }

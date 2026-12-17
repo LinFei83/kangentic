@@ -172,6 +172,18 @@ pop-outs, and do not conflate the two layers.
   carries a `filePath` segment), it must declare a main-side `maxInstances` cap instead of
   relying on singleton-per-key behavior; the cap lives in `PopOutWindowManager.open()` because a
   pop-out renderer never receives `popOut:changed` and cannot count its siblings.
+- **The `task-detail` window is a whole task, so its header is the window's title bar.** Its
+  `SurfaceDescriptor` sets `ownsTitleBar`, so `PopOutWindowFrame` draws no header, and
+  `TaskDetailHeader` is the drag region and draws `PopOutWindowControls` in place of its own maximize
+  and close. `requestClose` routes the frame's Escape through the task window's own close, which asks
+  about unsaved edits. Its button sits in the task's own header, just before Maximize, in every
+  view and on the edit form (`open-task-pop-out.ts`), and never in a window that is already one.
+  Main closes the other host without asking once the new window claims the task, so the button
+  asks about unsaved edits itself, before the open. The params carry what the saved view cannot:
+  `artifactsView` when the Artifacts view is on screen, with its artifact, version and place.
+  Without it the window opens on the saved view. The main window saves the task's view before
+  the open (`flushDetailViewSave`), saves nothing for it while `isTaskPoppedOut`, and reads it
+  back on the close push (`pop-out-changed.ts`). Two windows saving one task's view would overwrite each other.
 - **Task-scoped surfaces resolve their own data from `params`** (`{ taskId, projectId }`), never
   from ambient ` currentProject`/`currentTask` state - a pop-out window is a separate renderer
   process with its own stores.

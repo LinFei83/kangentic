@@ -2308,6 +2308,14 @@ export function runProjectMigrations(db: Database.Database): void {
     db.exec('ALTER TABLE sessions ADD COLUMN queued_at TEXT DEFAULT NULL');
   }
 
+  // Migration: when a resume's CLI said its conversation does not exist while
+  // the recorded transcript was confirmed missing (Sentry DESKTOP-7D). The next
+  // resume starts fresh with a recap instead of running the same command. NULL
+  // on every existing row, which resumes as before.
+  if (!sessionTurnColumns.has('conversation_missing_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN conversation_missing_at TEXT DEFAULT NULL');
+  }
+
   stripLegacyTextMatchNot(db);
 
   createIssueLinksTable(db);
@@ -2332,6 +2340,14 @@ export function runProjectMigrations(db: Database.Database): void {
   const sentMessageColumns = new Set((db.pragma('table_info(session_messages_sent)') as Array<{ name: string }>).map((column) => column.name));
   if (!sentMessageColumns.has('template')) {
     db.exec('ALTER TABLE session_messages_sent ADD COLUMN template INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Migration: which of the task's agents a message was for (#1449). A task's
+  // Design agent has no `sessions` row, so a message sent to it is keyed on the
+  // task with no session, and this column is what tells it from a message held
+  // for the task's own agent. 'task' on every row that predates it.
+  if (!sentMessageColumns.has('agent')) {
+    db.exec("ALTER TABLE session_messages_sent ADD COLUMN agent TEXT NOT NULL DEFAULT 'task'");
   }
 }
 
@@ -2742,6 +2758,83 @@ function migrateWorkflows(db: Database.Database): void {
       sent_at TEXT NOT NULL
     )
   `);
+
+  // What each Design agent session spent (#1449), one row per session, keyed by
+  // its PTY session id. A Design agent has no `sessions` row, so nothing else
+  // records its cost. Its own table rather than usage_history, whose every
+  // aggregate reads as the task's session usage: nothing reads these rows into
+  // a total yet. The cost and duration are the CLI's own running readings for
+  // the conversation, as reported, so a reader takes the highest per
+  // conversation. No foreign key to tasks: spend outlives a deleted task.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS design_agent_usage (
+      session_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      conversation_id TEXT,
+      agent TEXT,
+      model_id TEXT,
+      model_display_name TEXT,
+      effort TEXT,
+      session_started_at TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      cumulative_cost_usd REAL NOT NULL,
+      cumulative_duration_ms INTEGER,
+      context_input_tokens INTEGER NOT NULL,
+      context_output_tokens INTEGER NOT NULL,
+      tool_call_count INTEGER NOT NULL,
+      compaction_count INTEGER NOT NULL
+    )
+  `);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_design_agent_usage_task ON design_agent_usage(task_id, session_started_at)');
+
+  backfillDesignAgentLedger(db);
+}
+
+/**
+ * Puts the Design agent sessions captured before #1453 into `usage_history`,
+ * which every Usage figure reads. The capture writes both tables from then on
+ * (`captureDesignAgentUsage`), keyed by the same PTY session id, so a session
+ * already in the ledger is left alone and the pass is idempotent. A session
+ * with no conversation stays out, as the capture keeps it out: with no lineage
+ * it would book the whole conversation again. Then every Design agent
+ * conversation is measured again, so each leg holds only its own share of the
+ * running cost. The session type is the agent's, which this row never stored:
+ * null, as a `usage_history` row whose session is gone has.
+ *
+ * It runs on every open, not once: a capture whose ledger write failed after
+ * its `design_agent_usage` write is repaired at the next open. Do not gate it
+ * behind a `schema_meta` flag. With nothing missing it is one small SELECT.
+ */
+function backfillDesignAgentLedger(db: Database.Database): void {
+  writeTransaction(db, () => {
+    const missing = db.prepare(`
+      SELECT session_id FROM design_agent_usage d
+       WHERE d.conversation_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM usage_history h WHERE h.session_record_id = d.session_id)
+    `).all() as Array<{ session_id: string }>;
+    if (missing.length === 0) return;
+    const insertLeg = db.prepare(`
+      INSERT INTO usage_history
+        (id, session_record_id, recorded_at, session_started_at, session_type,
+         conversation_id, cumulative_cost_usd, cumulative_duration_ms,
+         total_cost_usd, total_input_tokens, total_output_tokens,
+         total_duration_ms, tool_call_count, model_id, model_display_name,
+         compaction_count, agent, effort)
+      SELECT ?, d.session_id, d.recorded_at, d.session_started_at, NULL,
+             d.conversation_id, d.cumulative_cost_usd, d.cumulative_duration_ms,
+             d.cumulative_cost_usd, d.context_input_tokens, d.context_output_tokens,
+             d.cumulative_duration_ms, d.tool_call_count, d.model_id, d.model_display_name,
+             d.compaction_count, d.agent, d.effort
+        FROM design_agent_usage d
+       WHERE d.session_id = ?
+    `);
+    for (const row of missing) insertLeg.run(uuidv4(), row.session_id);
+    db.exec(`
+      UPDATE usage_history
+         SET ${LINEAGE_DELTA_SET_SQL}
+       WHERE conversation_id IN (SELECT conversation_id FROM design_agent_usage WHERE conversation_id IS NOT NULL)
+    `);
+  })();
 }
 
 /**

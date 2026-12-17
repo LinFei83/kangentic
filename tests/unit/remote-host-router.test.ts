@@ -25,7 +25,7 @@ const connection: RemoteHostConnection = { sshPath: 'ssh', args: ['host-a'], rem
 
 interface Rig {
   router: HostRouter;
-  core: RoutedCore & { handleCommand: ReturnType<typeof vi.fn>; handleRequest: ReturnType<typeof vi.fn>; attachRendererPort: ReturnType<typeof vi.fn> };
+  core: RoutedCore & { handleCommand: ReturnType<typeof vi.fn>; handleRequest: ReturnType<typeof vi.fn>; attachRendererPort: ReturnType<typeof vi.fn>; noteRemoteActivity: ReturnType<typeof vi.fn>; noteRemoteSessionEnded: ReturnType<typeof vi.fn> };
   helperRig: HelperRig;
   /** The daemon the next dial reaches; a test points it at a new one to model the host restarting. */
   target: { current: HelperRig };
@@ -39,6 +39,8 @@ function makeRig(helperRig: HelperRig = makeHelperRig(2, { homeDirectory: proces
     handleCommand: vi.fn(),
     handleRequest: vi.fn(async () => 'core-answer'),
     attachRendererPort: vi.fn(),
+    noteRemoteActivity: vi.fn(),
+    noteRemoteSessionEnded: vi.fn(),
     liveChildCount: 0,
   };
   const events: PtyHostEvent[] = [];
@@ -154,6 +156,78 @@ describe('commands after a spawn', () => {
   });
 });
 
+// The pty host carries an SSH agent's terminal, so its App Nap hold must follow that agent too.
+// Otherwise macOS may nap the host in the background while the agent works (Sentry DESKTOP-43).
+describe('the local core\'s App Nap hold for an agent on a host', () => {
+  async function workingRemoteAgent(): Promise<Rig> {
+    const rig = makeRig();
+    await addHost(rig);
+    const spawning = rig.router.handleRequest('spawn', fullSpawn('remote-1', 11, 'host-a'));
+    await settle();
+    await spawning;
+    rig.router.handleCommand({ type: 'setActivity', sessionId: 'remote-1', activity: 'thinking' });
+    return rig;
+  }
+
+  it('hears a remote session\'s activity, and a local session\'s only as the command itself', async () => {
+    const rig = await workingRemoteAgent();
+    expect(rig.core.noteRemoteActivity).toHaveBeenCalledWith('remote-1', 'thinking');
+    expect(rig.core.handleCommand).not.toHaveBeenCalled();
+
+    rig.core.noteRemoteActivity.mockClear();
+    rig.router.handleCommand({ type: 'setActivity', sessionId: 'local-1', activity: 'thinking' });
+    expect(rig.core.noteRemoteActivity).not.toHaveBeenCalled();
+    expect(rig.core.handleCommand).toHaveBeenCalledWith({ type: 'setActivity', sessionId: 'local-1', activity: 'thinking' });
+  });
+
+  it('hears the agent end when its PTY exits, since a crash mid-turn sends no idle', async () => {
+    const rig = await workingRemoteAgent();
+    rig.helperRig.fakes[0].exit(1);
+    await settle();
+    expect(rig.core.noteRemoteSessionEnded).toHaveBeenCalledWith('remote-1');
+  });
+
+  it('ignores a late thinking for a session whose PTY exited, though the host still gets it', async () => {
+    const rig = await workingRemoteAgent();
+    rig.helperRig.fakes[0].exit(1);
+    await settle();
+    rig.core.noteRemoteActivity.mockClear();
+    const link = rig.router.hub.linkOf('host-a');
+    if (!link) throw new Error('no link');
+    const post = vi.spyOn(link, 'post');
+    const late = { type: 'setActivity', sessionId: 'remote-1', activity: 'thinking' } as const;
+
+    expect(rig.router.hub.ownsCommand(late)).toBe(true);
+    rig.router.handleCommand(late);
+
+    expect(post).toHaveBeenCalledWith(late);
+    expect(rig.core.noteRemoteActivity).not.toHaveBeenCalled();
+  });
+
+  it('hears it end when its host is removed, after which no idle would find its way here', async () => {
+    const rig = await workingRemoteAgent();
+    await rig.router.handleRequest('remote', { op: 'removeHost', hostId: 'host-a' });
+    expect(rig.core.noteRemoteSessionEnded).toHaveBeenCalledWith('remote-1');
+  });
+
+  it('hears it end when the host came back without it', async () => {
+    const rig = await workingRemoteAgent();
+    const restarted = makeHelperRig(1, { homeDirectory: process.cwd() });
+    teardown.push(() => restarted.helper.dispose());
+    rig.target.current = restarted;
+    rig.helperRig.linkStreams[0].destroy();
+    await settle(1_000);
+    expect(rig.core.noteRemoteSessionEnded).toHaveBeenCalledWith('remote-1');
+  });
+
+  it('keeps holding through a dropped link, since the agent goes on working', async () => {
+    const rig = await workingRemoteAgent();
+    rig.helperRig.linkStreams[0].destroy();
+    await settle(1_000);
+    expect(rig.core.noteRemoteSessionEnded).not.toHaveBeenCalled();
+  });
+});
+
 describe('the remote request', () => {
   it('asks the helper on a host for what main cannot know of it', async () => {
     const rig = makeRig();
@@ -203,7 +277,7 @@ describe('forwarding a host\'s dev-server ports', () => {
     const stopped: unknown[] = [];
     const bound = new Set<number>();
     const helperRig = makeHelperRig(1, { homeDirectory: proc, baseEnv: { SHELL: '/bin/zsh' }, procDirectory: proc });
-    const core = { handleCommand: vi.fn(), handleRequest: vi.fn(), attachRendererPort: vi.fn(), liveChildCount: 0 };
+    const core = { handleCommand: vi.fn(), handleRequest: vi.fn(), attachRendererPort: vi.fn(), noteRemoteActivity: vi.fn(), noteRemoteSessionEnded: vi.fn(), liveChildCount: 0 };
     const router = new HostRouter({
       core: core as unknown as RoutedCore,
       emit: () => undefined,

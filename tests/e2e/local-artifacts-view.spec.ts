@@ -22,7 +22,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { ElectronApplication, Page } from '@playwright/test';
 import { test, expect } from './shared-app';
-import { createTask, getSwimlaneIds, getTaskIdByTitle, moveTaskIpc, waitForTaskScrollback } from './helpers';
+import { createTask, getSwimlaneIds, getTaskIdByTitle, moveTaskIpc } from './helpers';
 import { ARTIFACT_VIEWER_PARTITION } from '../../src/shared/artifacts/artifact-viewer-protocol';
 import type { Session } from '../../src/shared/types';
 
@@ -77,14 +77,20 @@ interface DrawnBoard {
   frameHeight: number;
 }
 
-/** The canvas's one board as the viewer's guest draws it, or null while it is not up. */
+/**
+ * The canvas's one board as the viewer's guest draws it, or null while it is not up. It reads the
+ * board the viewer has mounted, never the version before it that the viewer keeps drawn
+ * (`data-leaving`) until the next one has loaded, which a first-URL match could return.
+ */
 async function drawnBoard(electronApp: ElectronApplication): Promise<DrawnBoard | null> {
   return electronApp.evaluate(async ({ webContents, session }, { partition, boardFile }) => {
     const viewerSession = session.fromPartition(partition);
     const guest = webContents.getAllWebContents().find((contents) => contents.getType() === 'webview' && contents.session === viewerSession);
     if (!guest) return null;
     try {
-      const frame = guest.mainFrame.framesInSubtree.find((candidate) => candidate.url.endsWith(`/${boardFile}`));
+      const mountedUrl: string | null = await guest.mainFrame.executeJavaScript('document.querySelector(".board:not([data-leaving]) iframe")?.src ?? null');
+      if (!mountedUrl || !mountedUrl.endsWith(`/${boardFile}`)) return null;
+      const frame = guest.mainFrame.framesInSubtree.find((candidate) => candidate.url === mountedUrl);
       if (!frame) return null;
       const heading: string = await frame.executeJavaScript('document.querySelector("h1")?.textContent ?? ""');
       const height: string = await guest.mainFrame.executeJavaScript('document.querySelector(".board iframe")?.style.height ?? ""');
@@ -96,6 +102,26 @@ async function drawnBoard(electronApp: ElectronApplication): Promise<DrawnBoard 
       return null;
     }
   }, { partition: ARTIFACT_VIEWER_PARTITION, boardFile: BOARD_FILE });
+}
+
+/** What the viewer's guests hold, for a failure message: each guest's load state and every board frame with whether it is the version being left. */
+async function viewerGuestsReport(electronApp: ElectronApplication): Promise<string> {
+  return electronApp.evaluate(async ({ webContents, session }, { partition }) => {
+    const viewerSession = session.fromPartition(partition);
+    const guests = webContents.getAllWebContents().filter((contents) => contents.getType() === 'webview' && contents.session === viewerSession);
+    const reports: string[] = [];
+    for (const guest of guests) {
+      try {
+        const report: string = await guest.mainFrame.executeJavaScript(
+          'JSON.stringify({ state: document.documentElement.dataset.viewerState ?? null, boards: [...document.querySelectorAll(".board iframe")].map((frame) => ({ src: frame.src, leaving: frame.closest(".board")?.hasAttribute("data-leaving") ?? false })) })',
+        );
+        reports.push(report);
+      } catch (error) {
+        reports.push(`unreadable: ${String(error)}`);
+      }
+    }
+    return `${guests.length} guest(s): ${reports.join(' | ')}`;
+  }, { partition: ARTIFACT_VIEWER_PARTITION });
 }
 
 test.describe('Local artifacts', () => {
@@ -138,7 +164,8 @@ test.describe('Local artifacts', () => {
       }, { timeout: 15_000, intervals: [100, 250, 500] }).toEqual({ version: 'v1', heading: 'First draft', grown: true });
       await expect(dialog.locator('[data-testid="artifact-viewer-failure"]')).toHaveCount(0);
 
-      // A note sent from the view reaches the task's own agent through its PTY, which echoes it.
+      // A note sent from the view is held for the task's own agent. The mock never reports a start,
+      // so it never takes the note, and the held-messages tests own its delivery once an agent runs.
       const note = `Make the header blue ${runId}`;
       const field = dialog.locator('[data-testid="artifact-notes-input"]');
       await field.fill(note);
@@ -149,19 +176,26 @@ test.describe('Local artifacts', () => {
       // The field clears at the press. Main has taken the send once it kept the note for the next version.
       const recordPath = path.join(tmpDir, '.kangentic', 'artifacts', taskId, saved?.[1] ?? '', 'artifact.json');
       await expect.poll(() => fs.readFileSync(recordPath, 'utf8'), { timeout: 15_000 }).toContain(note);
-      // The mock agent may still be starting. ConPTY does not echo pasted text into scrollback
-      // (as browser-send-roundtrip.spec.ts notes).
-      if (process.platform !== 'win32') await waitForTaskScrollback(page, taskId, note, 30_000);
 
-      // The agent answers with its next save, and the open view moves to v2 on the push.
+      // The agent answers with its next save. A note sent to an agent still starting asks for a new
+      // version as one pasted does, so the open view moves to v2 on the push.
       writeCanvas(sourceDir, 'Second draft');
       const second = await client.callTool({ name: 'kangentic_artifact_save', arguments: { path: sourceDir, artifactId: saved?.[1] } });
       expect(second.isError === true, JSON.stringify(second.content)).toBe(false);
-      await expect(dialog.locator('[data-testid="artifact-version-chip"]')).toContainText('v2');
-      await expect.poll(async () => {
-        const board = await drawnBoard(sharedApp.app);
-        return board && { version: board.version, heading: board.heading };
-      }, { timeout: 15_000, intervals: [100, 250, 500] }).toEqual({ version: 'v2', heading: 'Second draft' });
+      // The version chip is no evidence the canvas moved: after the note reaches a running agent it
+      // reads "v2" for the build in progress, before any v2 exists. The board the guest has mounted is.
+      try {
+        await expect.poll(async () => {
+          const board = await drawnBoard(sharedApp.app);
+          return board && { version: board.version, heading: board.heading };
+        }, { timeout: 15_000, intervals: [100, 250, 500] }).toEqual({ version: 'v2', heading: 'Second draft' });
+      } catch (error) {
+        // Name what the view held, so a stuck canvas says whether the show failed or never ran.
+        const failureStrip = await dialog.locator('[data-testid="artifact-viewer-failure"]').allTextContents();
+        const chip = await dialog.locator('[data-testid="artifact-version-chip"]').textContent();
+        throw new Error(`${error instanceof Error ? error.message : String(error)}\nchip: ${chip}\nfailure strip: ${JSON.stringify(failureStrip)}\nviewer: ${await viewerGuestsReport(sharedApp.app)}`);
+      }
+      await expect(dialog.locator('[data-testid="artifact-viewer-failure"]')).toHaveCount(0);
     } finally {
       await client?.close();
       fs.rmSync(sourceDir, { recursive: true, force: true });

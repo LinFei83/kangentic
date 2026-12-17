@@ -474,6 +474,11 @@ msgstr "Son PR yenilemesine göre bir denetim veya derleme başarısız oldu"
 msgid "A new update to Kangentic is available"
 msgstr "Kangentic için yeni bir güncelleme mevcut"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Yeni pencere, bu görevdeki kaydedilmemiş düzenlemeleriniz olmadan açılır."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Tıklama"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Kapat"
@@ -1038,6 +1043,11 @@ msgstr "Düzen kaydedilemedi"
 msgid "Couldn't save the task"
 msgstr "Görev kaydedilemedi"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "Dosya ana makineye gönderilemedi"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Görevi ajan için açıklayın..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Tasarım ajanı"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "Ana süreç değişti"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Her görevin kendi çalışma ağacı olması için ilk commit'i oluşturun."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Ekranı kapla"
@@ -1490,7 +1501,7 @@ msgstr "Mikrofon erişimi reddedildi. İşletim sistemi ayarlarınızdan etkinle
 msgid "Middle Click"
 msgstr "Orta tıklama"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Simge durumuna küçült"
@@ -1982,6 +1993,11 @@ msgstr "Kaydet"
 msgid "Save changes before closing?"
 msgstr "Kapatmadan önce değişiklikler kaydedilsin mi?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "Önce değişiklikler kaydedilsin mi?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Hesap değiştirildi"
 msgid "Switching account"
 msgstr "Hesap değiştiriliyor"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Görev"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "Ajan bu hesabı hâlâ reddediyor."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "Otomasyon başlamadı."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "Bağlantı kurulamadı."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "Şu etkin ajan oturumları durdurulacak ve yeni konumda otomatik olarak 
 msgid "This action cannot be undone."
 msgstr "Bu işlem geri alınamaz."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Bu ana bilgisayar başka bir Kangentic kurulumu tarafından kullanılıyor ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Bu proje artık Kangentic'te değil."
 msgid "This task is no longer available."
 msgstr "Bu görev artık kullanılamıyor."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Bu görev artık panoda değil"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

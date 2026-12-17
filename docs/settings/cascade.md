@@ -8,6 +8,7 @@ sources:
   - resource: src/main/config/write-failure-notice.ts
   - resource: src/main/config/paths.ts
   - resource: src/main/safe-write.ts
+  - resource: src/main/open-reads.ts
   - resource: src/shared/types.ts
     title: Swimlane
   - resource: src/shared/automations/automation-manifest.ts
@@ -25,14 +26,16 @@ Effective config = deep-merge(global defaults, user config, project overrides).
 
 Main reads the global file once (`load()`) and a project's `.kangentic/config.json` once per
 project: `getEffectiveConfig` serves a copy of the cached overrides after its first read, and
-starts at most one background re-read a second (`PROJECT_OVERRIDES_REFRESH_MS`) to pick up a
-hand edit or `ImportSourceStore`'s write to the same file. A change Kangentic saves is served at
-once. The reason is main's thread: spawns, moves and PR sweeps read the file 14 times for one task
-start and 9 times for a Done move (measured 2026-10-25), and under a disk load one synchronous read took
-176 ms. A re-read that finds the file mid-edit (not JSON) keeps the last good overrides, and one
-the disk refuses keeps them too; only a missing file drops them. `loadProjectOverrides` still
-reads the file every time, because every read-modify-write of it (the Settings panel, the import
-sources, a new project's seed) starts there.
+starts at most one background check a second (`PROJECT_OVERRIDES_REFRESH_MS`) to pick up a
+hand edit. The check is a stat, and the file is read again only when its modified time or size
+changed. A change Kangentic saves is served at once, an import source included
+(`ImportSourceStore` saves through `ConfigManager`). The reason is main's thread: spawns, moves and
+PR sweeps read the file 14 times for one task start and 9 times for a Done move (measured
+2026-10-25), and under a disk load one synchronous read took 176 ms. A re-read that finds the file
+mid-edit (not JSON) keeps the last good overrides, and one the disk refuses keeps them too; only a
+missing file drops them. `loadProjectOverrides` still reads the file every time, because every
+read-modify-write of it (the Settings panel, the import sources, a new project's seed) starts there.
+The exception is a save that is not on disk yet, which it returns instead of the older file.
 
 The config directory (`<configDir>`) is platform-specific:
 
@@ -42,36 +45,45 @@ The config directory (`<configDir>`) is platform-specific:
 
 A config write that cannot reach disk (an unwritable data directory - a relocated userData on a
 removable volume, say) never throws: `ConfigManager.save()` / `saveProjectOverrides()` route
-through `safeWriteJson` (`src/main/safe-write.ts`) and return `false` rather than raise. The two
-degrade differently. Global `save()` already updated its in-memory config before attempting the
-write, so it keeps serving the change for the rest of the session even though the write failed.
-`saveProjectOverrides()` puts only a write that landed in the cache: a failed project-override
-write leaves `.kangentic/config.json` with its previous contents and drops the cached copy, so the
-change is lost rather than merely unpersisted, and a later read serves the old value until a write
-to that project succeeds.
+through `safeWriteJson` (`src/main/safe-write.ts`) and return `false` rather than raise. Both update
+memory before they write, so a change whose write failed is served for the rest of the session. A
+project's is written again by the next save to that project and at quit
+(`flushUnwrittenProjectOverrides`, the first step of `syncShutdownCleanup`). Until it lands, the
+background check is off for that project, so the older file cannot bring the old value back, and a
+hand edit made meanwhile is overwritten.
+
+On Windows a save can also meet Kangentic's own background read of the file. Windows refuses a rename
+onto an open file, and a retry that blocks main's thread keeps that read from ever closing it (Sentry
+DESKTOP-7N). So `src/main/open-reads.ts` records the async reads of files main also writes, and
+`saveProjectOverrides()` writes once the read closes. It returns `true` at once when the write is
+queued, and `projectOverridesWritten()` resolves with whether the write landed. At quit nothing can close the read,
+so the flush writes straight onto the file, the one project settings write that is not atomic. A
+project whose `.kangentic` folder was removed while a write waited is not rebuilt, at the read's
+close or at quit.
 
 The user is told about it twice, by two mechanisms that answer different questions.
 
 The machine-level condition goes out once per failing write source via the `config:writeFailed`
 push (below), latched in `src/main/config/write-failure-notice.ts` until a later write to that
 source succeeds. A failure with no window to tell, such as a save at module load, does not use up
-the notice: the source's next failure raises it. Its message names the cause where the errno identifies one: a full disk, a
-missing permission, a read-only volume, an unavailable drive, or, on Windows, a file in use or
-read-only. The toast's title is "Change not saved to disk". An errno with no mapped cause falls back to the
-plain "It may be lost on restart." body rather than guessing. The held-file case is a rename Windows refuses with EPERM, EACCES
-or EBUSY while a file-sync client or scanner holds the target. A target with the read-only
-attribute fails with the same EPERM, so the message names both causes. `safeWriteJson` retries that
-rename twice, within 100 ms, before it gives up (Sentry DESKTOP-1Z). It never falls back to writing
-straight onto the target, because a torn `config.json` reads as no overrides at all.
+the notice: the source's next failure raises it. Its message names the cause where the errno
+identifies one: a full disk, a missing permission, a read-only volume, an unavailable drive, or, on
+Windows, a file in use or read-only. The toast's title is "Change not saved to disk". An errno with
+no mapped cause falls back to the plain "It may be lost on restart." body rather than guessing. The
+held-file case is a rename Windows refuses with EPERM, EACCES or EBUSY while a file-sync client or
+scanner holds the target. A target with the read-only attribute fails with the same EPERM, so the
+message names both causes. `safeWriteJson` retries that rename twice, within 100 ms, before it gives
+up (Sentry DESKTOP-1Z). It never falls back to writing straight onto the target, because a torn
+`config.json` reads as no overrides at all.
 
 That notice is not enough on its own, because the busiest writer of source `config` is the 500 ms
 window-bounds debounce, so it is usually spent on a window move. Every settings change afterwards
 would be silent for the rest of the session. So `config:set`, `config:setProject` and
-`config:setProjectByPath` also resolve `{ persisted }`, and the settings panel
-(`AppSettingsPanel.tsx`) raises its own "This setting did not save" toast when a write the user
-just asked for did not land. That check lives in the panel rather than the IPC handler because
-those channels also carry window layouts and model caches, neither of which
-is a user gesture. It is collapsed per setting, keyed by the leaf dot-path it writes
+`config:setProjectByPath` also resolve `{ persisted }`, once a write that waited for a read has run,
+and the settings panel (`AppSettingsPanel.tsx`) raises its own "This setting did not save" toast when
+a write the user just asked for did not land. That check lives in the panel rather than the IPC
+handler because those channels also carry window layouts and model caches, neither of which is a
+user gesture. It is collapsed per setting, keyed by the leaf dot-path it writes
 (`git.initScript`), on a 60 second cooldown. The bucket has to be the leaf rather than the
 top-level key, or a failed `git.worktreesEnabled` would silence `git.initScript` failing moments
 later, which is the silence the per-setting bucket exists to remove.
@@ -281,7 +293,7 @@ Valid values: `default`, `plan`, `acceptEdits`, `dontAsk`, `bypassPermissions`, 
 | `boardConfig:boardProfilesChanged` | Event: an agent (MCP) rewrote this project's Board Profiles |
 | `boardConfig:getShortcuts` | Get task detail dialog [shortcuts](board-config.md#shortcuts) |
 | `boardConfig:setShortcuts` | Update task detail dialog shortcuts |
-| `boardConfig:localApplied` | Event: a `kangentic.local.json` change was applied; reload the board and shortcuts |
+| `boardConfig:localApplied` | Event: a `kangentic.local.json` change, or a remote project's open-time apply, reached the board; reload the board and shortcuts |
 | `boardConfig:setDefaultBaseBranch` | Update the default base branch in `kangentic.json` |
 | `boardConfig:setStopScript` | Update a project's Stop script in `kangentic.json`, or in `kangentic.local.json` when that holds the key |
 

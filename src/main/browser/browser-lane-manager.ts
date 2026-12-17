@@ -6,7 +6,7 @@ import { ARTIFACT_VIEWER_PARTITION } from '../../shared/artifacts/artifact-viewe
 import { syncJarFromIdentity } from './jar-seeder';
 import { applyBrowserUserAgent } from './browser-user-agent';
 import { installEmbeddedBrowserSessionPolicy } from './guest-session-policy';
-import { markBrowserGuestWebContents } from '../analytics/renderer-classification';
+import { markArtifactViewerWebContents, markBrowserGuestWebContents } from '../analytics/renderer-classification';
 import { armGuest, markAgentControl } from './passkey-guard';
 import { trackGuestCrash } from './guest-crash-state';
 import { RefusalError } from '../../shared/error-reporting/refusal';
@@ -240,6 +240,12 @@ const LANE_LOAD_TIMEOUT_MS = 20_000;
  *  `kangentic_browser_open_pane` (the same failure shape LANE_LOAD_TIMEOUT_MS
  *  exists for). */
 const JAR_SEED_TIMEOUT_MS = 3_000;
+
+/**
+ * Frames per second for an artifact's picture page. It lives about a second with nobody watching,
+ * and its picture waits for frames, so a lane's 10 a second made each of those waits 100 ms.
+ */
+const STILL_FRAME_RATE = 60;
 
 /** Load a lane's first URL, bounded. Abandons rather than cancels - Electron
  *  exposes no way to cancel an in-flight `loadURL` - which is fine here because
@@ -659,15 +665,23 @@ export async function withSnapshotPage<T>(
   }
 }
 
+/** A frame's load that a newer one replaced, which is not a failure. */
+const NET_ERR_ABORTED = -3;
+
 /**
  * A one-shot offscreen page for an Artifacts card's picture (#1370): the viewer
  * page on the loopback artifact server, in the viewer's own partition. Not a
  * lane, for the reasons `withSnapshotPage` gives, and simpler than a snapshot:
  * it loads only Kangentic's page, so there is no jar to seed.
+ *
+ * `failedFrames` answers the addresses of the frames on the page that have not
+ * loaded so far, each once. A board is sandboxed, so one that frames another
+ * file of its artifact is refused by that file's `frame-ancestors`, and Electron
+ * reports it like any failed load (measured on Electron 45).
  */
 export async function withArtifactStillPage<T>(
   input: { url: string; width: number; height: number },
-  work: (guest: WebContents, resize: (width: number, height: number) => void) => Promise<T>,
+  work: (guest: WebContents, resize: (width: number, height: number) => void, failedFrames: () => string[]) => Promise<T>,
 ): Promise<T> {
   const sweepGenerationAtEntry = laneSweepGeneration;
   const window = new BrowserWindow({
@@ -687,18 +701,22 @@ export async function withArtifactStillPage<T>(
   });
   snapshotWindows.add(window);
   const guest = window.webContents;
-  markBrowserGuestWebContents(guest.id);
+  markArtifactViewerWebContents(guest.id);
   installEmbeddedBrowserSessionPolicy(guest.session);
   // An artifact's page may play sound or open a window; a picture of it does neither.
   guest.setAudioMuted(true);
   guest.setWindowOpenHandler(() => ({ action: 'deny' }));
-  guest.setFrameRate(LANE_FRAME_RATE);
+  guest.setFrameRate(STILL_FRAME_RATE);
+  const failedFrameUrls = new Set<string>();
+  guest.on('did-fail-load', (_event, errorCode, _description, url, isMainFrame) => {
+    if (!isMainFrame && errorCode !== NET_ERR_ABORTED) failedFrameUrls.add(url);
+  });
   try {
     await loadLaneUrl(guest, input.url);
     if (window.isDestroyed() || sweepGenerationAtEntry !== laneSweepGeneration) throw new RefusalError('Kangentic is closing its windows. Try again.');
     return await work(guest, (width, height) => {
       if (!window.isDestroyed()) window.setContentSize(width, height);
-    });
+    }, () => [...failedFrameUrls]);
   } finally {
     snapshotWindows.delete(window);
     if (!window.isDestroyed()) window.destroy();

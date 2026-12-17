@@ -52,9 +52,15 @@ body {
   display: none;
 }
 
-:root[data-still] .layer,
 :root[data-still] .canvas {
   background: #ffffff;
+}
+
+/* The boards around the pictured one, and its own title row. Still laid out and drawn, since a
+   Publish reads every board out of this same page. */
+:root[data-still] .board:not([data-still-board]),
+:root[data-still] .board-header {
+  opacity: 0;
 }
 
 /* The toolbar's choice: Draw draws from anywhere, Select picks and boxes with the arrow,
@@ -168,7 +174,8 @@ body {
 }
 
 /* The box keeps a transparent 1px border so the page sits where it always did; the edge
-   itself is drawn by ::after. */
+   itself is drawn by ::after. The box shows for a moment where a fast scroll outruns the page,
+   so viewer.ts gives it the color that fills the page. White is for a page with no fill. */
 .board-frame {
   position: relative;
   border: 1px solid transparent;
@@ -217,6 +224,12 @@ body {
 .board[data-leaving] {
   z-index: 1;
   pointer-events: none;
+}
+
+/* The next version, out of sight until then: its boards wait at a height nobody has measured, on
+   white, and stuck out around a shorter board. They are mounted after the ones leaving. */
+.board[data-leaving] ~ .board:not([data-leaving]) {
+  opacity: 0;
 }
 
 .board-picture {

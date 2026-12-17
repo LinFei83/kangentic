@@ -84,20 +84,24 @@
 
   // The completed task view's report, derived from a task's summary the way
   // main assembles one for a task with no column moves and no index: one run in
-  // one conversation, no route, models from the summary's own tokens. What a
+  // one conversation, no route, and an Agents card from the summary's own
+  // tokens (no ledger), with a Design row when the summary holds Design agent
+  // spend, which main counts apart from the run. What a
   // seed knows about the run beyond its summary (its agent, effort and
   // permission mode) comes from taskRunFacts.
   function buildMockTaskReport(taskId) {
     var summary = summaryCache[taskId] || null;
     var facts = taskRunFacts[taskId] || {};
     var conversations = [];
-    var modelFallback = [];
+    var agents = [];
     // The totals main computes (assembleTaskReport), here over the one run: none
     // without a summary, and no ledger or background call to total.
     // No activity intervals: a derived report has none, so the run's split and
     // the totals' Active and Waiting stay null, as main's are for such a task.
     var runsTotal = { runCount: 0, runtimeMs: null, activeMs: null, waitingMs: null, costUsd: null, toolCallCount: 0, compactionCount: 0 };
+    var agentsTotal = { inputTokens: null, outputTokens: null, cacheReadTokens: null, toolCallCount: 0, costUsd: null };
     if (summary) {
+      var designCostUsd = summary.designAgentCostUsd || 0;
       var run = {
         recordId: summary.sessionId,
         agent: facts.agent || 'claude',
@@ -106,7 +110,7 @@
         model: summary.modelDisplayName || null,
         effort: facts.effort || null,
         permissionMode: facts.permissionMode || null,
-        costUsd: summary.totalCostUsd,
+        costUsd: summary.totalCostUsd - designCostUsd,
         runtimeMs: summary.durationMs,
         activeMs: null,
         waitingMs: null,
@@ -129,11 +133,21 @@
         toolCallCount: run.toolCallCount,
         compactionCount: run.compactionCount,
       };
-      modelFallback.push({
-        model: summary.modelDisplayName || 'Unknown model',
-        inputWithCacheTokens: summary.totalInputTokens,
-        outputTokens: summary.totalOutputTokens,
+      agents.push({
+        kind: 'main', model: run.model, effort: run.effort, conversationCount: 1,
+        inputTokens: summary.totalInputTokens, outputTokens: summary.totalOutputTokens, cacheReadTokens: null,
+        toolCallCount: run.toolCallCount, costUsd: run.costUsd,
       });
+      if (designCostUsd > 0) {
+        agents.push({
+          kind: 'design', model: null, effort: null, conversationCount: 1,
+          inputTokens: null, outputTokens: null, cacheReadTokens: null, toolCallCount: 0, costUsd: designCostUsd,
+        });
+      }
+      agentsTotal = {
+        inputTokens: summary.totalInputTokens, outputTokens: summary.totalOutputTokens, cacheReadTokens: null,
+        toolCallCount: run.toolCallCount, costUsd: summary.totalCostUsd,
+      };
     }
     return {
       summary: summary,
@@ -142,12 +156,12 @@
       route: [],
       activity: null,
       conversations: conversations,
-      models: null,
-      modelFallback: modelFallback,
+      agents: agents,
+      agentTokenSource: 'sessions',
       backgroundCalls: [],
       totals: {
         runs: runsTotal,
-        models: null,
+        agents: agentsTotal,
         backgroundCalls: { durationMs: null, costUsd: null, tokens: null },
       },
       knowledge: null,
@@ -1364,7 +1378,14 @@
   // The Publish buttons the page reported through showPublishButtons, as main keeps them per window.
   var artifactPublishButtonsShown = [];
   var artifactPublishEndedListeners = [];
+  // No agent turn ends in a browser: a spec ends a send's build with
+  // __mockEndArtifactBuild({ projectId, taskId, artifactId, sessionId }), the push main sends once
+  // the turn that read the send ends (artifact-answer-turns.ts).
+  var artifactBuildEndedListeners = [];
   if (typeof window !== 'undefined') {
+    window.__mockEndArtifactBuild = function (event) {
+      artifactBuildEndedListeners.slice().forEach(function (listener) { listener(event); });
+    };
     window.__mockLiveLinkEscape = function (webContentsId) {
       liveLinkEscapeListeners.slice().forEach(function (listener) { listener(webContentsId); });
     };
@@ -2273,6 +2294,23 @@
           updated_at: now(),
         });
 
+        // Mirror main-process behavior: a move between two columns that run an agent
+        // puts the task's Artifacts view away (closeArtifactsView). The mock folds no
+        // Board Profile over a column, so the columns' own settings decide.
+        var runsAgent = function (laneId) {
+          var lane = swimlanes.find(function (candidate) { return candidate.id === laneId; });
+          return !!lane && lane.auto_spawn === true && lane.role !== 'todo' && lane.role !== 'done';
+        };
+        if (oldSwimlaneId !== newSwimlaneId && runsAgent(oldSwimlaneId) && runsAgent(newSwimlaneId)) {
+          var savedView = tasks[idx].detail_view_state ? JSON.parse(tasks[idx].detail_view_state) : null;
+          if (savedView && savedView.artifactsOpen) {
+            delete savedView.artifactsOpen;
+            tasks[idx].detail_view_state = JSON.stringify(savedView);
+          }
+          var closed = { projectId: projectId || currentProjectId, taskId: input.taskId, artifactId: null, version: null, closes: true };
+          localArtifactListeners.slice().forEach(function (listener) { listener(closed); });
+        }
+
         // Mirror main-process behavior: moving into a lane with role 'done'
         // archives the task. See src/main/ipc/handlers/task-move.ts L236.
         // NOTE: after a Done move, tasks.list() will NOT return this task and
@@ -3091,12 +3129,13 @@
       },
       // No agent runs in a browser, so a send is held for the next one, as main does with none running.
       // Each send is logged on window.__mockArtifactSends, so a spec reads what main would get.
+      // window.__mockArtifactSendResult answers in place of that, as main does with an agent running.
       send: async function (taskId, input, _projectId) {
         if (!window.__mockArtifactSends) window.__mockArtifactSends = [];
         window.__mockArtifactSends.push({ taskId: taskId, input: JSON.parse(JSON.stringify(input)) });
         // window.__mockArtifactSendGate, a promise, holds the send the way an agent still starting does. One that rejects fails it.
         if (window.__mockArtifactSendGate) await window.__mockArtifactSendGate;
-        return { outcome: 'held', sessionId: null };
+        return window.__mockArtifactSendResult || { outcome: 'held', sessionId: null };
       },
       // Nothing starts in a browser. Each call is logged, so a spec reads when the view asks.
       warmAgent: async function (taskId, _projectId) {
@@ -3149,6 +3188,12 @@
           artifactPublishEndedListeners = artifactPublishEndedListeners.filter(function (listener) { return listener !== callback; });
         };
       },
+      onBuildEnded: function (callback) {
+        artifactBuildEndedListeners.push(callback);
+        return function () {
+          artifactBuildEndedListeners = artifactBuildEndedListeners.filter(function (listener) { return listener !== callback; });
+        };
+      },
       importFile: async function (taskId, input, projectId) {
         var fileName = input && typeof input.fileName === 'string' ? input.fileName : 'file';
         var lower = fileName.toLowerCase();
@@ -3190,17 +3235,35 @@
           artifactImportProgressListeners = artifactImportProgressListeners.filter(function (listener) { return listener !== callback; });
         };
       },
+      // No page loads in a browser, so a link copies at once unless a spec says otherwise in
+      // window.__mockLinkCopies[href]: { gate: a promise that holds it, failure: a string it fails
+      // with, unopened: true for a page this person can't open }. It is read once the gate opens.
+      // Each ask is logged on window.__mockSnapshotOriginalCalls.
       snapshotOriginal: async function (taskId, url, projectId) {
         var parsed;
         try { parsed = new URL(url); } catch (_error) { throw new Error('That is not a web address.'); }
+        if (typeof window !== 'undefined') {
+          if (!window.__mockSnapshotOriginalCalls) window.__mockSnapshotOriginalCalls = [];
+          window.__mockSnapshotOriginalCalls.push({ taskId: taskId, url: parsed.href, projectId: projectId });
+          var planOf = function () { return (window.__mockLinkCopies || {})[parsed.href] || {}; };
+          if (planOf().gate) await planOf().gate;
+          if (planOf().failure) throw new Error(planOf().failure);
+          if (planOf().unopened) return { outcome: 'unopened' };
+        }
         var host = parsed.hostname.replace(/^www\./, '');
         var kind = /(^|\.)figma\.com$/.test(host) ? 'figma' : /(^|\.)claude\.ai$/.test(host) ? 'claude' : 'web';
         // As main does: one copy per task and link, the newest when there are several.
         var existing = localArtifactsOf(taskId)
           .filter(function (entry) { return entry.original && entry.original.url && mockLinkKey(entry.original.url) === parsed.href; })
           .sort(function (left, right) { return String(right.createdAt || '').localeCompare(String(left.createdAt || '')); })[0];
-        if (existing) return JSON.parse(JSON.stringify(existing));
-        return addMockOriginal(projectId, taskId, mockLinkNameOnTask(taskId, parsed.href) || host, { kind: kind, url: parsed.href, file: 'index.html' });
+        // A page saved in place of the link's own, by an older build, is filled in where it is.
+        if (existing && existing.original.standIn && existing.versions.length === 0) {
+          existing.original = { kind: kind, url: parsed.href, file: 'index.html', bytes: 10, savedAt: new Date().toISOString() };
+          existing.updatedAt = new Date().toISOString();
+          announceLocalArtifactChange(projectId, taskId, existing.id);
+        }
+        if (existing) return { outcome: 'saved', artifact: JSON.parse(JSON.stringify(existing)) };
+        return { outcome: 'saved', artifact: addMockOriginal(projectId, taskId, mockLinkNameOnTask(taskId, parsed.href) || host, { kind: kind, url: parsed.href, file: 'index.html' }) };
       },
       // No page loads in a browser, so a retake writes nothing; the calls are kept for a spec to read.
       retakeOriginal: async function (taskId, artifactId, projectId) {
@@ -3233,22 +3296,6 @@
       pickElement: async function () {
         if (typeof window !== 'undefined' && window.__mockArtifactPick) return JSON.parse(JSON.stringify(window.__mockArtifactPick));
         return null;
-      },
-      // A popped-out view's drawer. A spec reads what one reported, and plays
-      // another window's report with __mockTerminalsElsewhere(sessionIds).
-      holdTerminals: async function (sessionIds) {
-        if (typeof window !== 'undefined') {
-          if (!window.__mockHeldTerminals) window.__mockHeldTerminals = [];
-          window.__mockHeldTerminals.push(sessionIds.slice());
-        }
-      },
-      terminalsElsewhere: async function () { return []; },
-      onTerminalsElsewhere: function (callback) {
-        if (typeof window !== 'undefined') window.__mockTerminalsElsewhere = callback;
-        // An unmounted view stops hearing the push, as the preload's listener does.
-        return function () {
-          if (typeof window !== 'undefined' && window.__mockTerminalsElsewhere === callback) window.__mockTerminalsElsewhere = undefined;
-        };
       },
       openSettings: async function () {
         if (typeof window !== 'undefined') window.__mockArtifactsSettingsOpened = true;
@@ -3596,6 +3643,12 @@
         if (!window.__mockRevealedLinkPaths) window.__mockRevealedLinkPaths = [];
         window.__mockRevealedLinkPaths.push({ sessionId: sessionId, printedPath: printedPath });
         return (window.__mockLinkPaths || []).includes(printedPath);
+      },
+      // Every mock session runs on this computer, so nothing is copied. A spec that needs a
+      // host sets window.__mockHostFiles to a function that answers, or rejects, for a path.
+      copyFileToHost: async function (_sessionId, localPath) {
+        const answer = typeof window !== 'undefined' && window.__mockHostFiles;
+        return answer ? answer(localPath) : null;
       },
       // Suspend and resume record, in call order, the project id each was
       // stamped with to window.__mockSuspendCalls / window.__mockResumeCalls as
@@ -4122,7 +4175,11 @@
         var usedSlots = sessions
           .filter(function (existing) { return existing.transient && !existing.workflowId && existing.projectId === input.projectId && existing.status !== 'exited'; })
           .map(function (existing) { return existing.commandTerminalSlot; });
-        if (slot && usedSlots.indexOf(slot) !== -1) throw new Error('That Command Terminal slot is already in use.');
+        // As Electron delivers main's refusal: the window acts on the class name.
+        if (slot && usedSlots.indexOf(slot) !== -1) {
+          throw new Error("Error invoking remote method 'session:spawnTransient': CommandTerminalSlotTakenError: Command Terminal "
+            + slot.replace('slot-', '') + ' is already running.');
+        }
         if (!slot) {
           for (var slotNumber = 1; slotNumber <= 4 && !slot; slotNumber += 1) {
             if (usedSlots.indexOf('slot-' + slotNumber) === -1) slot = 'slot-' + slotNumber;
@@ -4620,6 +4677,16 @@
           costSeries: costSeries,
           tokenModelSeries: tokenModelSeries,
           background: { totals: backgroundTotals, byJob: backgroundByJob, byDay: backgroundDays },
+          // Design agent sessions (#1453). Unlike background, they are sessions,
+          // so their spend is already inside kpis and the breakdowns below: each
+          // entry's cost sits within 'mock-model-large' and 'claude'.
+          designAgents: {
+            totals: { costUsd: 2.4, toolCallCount: 36, inputTokens: 18000, outputTokens: 6000, sessionCount: 2 },
+            byModelEffort: [
+              { agent: 'claude', modelId: 'mock-model-large', modelDisplayName: 'Mock Large', effort: 'high', costUsd: 1.9, toolCallCount: 28, inputTokens: 14000, outputTokens: 4600, sessionCount: 1 },
+              { agent: 'claude', modelId: 'mock-model-large', modelDisplayName: 'Mock Large', effort: null, costUsd: 0.5, toolCallCount: 8, inputTokens: 4000, outputTokens: 1400, sessionCount: 1 },
+            ],
+          },
           // 'mock-model-legacy' has cost and no turn tokens, the shape of a
           // model whose sessions predate per-turn capture: it belongs in the
           // Cost view's breakdown and not in the Tokens view's.
@@ -5473,7 +5540,7 @@
             ],
             defaultPermission: 'acceptEdits',
             supportsSummarize: true,
-            // Claude's adapter names a publish tool (artifactPublishTool), so it can publish an artifact.
+            // Claude's adapter says how it publishes (artifactPublishing), so it can publish an artifact.
             publishesArtifacts: true,
             // KEEP IN SYNC with canReadTurnUserMessages: Claude reads a turn's
             // window, so a Text match on the user's message can run (#1078).
@@ -9853,6 +9920,10 @@
       saveImage: function (pngBytes) {
         window.electronAPI.clipboard.__saveImageCalls.push(pngBytes ? pngBytes.byteLength : 0);
         return Promise.resolve('/tmp/kangentic-clipboard/pasted-image-normalized.png');
+      },
+      // One transparent pixel, for any path saveImage answers with.
+      readSavedImage: function () {
+        return Promise.resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
       },
       // Call log for test assertions. Reset with window.electronAPI.clipboard.__writeTextCalls.length = 0.
       __writeTextCalls: [],

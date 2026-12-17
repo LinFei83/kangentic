@@ -3,12 +3,13 @@
  * artifact server (`/viewer/index.html?a=<token>`) inside a `<webview>`, and it
  * lays out one artifact as boards stacked top to bottom in one transformed layer
  * the user pans and zooms. A page is one board at the view's width, and only a
- * PDF Original leaves the canvas, for Chromium's own viewer.
+ * PDF leaves the canvas, for Chromium's own viewer.
  *
  * Every board is a frame with `sandbox="allow-scripts"` and no
  * `allow-same-origin`, so its scripts run in an opaque origin and cannot reach
- * this page. It posts its height (the reporter the server adds to every HTML
- * file), and a report is taken only from that board's own frame.
+ * this page. It posts its height and the color that fills it (the reporter the
+ * server adds to every HTML file), and a report is taken only from that board's
+ * own frame.
  *
  * The renderer drives the page through `webview.executeJavaScript`, calling
  * `window.__kngViewer.<command>()`, and reads what happened here through the
@@ -25,6 +26,7 @@ import {
   VIEWER_MAX_STROKES,
   VIEWER_MAX_STROKE_POINTS,
   VIEWER_PRESSED_TOOLS,
+  isViewerFit,
   isViewerPdfFile,
   isViewerTool,
   type ViewerCommands,
@@ -37,6 +39,7 @@ import {
   type ViewerMarkPlace,
   type ViewerMarkPlaces,
   type ViewerPoint,
+  type ViewerFit,
   type ViewerRect,
   type ViewerShowFailure,
   type ViewerShowResult,
@@ -53,21 +56,26 @@ import {
   KEYBOARD_ZOOM_STEP,
   NO_INSETS,
   acceptBoardHeight,
+  boardAtViewTop,
   boardTops,
   centeredTop,
   clampPan,
   clampZoom,
   columnWidth,
   fitView,
+  fitWidth,
   headerScale,
   insetsAtZoom,
   initialView,
+  openFit,
   sanitizeView,
   startingBoardHeight,
   viewBetween,
   wheelPan,
   wheelZoom,
+  yHeldOnBoard,
   zoomAt,
+  zoomFloor,
   type BoardSizing,
   type ViewState,
 } from './view-math';
@@ -88,8 +96,8 @@ interface MountedBoard {
 }
 
 const NEXT_POLL_MS = 20000;
-/** How long a loaded board may draw before a card's picture of it is taken. */
-const STILL_SETTLE_MS = 700;
+/** How long a loaded board may take to say its height before its picture is taken without it. */
+const STILL_HEIGHT_WAIT_MS = 700;
 
 const canvas = document.getElementById('canvas') as HTMLDivElement;
 const layer = document.getElementById('layer') as HTMLDivElement;
@@ -141,11 +149,16 @@ let insets: ViewerInsets = NO_INSETS;
 let stillMode = false;
 /** Which board a picture is of: the first, unless `b` names another for a copy. */
 let stillBoard = 0;
+/** Whether only that board is mounted. A Publish reads every board out of the same page, so it names none. */
+let stillAlone = false;
+/** Whether the pictured board's page has loaded, so its next height report means it can be taken. */
+let stillLoaded = false;
 
 /** The Original, faded, to the right of the boards while v1 draws itself (#1370 [33]). */
 interface BesideBoard {
   element: HTMLElement;
   frame: HTMLIFrameElement;
+  frameBox: HTMLElement;
   width: number;
   sizing: BoardSizing;
 }
@@ -157,9 +170,9 @@ let view: ViewState = { x: 0, y: 0, zoom: 1 };
 let glideFrame: number | null = null;
 /** Motion is off. The app says so; opened on its own, the browser's own preference does. */
 let reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-/** Fit view is on. A drag or a zoom turns it off. */
-let fitted = false;
-/** Boards that fit hold still where Fit view centered them, so turning it off moves nothing. A reset ends it. */
+/** The fit that is on. A drag or a zoom turns it off. */
+let fit: ViewerFit | null = null;
+/** Boards that fit hold still where a fit centered them, so turning it off moves nothing. A reset ends it. */
 let centered = false;
 /** Nobody has moved the view yet, so a version opens where `openView` puts it. */
 let opens = true;
@@ -251,10 +264,77 @@ let contentSize = { width: 0, height: 0 };
  * user moves the view.
  */
 let restoreTarget: ViewState | null = null;
+/** A board by its file, where its top was, and the y the view had then. */
+interface BoardAnchor {
+  file: string;
+  top: number;
+  y: number;
+}
+
+/**
+ * The board a place kept across a show holds on, by its file: where its top was and the y the view
+ * had then. The boards above it can be added, removed or resized in the next version, so the view
+ * follows that board, and keeps its x and y when the board is gone. Cleared whenever
+ * `restoreTarget` is (`endRestore`).
+ */
+let restoreAnchor: BoardAnchor | null = null;
+
+/** Where the canvas was before `showMarks` moved it: a kept place, plus what a put-back restores with it. */
+interface PlaceBeforeMarks extends KeptPlace {
+  opens: boolean;
+  restoreTarget: ViewState | null;
+}
+
+/**
+ * Where the canvas was before `showMarks` moved it for a picture, until `returnFromMarks` puts it
+ * back. A move of the user's own or another show drops it, so a put-back never undoes the user.
+ */
+let beforeMarks: PlaceBeforeMarks | null = null;
+
+/** Nothing is kept for the boards to grow into any more. */
+function endRestore(): void {
+  restoreTarget = null;
+  restoreAnchor = null;
+}
+
+/** The view is going somewhere new on purpose: no fit, nothing kept to grow into, no put-back. */
+function leaveKeptPlace(): void {
+  opens = false;
+  fit = null;
+  beforeMarks = null;
+  endRestore();
+}
+
+/** The board at the top of the view and where it is, to hold the place on it across a show. */
+function anchorAt(place: ViewState): BoardAnchor | null {
+  const heights = mounted.map((entry) => entry.sizing.height);
+  const tops = boardTops(heights);
+  const index = boardAtViewTop(place, tops, heights);
+  const entry = mounted[index];
+  return entry ? { file: entry.board.file, top: tops[index], y: place.y } : null;
+}
+
+/**
+ * `target` with its y moved so the anchored board stays where it was on screen. It comes back
+ * unchanged while the version before still shows, and when the anchored board is gone.
+ */
+function anchoredTarget(target: ViewState): ViewState {
+  if (!restoreAnchor || leaving.length > 0) return target;
+  const { file, top, y } = restoreAnchor;
+  const index = mounted.findIndex((entry) => entry.board.file === file);
+  if (index === -1) return target;
+  const tops = boardTops(mounted.map((entry) => entry.sizing.height));
+  return { x: target.x, y: yHeldOnBoard(y, target.zoom, top, tops[index]), zoom: target.zoom };
+}
+
+/** The least this canvas zooms to, which Fit view on a tall one sets. */
+function leastZoom(): number {
+  return zoomFloor(contentSize.width, contentSize.height, canvas.clientWidth, canvas.clientHeight, insets);
+}
 
 /** `nextView` held to where the boards reach. */
 function heldView(nextView: ViewState): ViewState {
-  const zoom = clampZoom(nextView.zoom);
+  const zoom = clampZoom(nextView.zoom, leastZoom());
   const restTop = centered ? centeredTop(contentSize.height, canvas.clientHeight, zoom, insets) : null;
   return clampPan({ x: nextView.x, y: nextView.y, zoom }, contentSize.width, contentSize.height, canvas.clientWidth, canvas.clientHeight, insetsAtZoom(insets, zoom), restTop);
 }
@@ -265,7 +345,7 @@ function sameView(first: ViewState, second: ViewState): boolean {
 
 /** The view as the renderer keeps it. */
 function shownView(): ViewState {
-  return { x: view.x, y: view.y, zoom: view.zoom, ...(fitted ? { fitted } : {}) };
+  return { x: view.x, y: view.y, zoom: view.zoom, ...(fit ? { fit } : {}) };
 }
 
 function emitView(): void {
@@ -283,8 +363,10 @@ function applyView(nextView: ViewState, origin: 'user' | 'restore' | 'placed' = 
   const placed = origin === 'placed';
   if (!placed) {
     opens = false;
-    fitted = false;
-    restoreTarget = origin === 'restore' ? { x: nextView.x, y: nextView.y, zoom: nextView.zoom } : null;
+    fit = null;
+    beforeMarks = null;
+    if (origin === 'restore') restoreTarget = { x: nextView.x, y: nextView.y, zoom: nextView.zoom };
+    else endRestore();
   }
   if (!moving && !waiting) {
     emit({ type: 'moving' });
@@ -325,62 +407,98 @@ function glideView(target: ViewState, whenThere?: () => void): void {
   glideFrame = window.requestAnimationFrame(step);
 }
 
-/** Fit view's place. A view being restored keeps its own, which only the boards' width being fitted uses. */
-function fittedView(): ViewState | null {
-  return fitView(restoreTarget ?? view, contentSize.width, contentSize.height, canvas.clientWidth, canvas.clientHeight, insets);
+/**
+ * Where `mode` puts the view. Fit width keeps the place down the canvas, or the one a view being
+ * restored asks for: what is at the middle of the view stays there, or at its top with `hold` 'top'.
+ */
+function viewFor(mode: ViewerFit, from: ViewState = restoreTarget ?? view, hold: 'middle' | 'top' = 'middle'): ViewState | null {
+  const { width, height } = shownSize();
+  return mode === 'view'
+    ? fitView(width, height, canvas.clientWidth, canvas.clientHeight, insets)
+    : fitWidth(from, width, height, canvas.clientWidth, canvas.clientHeight, insets, hold);
 }
 
-/** Fit the boards again. */
+/** The size of the boards on screen, which a fit fits: the version before's, until the next one is drawn. */
+function shownSize(): { width: number; height: number } {
+  return leaving.length > 0 ? leavingSize : contentSize;
+}
+
+/** Fit the boards again after they or the view changed size. What is at the top of the view stays there. */
 function refit(): void {
-  const next = fittedView();
+  const next = fit ? viewFor(fit, undefined, 'top') : null;
   if (next && !sameView(next, view)) applyView(next, 'placed');
 }
 
-/** Turn Fit view on at once, for a version that opens fitted. */
-function fit(): void {
-  if (stillMode || pageShowing()) return;
-  fitted = true;
-  centered = true;
+/** What a show keeps of the canvas: where it is, the fit that is on, and the board it holds on. */
+interface KeptPlace {
+  view: ViewState;
+  fit: ViewerFit | null;
+  centered: boolean;
+  anchor: BoardAnchor | null;
+}
+
+/**
+ * Hold the canvas where the user left it across a show. The place waits for the new boards to grow
+ * into it, as a restored one does, and a fit that is on fits again from it, holding its top.
+ */
+function keepPlace(kept: KeptPlace): void {
+  centered = kept.centered;
+  restoreAnchor = kept.anchor;
+  applyView(anchoredTarget(kept.view), 'restore');
+  if (!kept.fit || stillMode || pageShowing()) return;
+  fit = kept.fit;
   refit();
+  // Fit view shows every board wherever the place was: nothing is left for them to grow into, and
+  // a Fit width chosen later starts from what is on screen.
+  if (fit === 'view') endRestore();
   emitView();
 }
 
-/** Where a canvas opens: in Fit view, from the top when only its width fits. */
+/** Where a canvas opens: in Fit view, or in Fit width from the top when the whole of it would be too small to read. */
 function openView(): void {
   const home = homeView();
+  const { width, height } = shownSize();
+  const mode = openFit(width, height, canvas.clientWidth, canvas.clientHeight, insets);
   // Beside the Original, home already shows both.
-  const whole = beside ? null : fitView(home, contentSize.width, contentSize.height, canvas.clientWidth, canvas.clientHeight, insets);
-  fitted = whole !== null;
-  centered = fitted;
-  applyView(whole ?? heldView(home), 'placed');
+  const opened = beside ? null : viewFor(mode, home);
+  fit = opened ? mode : null;
+  centered = opened !== null;
+  applyView(opened ?? heldView(home), 'placed');
 }
 
-/** Turn Fit view on and glide there. The view it ends at. */
-function glideToFit(): ViewState {
-  const target = stillMode || pageShowing() ? null : fittedView();
+/** Turn a fit on and glide there. The view it ends at. */
+function glideToFit(mode: ViewerFit): ViewState {
+  const target = stillMode || pageShowing() ? null : viewFor(mode);
   if (!target) return shownView();
   opens = false;
-  fitted = true;
+  beforeMarks = null;
+  // A place still waiting for the boards to grow is taken at the fit's zoom, so a later refit, which
+  // holds the top of it, lands where this glide does and not where the place was at the zoom before.
+  // Fit view never reads the place, so it ends it, and a Fit width after it starts from the screen.
+  if (mode === 'view') endRestore();
+  else if (restoreTarget && restoreTarget.zoom !== target.zoom) {
+    restoreTarget = zoomAt(restoreTarget, target.zoom, canvas.clientWidth / 2, canvas.clientHeight / 2, leastZoom());
+    restoreAnchor = null;
+  }
+  fit = mode;
   centered = true;
   glideView(target);
-  return { ...target, fitted };
+  return { ...target, fit };
 }
 
 /** Glide back to 100%, at the top. The view it ends at. */
 function resetView(): ViewState {
   if (stillMode || pageShowing()) return shownView();
-  opens = false;
   centered = false;
-  fitted = false;
-  restoreTarget = null;
+  leaveKeptPlace();
   const target = heldView(homeView());
   glideView(target);
   return target;
 }
 
-/** Move the view by a scroll. One that moves nothing leaves Fit view on. */
+/** Move the view by a scroll. One that moves nothing leaves a fit on. */
 function scrollView(nextView: ViewState): void {
-  if (fitted && sameView(heldView(nextView), view)) return;
+  if (fit && sameView(heldView(nextView), view)) return;
   applyView(nextView);
 }
 
@@ -388,12 +506,15 @@ function scrollView(nextView: ViewState): void {
 function restoreView(value: unknown): boolean {
   const nextView = sanitizeView(value);
   if (!nextView) return false;
-  const wasFitted = isRecord(value) && value.fitted === true;
-  centered = wasFitted;
+  const keptFit = isRecord(value) && isViewerFit(value.fit) ? value.fit : null;
+  centered = keptFit !== null;
+  // The renderer's place is in pixels: it names no board.
+  restoreAnchor = null;
   applyView(nextView, 'restore');
-  if (wasFitted) {
-    fitted = true;
+  if (keptFit) {
+    fit = keptFit;
     refit();
+    if (fit === 'view') endRestore();
     emitView();
   }
   return true;
@@ -415,11 +536,29 @@ function pageOrigin(entry: MountedBoard): { left: number; top: number } {
 
 /** The first board's page, its top left at the corner, scaled to the page's width. */
 function placeStill(): void {
-  const entry = mounted[stillBoard];
+  const entry = mounted[0];
   if (!entry) return;
   const zoom = canvas.clientWidth / entry.board.width;
   const { left, top } = pageOrigin(entry);
+  entry.element.dataset.stillBoard = '';
   layer.style.transform = `translate(${-left * zoom}px, ${-top * zoom}px) scale(${zoom})`;
+}
+
+/**
+ * Say how big the pictured board is drawn, again whenever it grows, and that it can be taken once
+ * its page has loaded. Main then waits for what the page itself is still drawing (`artifact-still.ts`).
+ */
+function reportStill(heightKnown: boolean): void {
+  const entry = mounted[0];
+  if (!entry) return;
+  const root = document.documentElement;
+  // Never rounded: main scales it to the picture's width, and a height rounded up here becomes a
+  // white row there.
+  root.dataset.stillHeight = String(entry.sizing.height * canvas.clientWidth / entry.board.width);
+  // A canvas board's own width, so a copy is drawn at its real size. A page is laid
+  // out to the view's width, so it has none of its own.
+  if (entry.board.file !== PAGE_ENTRY_FILE) root.dataset.stillWidth = String(entry.board.width);
+  if (stillLoaded && heightKnown) root.dataset.still = 'ready';
 }
 
 /** Take the pan limit again after the boards or the view changed size. */
@@ -429,7 +568,9 @@ function reclampView(): void {
     openView();
     return;
   }
-  if (fitted) {
+  // A kept place follows its board as the boards above it change size.
+  if (restoreTarget) restoreTarget = anchoredTarget(restoreTarget);
+  if (fit) {
     refit();
     return;
   }
@@ -464,14 +605,14 @@ function pinActionsInView(): void {
 function homeView(): ViewState {
   if (beside) {
     // Both show at once, since watching v1 take the Original's shape is the point.
-    const zoom = clampZoom(Math.min(1, canvas.clientWidth / contentSize.width));
+    const zoom = clampZoom(Math.min(1, canvas.clientWidth / contentSize.width), leastZoom());
     return { x: Math.round((canvas.clientWidth - contentSize.width * zoom) / 2), y: insetsAtZoom(insets, zoom).top, zoom };
   }
   return initialView(mounted.map((entry) => entry.board.width), canvas.clientWidth, insets.top);
 }
 
 function zoomAroundCenter(factor: number): void {
-  applyView(zoomAt(view, view.zoom * factor, canvas.clientWidth / 2, canvas.clientHeight / 2));
+  applyView(zoomAt(view, view.zoom * factor, canvas.clientWidth / 2, canvas.clientHeight / 2, leastZoom()));
 }
 
 function layoutBoards(): void {
@@ -479,7 +620,8 @@ function layoutBoards(): void {
   const width = columnWidth(mounted.map((entry) => entry.board.width));
   mounted.forEach((entry, index) => {
     entry.element.style.top = `${tops[index]}px`;
-    entry.element.style.left = `${CANVAS_PADDING + Math.round((width - entry.board.width) / 2)}px`;
+    // One left edge, so a narrow board lines up with the options over and under it.
+    entry.element.style.left = `${CANVAS_PADDING}px`;
     entry.frame.style.height = `${entry.sizing.height}px`;
   });
   const lastIndex = mounted.length - 1;
@@ -495,10 +637,11 @@ function layoutBoards(): void {
   }
   contentSize = { width: contentWidth, height: contentBottom + CANVAS_PADDING };
   // A page reports its height once it loads. Until then the version before it holds the pan limit, so the view stays put.
-  if (leaving.length > 0) contentSize.height = Math.max(contentSize.height, leavingHeight);
+  if (leaving.length > 0) contentSize.height = Math.max(contentSize.height, leavingSize.height);
   layer.style.width = `${contentSize.width}px`;
   layer.style.height = `${contentSize.height}px`;
-  reclampView();
+  // The version before is what shows, so the view moves for the new boards once, when they do.
+  if (leaving.length === 0) reclampView();
   pinActionsInView();
   // A board that grew moves the boards below it, and shows more of an element it cut.
   renderAllMarks();
@@ -571,6 +714,9 @@ function boardFrame(width: number, title: string, url: string): HTMLIFrameElemen
   frame.title = title;
   frame.width = String(width);
   frame.style.width = `${width}px`;
+  // Before it joins the page: a frame with no height is 150px tall, and a board that measured
+  // itself there first came out at another height than one that did not.
+  frame.style.height = `${startingBoardHeight(width)}px`;
   frame.src = url;
   return frame;
 }
@@ -596,7 +742,7 @@ function mountBeside(folderUrl: string): BesideBoard {
   frameBox.append(frame, shield);
   element.append(header, frameBox);
   layer.append(element);
-  return { element, frame, width, sizing: { height: startingBoardHeight(width), changes: 0, lastChange: 0 } };
+  return { element, frame, frameBox, width, sizing: { height: startingBoardHeight(width), changes: 0, lastChange: 0 } };
 }
 
 function mountBoard(board: CanvasBoard, index: number, folderUrl: string, onCanvas: boolean): MountedBoard {
@@ -669,7 +815,7 @@ function mountBoard(board: CanvasBoard, index: number, folderUrl: string, onCanv
 
 /** The version before, drawn until the next one's pages have loaded, so a version change never flashes. */
 let leaving: HTMLElement[] = [];
-let leavingHeight = 0;
+let leavingSize = { width: 0, height: 0 };
 let leavingTimer: number | null = null;
 /** Counts the shows that mounted boards, so a page that loads late ends only its own. */
 let mountGeneration = 0;
@@ -691,7 +837,7 @@ function keepShownBoards(): void {
   // Passed before its pages loaded, so what is on screen is still the version before it.
   if (leaving.length > 0) return;
   leaving = [...mounted.map((entry) => entry.element), ...(beside ? [beside.element] : [])];
-  leavingHeight = contentSize.height;
+  leavingSize = { ...contentSize };
   for (const element of leaving) element.dataset.leaving = '';
 }
 
@@ -720,6 +866,8 @@ function dropLeavingOnceDrawn(): void {
       layoutBoards();
     }
     opening = false;
+    // The canvas has opened: a later version keeps its place and never picks a fit of its own.
+    opens = false;
     revealBoards();
     // The wait ran out with a page still loading: said, so a host never takes that as drawn.
     if (loading > 0) document.documentElement.dataset.viewerState = 'timed-out';
@@ -803,7 +951,8 @@ function clearArtifact(): void {
   beside = null;
   liveBoard = null;
   contentSize = { width: 0, height: 0 };
-  restoreTarget = null;
+  endRestore();
+  beforeMarks = null;
   // The renderer sends the marks for what loads next once it hears `loaded`.
   marks = [];
   markGesture = null;
@@ -824,7 +973,7 @@ function applyBoardGesture(entry: MountedBoard, gesture: Record<string, unknown>
     const canvasBounds = canvas.getBoundingClientRect();
     const pointerX = frameBounds.left + gesture.x * view.zoom - canvasBounds.left;
     const pointerY = frameBounds.top + gesture.y * view.zoom - canvasBounds.top;
-    applyView(zoomAt(view, view.zoom * wheelZoom({ deltaMode: WheelEvent.DOM_DELTA_PIXEL, deltaY: gesture.deltaY }, canvas.clientHeight), pointerX, pointerY));
+    applyView(zoomAt(view, view.zoom * wheelZoom({ deltaMode: WheelEvent.DOM_DELTA_PIXEL, deltaY: gesture.deltaY }, canvas.clientHeight), pointerX, pointerY, leastZoom()));
   } else if (gesture.kind === 'escape') {
     // A key typed into the live board never reaches this document, so the board sends its Escape.
     setLive(null);
@@ -889,10 +1038,30 @@ const closeBoardMenu = (event: Event) => {
 window.addEventListener('pointerdown', closeBoardMenu, true);
 window.addEventListener('keydown', closeBoardMenu, true);
 
+/**
+ * Give the box behind a board the color that fills its page. A board is drawn by a process of its
+ * own, which paints little more than the part in view, so a fast scroll shows this box until the
+ * page catches up (#1467). White behind a dark board was a flash. Null is a page with no fill.
+ */
+function colorFrameBox(frameBox: HTMLElement, color: unknown): void {
+  if (color !== null && !isColor(color)) return;
+  // A card's picture is never shorter than a card, so its board's own color fills what a short board leaves.
+  if (stillMode && mounted[0]?.frameBox === frameBox) canvas.style.backgroundColor = color ?? '';
+  frameBox.style.backgroundColor = color ?? '';
+}
+
 window.addEventListener('message', (event) => {
+  // A color is a message of its own, and says nothing about the layout.
+  const colored = isRecord(event.data) && 'kngBoardColor' in event.data
+    ? [...mounted, ...(beside ? [beside] : [])].find((candidate) => candidate.frame.contentWindow === event.source)
+    : undefined;
+  if (colored) {
+    colorFrameBox(colored.frameBox, event.data.kngBoardColor);
+    return;
+  }
   if (beside && beside.frame.contentWindow === event.source) {
     if (isRecord(event.data) && typeof event.data.kngBoardHeight === 'number') heardFrames.add(beside.frame);
-    const resized = isRecord(event.data) ? acceptBoardHeight(beside.sizing, event.data.kngBoardHeight) : null;
+    const resized = isRecord(event.data) ? acceptBoardHeight(beside.sizing, event.data.kngBoardHeight, event.data.kngOwnChange === true) : null;
     if (resized) {
       beside.sizing = resized;
       layoutBoards();
@@ -908,12 +1077,13 @@ window.addEventListener('message', (event) => {
     return;
   }
   if (typeof event.data.kngBoardHeight === 'number') heardFrames.add(entry.frame);
-  const resized = acceptBoardHeight(entry.sizing, event.data.kngBoardHeight);
+  const resized = acceptBoardHeight(entry.sizing, event.data.kngBoardHeight, event.data.kngOwnChange === true);
   if (resized) {
     entry.sizing = resized;
     layoutBoards();
     announceView();
   }
+  if (stillMode && entry === mounted[0]) reportStill(heardFrames.has(entry.frame));
   markLaidOut();
 });
 
@@ -1325,12 +1495,30 @@ async function showMarks(): Promise<boolean> {
   const box = marksBox();
   const target = box ? viewShowing(view, box, canvas.clientWidth, canvas.clientHeight, insets) : null;
   if (!target) return false;
+  const saved: PlaceBeforeMarks = { view: { ...view }, fit, centered, anchor: restoreAnchor, opens, restoreTarget };
   opens = false;
-  fitted = false;
-  restoreTarget = null;
+  fit = null;
+  endRestore();
   applyView(target, 'placed');
+  beforeMarks = saved;
   await nextPaint();
   return true;
+}
+
+/** Once the picture is taken: the canvas goes back to where the user left it, its fit and its kept place included. */
+function returnFromMarks(): ViewState | null {
+  const saved = beforeMarks;
+  beforeMarks = null;
+  if (!saved || stillMode || pageShowing()) return null;
+  opens = saved.opens;
+  fit = saved.fit;
+  centered = saved.centered;
+  restoreTarget = saved.restoreTarget;
+  restoreAnchor = saved.anchor;
+  applyView(saved.view, 'placed');
+  // The boards may have changed size while the picture was taken.
+  reclampView();
+  return shownView();
 }
 
 function glideTo(number: unknown): boolean {
@@ -1341,12 +1529,8 @@ function glideTo(number: unknown): boolean {
   const centerY = Number(badge.dataset.centerY);
   if (!Number.isFinite(centerX) || !Number.isFinite(centerY)) return false;
   const target = heldView(viewCenteredOn(view, { x: centerX, y: centerY }, canvas.clientWidth, canvas.clientHeight));
-  // One that moves nothing leaves Fit view on.
-  if (!sameView(target, view)) {
-    opens = false;
-    fitted = false;
-    restoreTarget = null;
-  }
+  // One that moves nothing leaves a fit on.
+  if (!sameView(target, view)) leaveKeptPlace();
   glideView(target, () => popBadge(badge));
   return true;
 }
@@ -1393,7 +1577,7 @@ async function readManifest(folderUrl: string): Promise<{ boards: CanvasBoard[] 
   let response: Response;
   try {
     response = await fetch(`${folderUrl}${CANVAS_MANIFEST_FILE}`, { cache: 'no-cache' });
-  } catch { // report-ok: a page in a guest cannot report; the renderer hears 'failed' and shows it
+  } catch { // report-ok: a page in a guest cannot report; the renderer hears 'failed', shows it and reports it
     return { failure: 'load_failed', detail: null };
   }
   if (response.status === 404) return { missing: true };
@@ -1401,7 +1585,7 @@ async function readManifest(folderUrl: string): Promise<{ boards: CanvasBoard[] 
   let text: string;
   try {
     text = await response.text();
-  } catch { // report-ok: a body that stopped mid-read is a failed load, which the renderer hears as 'failed'
+  } catch { // report-ok: a body that stopped mid-read is a failed load, which the renderer hears as 'failed' and reports
     return { failure: 'load_failed', detail: null };
   }
   const parsed = parseCanvasManifest(text);
@@ -1437,7 +1621,17 @@ async function show(request: unknown): Promise<ViewerShowResult> {
   }
 
   hearMotion(request.reduceMotion);
-  const wasFitted = fitted;
+  // Where the canvas is, read before the boards go. While a send's picture has it moved, that is
+  // where it was before the marks moved it. A place still waiting for the boards to grow is kept as
+  // asked for, on the board it already holds on: boards that have not grown yet, or the version
+  // before's still on screen, would put the anchor somewhere the user never was.
+  const marked = beforeMarks;
+  if (marked) opens = marked.opens;
+  const from = marked ?? { view, fit, centered, anchor: restoreAnchor, restoreTarget };
+  const keptView = from.restoreTarget ?? from.view;
+  const anchorAlreadyKept = from.restoreTarget !== null || leaving.length > 0;
+  const anchor = anchorAlreadyKept ? from.anchor : anchorAt(keptView);
+  const kept: KeptPlace = { view: { x: keptView.x, y: keptView.y, zoom: keptView.zoom }, fit: from.fit, centered: from.centered, anchor };
   keepShownBoards();
   clearArtifact();
   if (!boards && isViewerPdfFile(request.pdf)) {
@@ -1453,6 +1647,11 @@ async function show(request: unknown): Promise<ViewerShowResult> {
   }
   const kind = boards ? 'canvas' : 'page';
   if (!boards) boards = [pageBoard()];
+  // One board's picture loads that board alone: the rest of a long canvas only made it wait.
+  if (stillAlone) {
+    boards = boards.slice(stillBoard, stillBoard + 1);
+    if (boards.length === 0) return fail(version, 'not_found', null);
+  }
   document.documentElement.dataset.viewerState = 'loading';
   framesLoaded = false;
   mounted = boards.map((board, index) => mountBoard(board, index, folderUrl, kind === 'canvas'));
@@ -1461,14 +1660,10 @@ async function show(request: unknown): Promise<ViewerShowResult> {
   if (leaving.length === 0 && !stillMode) hideBoardsUntilDrawn();
   opening = true;
   layoutBoards();
+  // Once a canvas has opened, only the user moves it: every later show keeps its place.
   if (!restoreView(request.view)) {
-    if (opens) {
-      openView();
-    } else {
-      applyView(homeView());
-      // Every version opens fitted while Fit view is on.
-      if (wasFitted) fit();
-    }
+    if (opens) openView();
+    else keepPlace(kept);
   }
   canvas.focus({ preventScroll: true });
   emit({ type: 'loaded', version, kind, boards: boards.length });
@@ -1526,7 +1721,7 @@ canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
   if (event.ctrlKey || event.metaKey) {
     const bounds = canvas.getBoundingClientRect();
-    applyView(zoomAt(view, view.zoom * wheelZoom(event, canvas.clientHeight), event.clientX - bounds.left, event.clientY - bounds.top));
+    applyView(zoomAt(view, view.zoom * wheelZoom(event, canvas.clientHeight), event.clientX - bounds.left, event.clientY - bounds.top, leastZoom()));
     return;
   }
   const scrolled = wheelPan(event, canvas.clientHeight);
@@ -1706,6 +1901,11 @@ window.addEventListener('blur', () => {
 // The command object the renderer calls
 // ---------------------------------------------------------------------------
 
+/** A CSS color from outside this page, short enough to be one. */
+function isColor(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 80 && CSS.supports('color', value);
+}
+
 function setTheme(theme: unknown, colors?: unknown): void {
   const value: ViewerTheme = theme === 'light' ? 'light' : 'dark';
   const root = document.documentElement;
@@ -1713,7 +1913,7 @@ function setTheme(theme: unknown, colors?: unknown): void {
   if (!isRecord(colors)) return;
   // The app's own theme colors, so the canvas is the window's, whichever theme is picked.
   for (const [property, color] of [['--viewer-background', colors.background], ['--viewer-dot', colors.dot]] as const) {
-    if (typeof color === 'string' && color.length <= 80 && CSS.supports('color', color)) root.style.setProperty(property, color);
+    if (isColor(color)) root.style.setProperty(property, color);
   }
 }
 
@@ -1733,9 +1933,13 @@ const viewerApi: ViewerCommands = Object.freeze({
     hearMotion(motionOff);
     return resetView();
   },
-  fit: (motionOff: unknown): ViewState => {
+  fitView: (motionOff: unknown): ViewState => {
     hearMotion(motionOff);
-    return glideToFit();
+    return glideToFit('view');
+  },
+  fitWidth: (motionOff: unknown): ViewState => {
+    hearMotion(motionOff);
+    return glideToFit('width');
   },
   setInsets,
   zoomBy: (factor: unknown): void => {
@@ -1771,6 +1975,7 @@ const viewerApi: ViewerCommands = Object.freeze({
     return glideTo(number);
   },
   showMarks,
+  returnFromMarks,
 });
 
 Object.defineProperty(window, VIEWER_GLOBAL, { value: viewerApi, writable: false, configurable: false });
@@ -1788,28 +1993,23 @@ if (standaloneVersion !== null) {
   // `data-still="ready"`, and takes it.
   stillMode = initialQuery.get('still') === '1';
   const boardParam = initialQuery.get('b');
-  stillBoard = boardParam !== null && /^\d{1,4}$/.test(boardParam) ? Number(boardParam) : 0;
+  stillAlone = stillMode && boardParam !== null && /^\d{1,4}$/.test(boardParam);
+  stillBoard = stillAlone ? Number(boardParam) : 0;
   if (stillMode) document.documentElement.dataset.still = 'pending';
   const shown = show({ version, ...(pdf !== null ? { pdf } : {}), ...(revision !== null ? { revision } : {}) });
   if (stillMode) {
     void shown.then((result) => {
-      const entry = mounted[stillBoard];
+      const entry = mounted[0];
       if (!result.ok || !entry) {
+        document.documentElement.dataset.stillReason = result.ok ? 'no_board' : result.reason;
         document.documentElement.dataset.still = 'failed';
         return;
       }
       placeStill();
       entry.frame.addEventListener('load', () => {
-        // The page's own images, fonts and first video frame come just after its load.
-        window.setTimeout(() => {
-          const settled = mounted[stillBoard];
-          // How tall the board is drawn here, so the picture can take all of it.
-          if (settled) document.documentElement.dataset.stillHeight = String(Math.ceil(settled.sizing.height * canvas.clientWidth / settled.board.width));
-          // A canvas board's own width, so a copy is drawn at its real size. A page is laid
-          // out to the view's width, so it has none of its own.
-          if (settled && settled.board.file !== PAGE_ENTRY_FILE) document.documentElement.dataset.stillWidth = String(settled.board.width);
-          document.documentElement.dataset.still = 'ready';
-        }, STILL_SETTLE_MS);
+        stillLoaded = true;
+        reportStill(heardFrames.has(entry.frame));
+        window.setTimeout(() => reportStill(true), STILL_HEIGHT_WAIT_MS);
       }, { once: true });
     });
   }

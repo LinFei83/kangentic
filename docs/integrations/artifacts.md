@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Artifacts
-description: "The links a task keeps to its designs, diagrams, documents and published pages: the platform table, how a link gets onto a task (a person, an agent over MCP, detection), where it shows, how it opens, and the unrecognised-domain report."
+description: "The links a task keeps to its designs, diagrams, documents and published pages: the platform table, how a link gets onto a task (a person, an agent over MCP, detection), where it shows, how it opens, what opening one saves, and the unrecognised-domain report."
 tags: [artifacts, links, detection, mcp]
 sources:
   - resource: src/shared/artifacts/artifact-platforms.ts
@@ -10,6 +10,11 @@ sources:
   - resource: src/main/db/repositories/task-repository.ts
   - resource: src/main/artifacts/artifact-detection.ts
   - resource: src/main/artifacts/artifact-domain-report.ts
+  - resource: src/main/artifacts/local/artifact-originals.ts
+  - resource: src/main/artifacts/local/claude-artifact-frame.ts
+  - resource: src/main/artifacts/local/claude-canvas-original.ts
+  - resource: src/main/artifacts/local/canvas-manifest-file.ts
+  - resource: src/main/artifacts/local/page-serializer.ts
   - resource: src/main/agent/commands/artifact-params.ts
   - resource: src/renderer/components/artifacts/ArtifactsChip.tsx
   - resource: src/renderer/components/StackChevron.tsx
@@ -160,6 +165,7 @@ Two agents have no transcript reader. For those, `registerArtifactDetection` sca
 | Azure DevOps | manual | `dev.azure.com/.../_workitems/`, `/_boards/`, `/_wiki/` |
 | Jira | manual | `<site>.atlassian.net/browse/<KEY-1>` |
 | Linear | manual | `linear.app/<team>/issue/` and `/project/` |
+| Sentry | manual | `<org>.sentry.io/issues/<id>`, `sentry.io/organizations/<org>/issues/<id>` and the older `sentry.io/<org>/issues/<id>` and `sentry.io/<org>/<project>/issues/<id>`, the id a number or a short id such as `WEB-7R` |
 | Trello | manual | `trello.com/b/` (a board) and `trello.com/c/` (a card) |
 | GitLab | manual | `gitlab.com/<path>/-/issues/<n>`, `/-/work_items/<n>`, `/-/boards/<n>` and `/-/merge_requests/<n>` |
 | Bitbucket | manual | `bitbucket.org/<workspace>/<repo>/pull-requests/<n>` |
@@ -174,7 +180,7 @@ where a tool's logo and name would be.
 ### Logos
 
 `src/renderer/components/artifact-platform-marks.ts` holds one mark per platform, drawn by
-`ArtifactPlatformLogo` (`VendorMark.tsx`) in `currentColor`. 37 platforms have one, from Simple
+`ArtifactPlatformLogo` (`VendorMark.tsx`) in `currentColor`. 38 platforms have one, from Simple
 Icons and lobehub/lobe-icons. Zeplin, Canva, UXPin, Axure, ProtoPie, Balsamiq, Uizard, Stitch,
 Bolt, Whimsical, zeroheight and Azure DevOps have none in either set and draw the link icon.
 
@@ -234,6 +240,74 @@ Rows stored before these rules were folded once per database by a migration
 rows became its first row, named by the first name in the group, dismissed links were re-keyed, and
 nameless rows borrowed the project's name for their link.
 
+## What opening a link saves
+
+Opening a link in the Artifacts view saves a copy of it as a local artifact's Original, taken in a
+hidden page that shares the task's browser sign-in. Until the artifact has a version, the overview
+takes the copy again each time it opens, and the new copy replaces the old one's files whole. Play
+opens the real page whatever the copy holds, and leaving it copies the page again.
+
+The one copy the overview leaves alone is an error or sign-in page an older build saved in a link's
+place (`standIn`, with no version). It counts as never copied: the card draws no picture, and a
+click tries the link again.
+
+Main judges the page before it saves anything (`judgePage`, #1470):
+
+| What loaded | What happens |
+|---|---|
+| An error answer (status 400 or above) | Nothing is saved |
+| Another address that carries the link to come back to (`?next=/report`) | Nothing is saved |
+| Another address with a password field | Nothing is saved, or a `provisional` copy when the link is a site's front page |
+| A claude.ai page with no artifact in it | Nothing is saved |
+| The link's own address with a password field | A copy marked `provisional`, which never replaces a copy known to be the link's own page |
+| Anything else | A copy |
+
+An address that keeps the link's path as whole parts is still the link's own, so `/en/report` is
+`/report` and `/report-login` is not. A sign-in that none of these tell apart is copied as a page.
+When nothing is saved, an earlier copy stays, and a link being opened shows its live page instead.
+Leaving that page goes straight to the overview when neither it nor a frame inside it moved after it
+loaded. When one did, as a sign-in makes it do, the link is copied once more and its artifact opens. A
+sign-in that moves neither, such as a popup whose opener only redraws itself, is not seen, and the
+next click on the card copies the link. The mouse's back button in the page goes through the page's own
+history first, then leaves it as Escape does.
+
+| Link | What is saved |
+|---|---|
+| A claude.ai Design canvas | A canvas: one HTML file per board and a `canvas.json` that lists them in claude.ai's order, with its titles and widths |
+| Any other claude.ai artifact, or a web page | One HTML page: scripts dropped, styles inlined, images inside the file |
+| Figma | The link and a picture of what the page showed, or a `provisional` page naming the link when there is no picture |
+
+**An artifact made in a chat** (`claude-artifact-frame.ts`). claude.ai draws it inside a page of its own.
+A React artifact is copied from that page. An HTML one is the single frame that fills it, so that frame
+is copied instead. The copy takes the artifact's own page title, or the name claude.ai shows when it has none.
+claude.ai draws a Markdown one with no frame on its content host, so it counts as a page with no artifact
+in it: nothing is saved and the live page shows.
+
+**A Design canvas** (`claude-canvas-original.ts`). claude.ai draws each board in a frame of its own,
+so each board's frame is read, and claude.ai's toolbar is not in the copy. claude.ai keeps only some
+of a large canvas's boards up, and one canvas page at a time, so a board that is not up is opened by
+its `#artboard-` address in the hidden page. A board that could not be read says so in its place,
+and so does one past 25 MB or past the 80 MB a copy may hold. A copy holds 59 boards, and on a larger
+canvas its 60th place says how many were left out. claude.ai's sticky notes are not copied. When no
+board at all could be read, nothing is saved and an earlier copy stays. One board read is enough to
+replace it.
+
+claude.ai turns its own editor on in the first board of a canvas, which makes that board as tall as
+its frame, on white, with its animations and text selection off. The copy leaves the editor's marks
+and overlays out, so every board is saved as a reader sees it. The live canvas is not changed.
+
+The reader depends on claude.ai's own markup, which can change without notice. A canvas it does not
+recognize is saved as one page, with a labeled box where each board was.
+
+**Embedded frames.** A page's copy leaves out what its frames embed. Each frame a person could see
+becomes a box its size that reads "Embedded content was not copied", in the app's language, and names
+the site. A frame nobody could see is dropped: a hidden one, a transparent one, one placed off the
+page's top or left, and a 1-pixel one. A page `kangentic_artifact_original` captures is saved the
+same way.
+
+**Fonts.** The artifact server lets a page load nothing from another site, so a font from Google
+Fonts is not in the copy. The text uses the next font the board names, usually the system's.
+
 ## Where it shows
 
 | Place | One artifact | Several |
@@ -249,6 +323,10 @@ open cannot say who set it, so only the artifacts pill asks for the view
 (`setDetailTaskId(taskId, { artifactsView: true })`, read by `TaskDetailWindow`), and the window's
 Artifacts button shows it from the form. No agent switches a To Do task to it: a first save there
 sends no `opens`, and `kangentic_artifact_open` refuses a task in To Do or Done.
+
+Moving a task between two columns that both run an agent puts its Artifacts view away in every
+window showing it and shows the task's own terminal. A move from To Do or into a column with no
+agent leaves the view as it is. What was typed in the message box is kept.
 
 A board card's link row has one order on every card: issue, artifacts, PR, so it reads as the why,
 the design and the result (#1342, `task-card-view.tsx`). A missing kind leaves no gap. The row is
@@ -331,7 +409,8 @@ Enter and Ctrl+Enter do the same.
 
 The Kangentic browser is the Browser pane of the task's own window. It is offered while the task's
 agent is running and the project's Browser pane is on. A pane popped out into a window of its own
-takes the link there, and that window comes to the front. Otherwise, with the task's window
+takes the link there, and that window comes to the front. A whole task in its own window (**Open
+in new window** in the task's header) keeps its Browser pane in that window. Otherwise, with the task's window
 closed, the link opens the task first and the pane loads it once the window is showing
 (`task-link-browser.ts`). If the window comes up without a pane, the link opens in the
 default browser after four seconds, so the click is never lost. Everywhere else both clicks open

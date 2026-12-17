@@ -474,6 +474,11 @@ msgstr "Kontrola nebo sestavení selhalo podle poslední aktualizace PR"
 msgid "A new update to Kangentic is available"
 msgstr "Je k dispozici nová aktualizace aplikace Kangentic"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Nové okno se otevře bez neuložených úprav této úlohy."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Kliknutí"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Zavřít"
@@ -1038,6 +1043,11 @@ msgstr "Rozložení se nepodařilo uložit"
 msgid "Couldn't save the task"
 msgstr "Úlohu se nepodařilo uložit"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "Soubor se nepodařilo odeslat na hostitele"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Popište úkol pro agenta..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Agent Design"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "Hlavní proces se změnil"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Vytvořte první commit, aby každá úloha dostala vlastní pracovní strom."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Maximalizovat"
@@ -1490,7 +1501,7 @@ msgstr "Přístup k mikrofonu byl odepřen. Povolte ho v nastavení systému."
 msgid "Middle Click"
 msgstr "Prostřední tlačítko myši"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Minimalizovat"
@@ -1982,6 +1993,11 @@ msgstr "Uložit"
 msgid "Save changes before closing?"
 msgstr "Uložit změny před zavřením?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "Uložit nejprve změny?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Účet přepnut"
 msgid "Switching account"
 msgstr "Přepínání účtu"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Úkol"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "Agent tento účet stále odmítá."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "Automatizace se nespustila."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "Připojení se nenavázalo."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "Tyto aktivní relace agentů budou zastaveny a automaticky obnoveny v no
 msgid "This action cannot be undone."
 msgstr "Tuto akci nelze vrátit zpět."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Tohoto hostitele používá jiná instalace Kangentic ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Tento projekt už v Kangentic není."
 msgid "This task is no longer available."
 msgstr "Tato úloha již není k dispozici."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Tento úkol už na nástěnce není"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

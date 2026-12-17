@@ -98,7 +98,7 @@ that streams output for the whole bound costs about ten reads. "Own" is `getLaun
 ring without the bytes a retry or resume carried over from the session it replaced, whose boundary
 the pty host's buffer manager moves with every trim (`ownOutputStartIndex`), so the last launch's
 failure line never judges this one. The launch report reads the same. It classifies the output
-with `classifySessionOutput` (the launch report's own classifier), and on an identified class stamps
+with `classifiedOutputOf` (the launch report's own classifier), and on an identified class stamps
 the session and calls `requestAgentAbsenceCheck`, so the sweep looks within seconds instead of at
 its 60s cadence. That also judges a failure such as DESKTOP-2H's `no_such_file`, which sat until
 the person paused it at 47s. At the ceiling the same timer asks the sweep to look once more. The
@@ -598,9 +598,16 @@ by `mayReportAbandoned`, the test `noteLaunchEnded` and the quit's list share), 
 waits for the answer. Neither waits for it. On POSIX the host already holds a task's kill until its
 pre-kill listing answers (`KILL_SNAPSHOT_CAP_MS`), and a `listProcesses` still out when the kill lands
 is that listing, so the read sees the shell's children before the hangup re-parents them. On Windows
-Toolhelp starts before the host handles the kill and never loses a parent pid. A listing that no
-longer holds the shell reads `unknown`, never `absent`. Changing the 15 s bound for a resume waits on
-what these numbers show.
+nothing holds the kill, and it reaches the host right behind the request. Toolhelp runs on a pool
+thread and takes 8 to 15 ms, so the shell is already gone from the listing: measured through the real
+host core on Windows 11, none of 16 listings held the shell and all 16 held the agent, still closing.
+A Windows child keeps its dead parent's pid, so main sends the shell's pid with the request and the
+host marks that shell's direct children that were created no earlier than it (`markShellsChildren`),
+which tells them from a process whose parent reused the pid. A marked child that is not a console
+host reads `present`: 24 of 24 runs after the change, with the kill still returning in under 1 ms. A
+listing that holds neither the shell nor a marked child reads `unknown`, never `absent`, since an
+agent that closed as fast as its shell leaves nothing to find. Changing the 15 s bound for a resume
+waits on what these numbers show.
 
 The same decision posts the read of what the launch printed (`launchOutputAtEnd`), and the exit's
 report uses it. Read at the exit, the row could already be gone (a kill, then a remove, then the
@@ -672,8 +679,8 @@ the launch would have run, a column's message and held messages included, so a p
 and the retry do the same thing, no enter row runs twice, and nothing held is lost. Startup recovery
 folds the same prompt in, since a `'system'` pause resumes on a restart.
 
-**A failed resume is not marked, unless the CLI said the conversation does not exist and it never
-had a turn.** A resume's conversation is normally still there, and it resumes with no prompt. But
+**A failed resume is not marked `launch_failed_at`, unless the CLI said the conversation does not
+exist and it never had a turn.** A resume's conversation is normally still there, and it resumes with no prompt. But
 0.54.0 paused launches that never ran with no mark, because `launch_failed_at` came in 0.55.0, so a
 restart read them as `unknown` and ran `--resume` on an id the CLI never wrote. Measured on Claude
 Code 2.1.319 under cmd in a ConPTY, that prints "No conversation found with session ID", exits,
@@ -702,10 +709,13 @@ session whose agent reported neither.
 Three things keep this safe:
 
 - **The no-turns check gates the write, not only the verdict.** A moved project prints the same
-  line, and a mark on a conversation that ran would replay a finished prompt into it. Such a resume
-  stays unmarked and resumes as before. It gets no retry: the retry would run the same `--resume`
-  and get the same answer, so `markResumeMiss` answers `left_unmarked` and the listener goes straight
-  to the notice (Sentry DESKTOP-2M). Doubt answers the same way: no adapter, no project path, or no
+  line, and that mark on a conversation that ran would replay a finished prompt into it. A lineage
+  with turns gets a mark of its own, `conversation_missing_at`, and only when every transcript path
+  it recorded fails with ENOENT. The retry then reads `expired` and starts fresh with a recap (Sentry
+  DESKTOP-7D). With a transcript on disk, or no path recorded, the record stays unmarked, and the
+  next Resume still runs `--resume` as before. This one gets no automatic retry: the retry would run
+  the same `--resume` and get the same answer, so `markResumeMiss` answers `left_unmarked` and the
+  listener goes straight to the notice (Sentry DESKTOP-2M). Doubt answers the same way: no adapter, no project path, or no
   agent session id on the record. A record on an SSH host is doubt too, but it answers `host_retry`
   and keeps its retry, because that retry's check asks the host.
 - **It runs after the pause,** because the report's read of the output is still pending when the

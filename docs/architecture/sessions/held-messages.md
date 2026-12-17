@@ -5,6 +5,8 @@ description: How a message for a task with no running agent (from an agent, a Mo
 tags: [sessions, messages, mcp, automations, mobile]
 sources:
   - resource: src/main/held-messages/held-messages.ts
+  - resource: src/main/held-messages/send-target.ts
+    title: whether a person's message is pasted or held for a starting agent
   - resource: src/main/db/repositories/sent-session-message-repository.ts
   - resource: src/main/ipc/helpers/agent-spawn.ts
     title: spawnAgent folds held messages into the opening message
@@ -18,7 +20,9 @@ sources:
   - resource: src/main/automations/turn-end/move-message-outcome.ts
     title: the run detail a moved task's message writes
   - resource: src/main/mobile-bridge/handlers/send-user-message.ts
-    title: the phone's chat to a task with no running agent is held
+    title: the phone's chat to a task whose agent is not running, or is still starting, is held
+  - resource: src/main/artifacts/local/artifact-delivery.ts
+    title: the Artifacts view's notes and Edit for an agent that is not running, or is still starting
   - resource: src/main/transition-engine/resume-prompt-delivery.ts
   - resource: src/main/ipc/handlers/task-move.ts
     title: a move to Done or To Do clears held messages
@@ -49,7 +53,9 @@ call it.
   now holds the message and tells the sending agent so
   ([Session tools](../../integrations/mcp-server/session-tools.md#kangentic_send_session_message)).
   The tool checks whether the target is writable in the same synchronous stretch as the send
-  coordinator's own check, so the two cannot disagree.
+  coordinator's own check, so the two cannot disagree. A send with `agent: "design"` never holds:
+  the task's Design agent is started for it, and a brief held for the task's next agent would reach
+  the agent that must not draw.
 - **A Move to column message** (`deliverMessageAfterMove`), or `kangentic_move_task`'s `message`,
   for a column where no agent runs, whose agent exits before its turn ends, whose turn has not
   ended within the hour the delivery waits, or whose session ended under a delivery that failed.
@@ -73,6 +79,21 @@ call it.
   so the phone names the paused session by its board row's `paused_session_id`, the registry id
   of the paused row. A restart re-registers that row under a new id, and the phone's next board
   snapshot carries it.
+- **A person's message to an agent that is still starting.** A session's shell takes input seconds
+  before the agent in it does, so `isWritable` alone let a phone's message be pasted into nothing
+  and lost (Sentry DESKTOP-7P, GitHub #1267). While `SessionManager.agentStartPending` is true, the
+  phone's chat, a saved prompt, a Changes comment, a pull request's problems, and the Artifacts
+  view's notes and Edit are held for that session (`sentToSession`), and it gets them once its agent
+  is up, after the first turn when the start had a prompt. The phone hears
+  `delivered: true` at once, since it waits 10 s for an answer and a start can take longer. The last
+  four ask `taskSendTarget` (`send-target.ts`) and answer `sent`, not `held`: the message is not
+  waiting for another agent. An adapter with no start signal never reads as pending and is pasted
+  into as before. A Command Terminal has no task to hold for, and files cannot be held, so the
+  phone gets `session-starting` for both, and for an `upload-attachment` `paste`. The Browser pane's
+  Send names files too, so it is refused before it writes any, and the pane keeps its notes. An
+  Artifacts note keeps its images back (`imagesNotSent`), and one that is only images is refused.
+  The check is in each sender rather than the paste engine,
+  which knows no task: it could only wait past the phone's timeout, or throw and lose the message.
 - **An exit message on a move that restarts the agent** (kangentic.com #145). A move that changes
   the model or effort, crosses the plan boundary, or finds its column full, suspends the live session and resumes the same
   conversation. The exit row's message is not typed into the session the suspend would cut off.
@@ -111,6 +132,8 @@ message**, after the column's own message:
 - Oldest first, numbered, a blank line between each (`formatHeldMessages`). A single held message
   goes as written, with no number. No heading and no sender line: a message goes in verbatim,
   because an attribution prefix made the receiving agent read it as an injection and refuse it.
+  Each note held from the Artifacts view carries the design guide, so several share one copy, the
+  newest, where the first stood (`withOneGuide`, `src/main/artifacts/design-guide-block.ts`).
   One thing changes a held message that rides a resume command line under PowerShell or cmd.exe:
   each `"` in it becomes `'`, as in every prompt the command builders quote there. A typed delivery
   keeps every character.
@@ -156,7 +179,10 @@ below for a replayed queued resume (pinned by `tests/unit/spawn-entry-point-pari
   Stop landed and it takes input. The drain can be hours away. Waiting for the drain once held
   a week-old Stop script note through a whole session and pasted it into the user's reply slot. The
   turn wait reads the hold again on every check, so a turn a finishing shell wakes moves the work
-  serial and the paste waits for that turn's end.
+  serial and the paste waits for that turn's end. A message a person sends to such a session while
+  it is queued or starting (`sentToSession`) is the exception: they asked for a turn, so it goes
+  once the agent runs, and older held messages go with it in the same paste. That opens the session
+  for the one hand-over. A message held later, that nobody sent to it, waits for the turn end.
 - **A startup recovery that replays a queued resume's owed column message** (see
   [Resume](resume.md#a-queued-resume-owes-its-columns-message)) builds no opening of its own. It
   reuses the queued record's prompt, which already carries the held messages that rode the queued
@@ -172,7 +198,8 @@ queued session's promotion, startup recovery, the legacy Start agent row) it wai
 pastes what is still held once the agent's turn has settled and the keystroke scheduler holds
 nothing for the task. Like every automated paste, it also waits on the
 [automated keys guard](../automations/command-injection.md), which holds it while an agent that
-reports its start has not shown it started. A paste never cancels the opening message's keystrokes; a second fresh
+reports its start has not shown it started, while a permission prompt is open, and while a tool
+call has no end. A paste never cancels the opening message's keystrokes; a second fresh
 keystroke burst would. Every agent reaches `idle` for that wait, through its hooks or the PTY
 silence timer of `ActivityDetection.pty`. The wait asks for 1.5 s of PTY quiet too, and gives that
 up after `PAINT_GIVE_UP_MS` (120 s) of idle: a resumed Claude repaints its status line while its
@@ -184,7 +211,8 @@ turn and a handoff's paste. A delivery that carries them inside an opening messa
 handoff's history pointer, still logs as `automation:<task>`.
 
 A start that opened on an expired conversation's recap delivers none of them: they wait for the
-next start, as the column's messages do. A return recap holds nothing back (see
+next start, as the column's messages do, unless a person sends one to that session before its agent
+runs (`sentToSession`). A return recap holds nothing back (see
 [Resume](resume.md#a-return-to-the-main-conversation-opens-on-a-recap)). Ahead of a plain-text
 lead it rides the same opening message, before the lead and the held messages. Ahead of a slash
 command it is the resume's whole prompt, so the command goes once the recap's turn ends and the
@@ -211,7 +239,8 @@ rather than being lost. A claim settles exactly once:
   go once. An adapter with no start signal commits at the first run, as it cannot say more.
 - **release** when nothing of them reached the agent. The delivery report says so with
   `textReachedAgent: false`: a superseded paste or keystroke burst, a session gone, a turn wait
-  that ended `exited` or `timeout`, a CLI that never came alive. Pausing a task during its first
+  that ended `exited` or `timeout`, a CLI that never came alive, or a session that exited while the
+  keys guard still held the paste before its first byte. Pausing a task during its first
   turn does not lose its held messages. A release from the start path flushes again if an agent is
   live by then; one from the late flush never does, so a paste that keeps failing cannot loop.
 - **fail** when typing began and did not finish.

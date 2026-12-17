@@ -5,6 +5,7 @@ import { isLiveSessionStatus } from '../../shared/sessions/session-liveness';
 import { agentRegistry } from '../agent/agent-registry';
 import { planApprovalDecisionPath, type PlanApprovalDecision } from '../agent/shared/plan-approval-hook';
 import type { IpcContext } from '../ipc/ipc-context';
+import { openReadBlockingRename } from '../open-reads';
 import { safeWriteJson } from '../safe-write';
 import { newDecisionReadCache, readPlanApprovalDecision, type DecisionReadCache } from './read-decision';
 import { notifyWorkflowsReadingBoard } from './workflow-plan-approval';
@@ -214,7 +215,8 @@ export class PlanApprovalWriter {
     return agentName ? agentRegistry.get(agentName)?.supportsPlanAutoApproval === true : false;
   }
 
-  private write(sessionId: string, cache: DecisionReadCache): void {
+  /** `waitForRead` is false only for the try that follows a wait, so a read that never ends delays a write once. */
+  private write(sessionId: string, cache: DecisionReadCache, waitForRead = true): void {
     const tracked = this.sessions.get(sessionId);
     if (!tracked) return;
     let decision: PlanApprovalDecision;
@@ -239,6 +241,14 @@ export class PlanApprovalWriter {
         console.warn(`[plan-approval] Session ${sessionId.slice(0, 8)} has no session folder (path from ${tracked.folderSource}), so no decision was written`);
       }
       this.scheduleRetry();
+      return;
+    }
+    // A WSL hook is reading the file (`wsl-hook-inbox.ts`), which on Windows blocks the
+    // rename. The write after the wait decides again, and one whose read is still open after
+    // `open-reads.ts` gave up on it fails and reports like any other.
+    const openRead = waitForRead ? openReadBlockingRename(tracked.decisionPath) : null;
+    if (openRead) {
+      void openRead.then(() => this.write(sessionId, newDecisionReadCache(), false));
       return;
     }
     // A folder that goes after the check fails here as a normal, reported write.

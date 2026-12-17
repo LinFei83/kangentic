@@ -36,7 +36,7 @@ describe('local artifacts store bookkeeping', () => {
 
   beforeEach(() => {
     list.mockClear();
-    useLocalArtifactsStore.setState({ byKey: {}, requestNumbers: {}, imports: {}, stills: {}, building: {}, sends: {} });
+    useLocalArtifactsStore.setState({ byKey: {}, requestNumbers: {}, imports: {}, stills: {}, building: {}, buildEndsAhead: {}, sends: {} });
   });
 
   afterEach(() => {
@@ -161,6 +161,57 @@ describe('local artifacts store bookkeeping', () => {
       expect(useLocalArtifactsStore.getState().building[key]).toBeUndefined();
     });
 
+    it('ends a build only on main\'s end for its own session and artifact', async () => {
+      stubApi({ send: vi.fn(async () => ({ outcome: 'sent', sessionId: 's1' })) });
+      await useLocalArtifactsStore.getState().send('p1', 't1', input);
+      const key = localArtifactsKey('p1', 't1');
+      const store = useLocalArtifactsStore.getState();
+
+      // An end for another agent's turn, or another artifact's send, is not this build's.
+      store.applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a1', sessionId: 's2' });
+      store.applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a2', sessionId: 's1' });
+      expect(useLocalArtifactsStore.getState().building[key]).toMatchObject({ sessionId: 's1', artifactId: 'a1' });
+
+      store.applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a1', sessionId: 's1' });
+      expect(useLocalArtifactsStore.getState().building[key]).toBeUndefined();
+    });
+
+    it('ends a build whose end arrived before the send answered, after one render', async () => {
+      vi.useFakeTimers();
+      try {
+        let answer: (result: ArtifactSendResult) => void = () => {};
+        stubApi({ send: vi.fn(() => new Promise<ArtifactSendResult>((resolve) => { answer = resolve; })) });
+        const key = localArtifactsKey('p1', 't1');
+        const sending = useLocalArtifactsStore.getState().send('p1', 't1', input);
+
+        // A short turn: main's end comes before the paste's proof it submitted, so before the reply.
+        useLocalArtifactsStore.getState().applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a1', sessionId: 's1' });
+        answer({ outcome: 'sent', sessionId: 's1' });
+        await sending;
+        expect(useLocalArtifactsStore.getState().building[key]).toMatchObject({ sessionId: 's1', artifactId: 'a1' });
+
+        await vi.runAllTimersAsync();
+        expect(useLocalArtifactsStore.getState().building[key]).toBeUndefined();
+        expect(useLocalArtifactsStore.getState().buildEndsAhead[key]).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps a build when the end that came first was another session\'s, or before the send began', async () => {
+      const key = localArtifactsKey('p1', 't1');
+      // An end left over from before this send is forgotten when the send begins.
+      useLocalArtifactsStore.getState().applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a1', sessionId: 's1' });
+      let answer: (result: ArtifactSendResult) => void = () => {};
+      stubApi({ send: vi.fn(() => new Promise<ArtifactSendResult>((resolve) => { answer = resolve; })) });
+      const sending = useLocalArtifactsStore.getState().send('p1', 't1', input);
+      useLocalArtifactsStore.getState().applyBuildEnded({ projectId: 'p1', taskId: 't1', artifactId: 'a1', sessionId: 's2' });
+      answer({ outcome: 'sent', sessionId: 's1' });
+      await sending;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(useLocalArtifactsStore.getState().building[key]).toMatchObject({ sessionId: 's1', artifactId: 'a1' });
+    });
+
     it('takes a null newest version for an artifact the store does not hold', async () => {
       stubApi({ send: vi.fn(async () => ({ outcome: 'sent', sessionId: 's2' })) });
       await useLocalArtifactsStore.getState().send('p1', 't1', input);
@@ -191,6 +242,10 @@ describe('local artifacts store bookkeeping', () => {
     const made = artifact({ id: 'fresh', versions: [] });
     const newCanvas = vi.fn(async () => made);
     stubApi({ newCanvas });
+    // The view that asks for one has listed the task, which is what a list again is for.
+    list.mockResolvedValueOnce([]);
+    await useLocalArtifactsStore.getState().fetchTask('p1', 't1');
+    list.mockClear();
     list.mockResolvedValue([made]);
     const result = await useLocalArtifactsStore.getState().newCanvas('p1', 't1');
     expect(result.id).toBe('fresh');

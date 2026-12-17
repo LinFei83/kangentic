@@ -997,6 +997,9 @@ export class TransitionEngine {
     // once for this spawn. A distro CLI runs in that distro's shell, whatever
     // the Terminal setting says.
     const spawnCli = await resolveSpawnCli({ projectPath: appConfig.projectPath, cwd, adapter, cliPathOverride });
+    // Detection can wait seconds for a CLI an update is replacing, and a cancelled start writes no trust
+    // entry and shows no "not found".
+    signal?.throwIfAborted();
     if (!spawnCli) throw new AgentCliNotFoundError(agentName, adapter.displayName);
     const { remoteLaunch, cliTarget } = spawnCli;
     const detectedCliPath = spawnCli.cliPath;
@@ -1161,7 +1164,7 @@ export class TransitionEngine {
         const onMainSession = isolatedSwimlaneId === null;
         console.log(
           `[spawnAgent] Resume replaced by a fresh session for task ${task.id.slice(0, 8)}:`
-          + ` agent session ${resumedAgentSessionId.slice(0, 8)} was deleted by ${adapter.displayName}`
+          + ` the ${adapter.displayName} conversation ${resumedAgentSessionId.slice(0, 8)} is gone`
           + ` (last active ${lastActiveAt ?? 'unknown'})`,
         );
         // `forceFresh` retires the old record (kept, marked exited) and
@@ -1761,6 +1764,8 @@ export class TransitionEngine {
     if (intent.mode === 'resume') return null;
 
     const detection = await adapter.detect(appConfig.cliPathOverrides[agentName] ?? null);
+    // As in `spawnAgentWithPull`: the wait for an update can outlast the start.
+    signal?.throwIfAborted();
     if (!detection.found || !detection.path) return null;
     const cliTarget = await resolveCliTarget(detection.path, adapter.supportsWslCli === true);
     const permissionMode = resolveEffectivePermissionMode(

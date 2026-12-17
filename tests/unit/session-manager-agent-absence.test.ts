@@ -132,6 +132,7 @@ import type { ManagedSession } from '../../src/main/pty/session-registry';
 import type { SessionIdCaptureSource } from '../../src/main/pty/lifecycle/session-id-manager';
 import { PromptReason, type AgentParser } from '../../src/shared/types';
 import type { ProcessInfo } from '../../src/main/activity-engine/background-shell/process-tree';
+import type { HostProcessInfo } from '../../src/main/pty/host/protocol';
 
 /** Mirrors AGENT_SPAWN_GRACE_MS in session-manager.ts (module-private). */
 const SPAWN_GRACE_MS = 30_000;
@@ -257,6 +258,68 @@ describe('SessionManager agent-absence wiring', () => {
       seedSession({ startedAt: new Date().toISOString(), agentStartObservedAt: Date.now() });
       answer([SHELL]);
       expect(await manager.hasAgentLeft('session-1')).toBe(true);
+    });
+
+    // The first frame's stand-in Prompt is the only sign an agent like Codex gives before its
+    // first message, and the shell's own output makes it. Read once, a listing taken as the shell
+    // runs the launch line finds no agent yet, and a healthy Design agent was ended as it started.
+    it('waits for the process of an agent only a stand-in says ran', async () => {
+      vi.useFakeTimers();
+      seedSession({ startedAt: new Date().toISOString(), agentHookObservedAt: Date.now() });
+      answer([SHELL]);
+      const left = manager.hasAgentLeft('session-1');
+      await vi.advanceTimersByTimeAsync(1_000);
+      answer([SHELL, CLI]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await left).toBe(false);
+    });
+
+    it('is true when that process never appears', async () => {
+      vi.useFakeTimers();
+      seedSession({ startedAt: new Date().toISOString(), agentHookObservedAt: Date.now() });
+      answer([SHELL]);
+      const left = manager.hasAgentLeft('session-1');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await left).toBe(true);
+    });
+  });
+
+  describe('awaitStartupDrawn, asked before the first paste', () => {
+    function startWait(): { done: () => boolean; stop: () => void } {
+      const stop = new AbortController();
+      let done = false;
+      void manager.awaitStartupDrawn('session-1', stop.signal).then(() => { done = true; });
+      return { done: () => done, stop: () => stop.abort() };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      seedSession();
+    });
+
+    it('holds while the agent draws and ends once it goes quiet, empty repaints aside', async () => {
+      const wait = startWait();
+      for (let frame = 0; frame < 4; frame += 1) {
+        await vi.advanceTimersByTimeAsync(400);
+        manager.emit('data-tap', 'session-1', 'OpenAI Codex');
+      }
+      expect(wait.done()).toBe(false);
+      for (let frame = 0; frame < 7; frame += 1) {
+        manager.emit('data-tap', 'session-1', '\x1b[?2026h\x1b[?2026l');
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      expect(wait.done()).toBe(true);
+    });
+
+    it('gives up on an agent that draws nothing, and ends at once when the start is given up', async () => {
+      const silent = startWait();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(silent.done()).toBe(true);
+
+      const stopped = startWait();
+      stopped.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stopped.done()).toBe(true);
     });
   });
 
@@ -507,7 +570,7 @@ describe('SessionManager agent-absence wiring', () => {
      */
     describe('whether an agent process existed when the launch was ended', () => {
       const SHELL_PID = 4242;
-      let answerListing: (rows: ProcessInfo[]) => void;
+      let answerListing: (rows: HostProcessInfo[]) => void;
       let failListing: (error: Error) => void;
       let listProcesses: ReturnType<typeof vi.fn>;
 
@@ -550,6 +613,16 @@ describe('SessionManager agent-absence wiring', () => {
         expect(listProcesses).toHaveBeenCalledTimes(1);
         // The listing has not answered, and the shell was closed anyway.
         expect(killedPtys).toEqual([SHELL_PID]);
+      });
+
+      // Sentry DESKTOP-76 and DESKTOP-2J: both kills on Windows read `unknown`.
+      it('names the shell it is about to kill, and reads the agent it left from a listing without it', async () => {
+        const session = seedAbandonable();
+        manager.kill('session-1');
+        expect(listProcesses).toHaveBeenCalledWith(SHELL_PID);
+        answerListing([{ pid: 5000, ppid: SHELL_PID, comm: 'claude', startedByShell: true }]);
+
+        expect(await exitAfterEnd(session)).toMatchObject({ ended_by: 'kill', agent_process: 'present' });
       });
 
       it('reads unknown when the read fails', async () => {
@@ -757,6 +830,73 @@ describe('SessionManager agent-absence wiring', () => {
       manager.noteAgentExitedAtStart('session-1');
       expect(reportHandledError).toHaveBeenCalledTimes(1);
       expect((reportHandledError.mock.calls[0][0] as Error).name).toBe('AgentLaunchAgentExitedError');
+    });
+
+    describe('a Design agent gone before its input box', () => {
+      /** One that showed it ran, with what it printed still in the host. */
+      function seedDesignAgent(overrides: Partial<ManagedSession> = {}): ManagedSession {
+        vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue('could not draw Acme billing\r\n$ ');
+        return seedSession({
+          agentName: 'claude', startPath: 'design_agent', transient: true, designAgentFor: 'task-1',
+          firstOutputAt: Date.now(), agentRanAt: Date.now(), agentStartObservedAt: Date.now(), ...overrides,
+        });
+      }
+      function endLaunch(session: ManagedSession): void {
+        (manager as unknown as {
+          noteLaunchEnded(row: ManagedSession, ending: { exitCode: number; signal: number | null; intentional: boolean }): void;
+        }).noteLaunchEnded(session, { exitCode: 1, signal: null, intentional: false });
+      }
+
+      it.each([
+        { how: 'left its shell open', overrides: {}, unwatched: false, level: 'error', exitTags: { exit_by: 'agent' } },
+        { how: 'took its shell with it', overrides: { status: 'exited', pty: null, exitCode: 1 } as Partial<ManagedSession>, unwatched: false, level: 'error', exitTags: { exit_by: 'pty', exit_code: '1' } },
+        { how: 'nobody had messaged', overrides: {}, unwatched: true, level: 'warning', exitTags: { exit_by: 'agent' } },
+      ])('is sent once when it $how, at $level, with none of its output', async ({ overrides, unwatched, level, exitTags }) => {
+        const session = seedDesignAgent(overrides);
+        // The exit's own report says nothing, because the agent ran.
+        endLaunch(session);
+        expect(reportHandledError).not.toHaveBeenCalled();
+
+        manager.noteDesignAgentExitedAtStart('session-1', unwatched);
+        // A report starts its read of the output at once, so the same read says nothing else started one.
+        const read = session.launchOutputRead;
+        expect(read).toBeDefined();
+        manager.noteDesignAgentExitedAtStart('session-1', unwatched);
+        endLaunch(session);
+        expect(session.launchOutputRead).toBe(read);
+        await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalled());
+
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        const [error, tags, , fingerprint, sentLevel] = reportHandledError.mock.calls[0];
+        expect(error.message).toBe('Agent launch failed: agent_exited (other)');
+        expect(tags).toMatchObject({ stage: 'agent_exited', agent: 'claude', start_path: 'design_agent', ...exitTags });
+        expect(sentLevel).toBe(level);
+        expect(fingerprint.includes('unwatched')).toBe(unwatched);
+        expect(JSON.stringify(reportHandledError.mock.calls)).not.toContain('Acme');
+      });
+
+      it('keeps the report of one somebody waited on when an unwatched one went first', async () => {
+        seedDesignAgent();
+        manager.noteDesignAgentExitedAtStart('session-1', true);
+        seedDesignAgent({ id: 'session-2' });
+        manager.noteDesignAgentExitedAtStart('session-2', false);
+        await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(2));
+        expect(reportHandledError.mock.calls.map((call) => call[4])).toEqual(['warning', 'error']);
+      });
+
+      it.each([
+        { label: 'one stopped on purpose', overrides: { status: 'exited', pty: null, exitCode: 1, intentionalExit: true } as Partial<ManagedSession>, quitting: false },
+        { label: 'one lost with the pty host', overrides: { status: 'exited', pty: null, exitCode: PTY_HOST_LOST_EXIT_CODE } as Partial<ManagedSession>, quitting: false },
+        { label: 'one a quit ended', overrides: {}, quitting: true },
+      ])('sends nothing for $label', ({ overrides, quitting }) => {
+        const session = seedDesignAgent(overrides);
+        shutdown.active = quitting;
+        manager.noteDesignAgentExitedAtStart('session-1', false);
+        // No report was claimed and no read of the output began, so none can follow.
+        expect(session.launchFailureNoted).not.toBe(true);
+        expect(session.launchOutputRead).toBeUndefined();
+        expect(reportHandledError).not.toHaveBeenCalled();
+      });
     });
 
     // Sentry DESKTOP-4Z: the death at start is settled minutes after the exit, by
@@ -1510,6 +1650,33 @@ describe('SessionManager agent-absence wiring', () => {
       // A look, not a report: the sweep reports once, when it judges.
       expect(reportHandledError).not.toHaveBeenCalled();
       expect(session.launchFailureNoted).toBeUndefined();
+    });
+
+    describe('a shell refusing a word the person typed', () => {
+      const refusalOutput = '$ clear; claude --x\r\nzsh: command not found: lss\r\n$ ';
+      const grace = { reportsAgentStart: true, startedAt: insideStartBound(), firstOutputAt: Date.now() - (SPAWN_GRACE_MS + 3_000), typedLine: 'clear; claude --x' };
+
+      it('is not taken for the launch failing, so a live agent is not retired over a typo', async () => {
+        const session = seedSession({ ...grace, hasUserInput: true });
+        const read = vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue(refusalOutput);
+
+        outputSeen();
+        await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(session.launchFailureIdentifiedAt).toBeUndefined();
+        expect(requestAgentAbsenceCheck).not.toHaveBeenCalled();
+      });
+
+      it('is judged as the launch failing when nobody typed, which is the control', async () => {
+        seedSession({ ...grace });
+        vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue(refusalOutput);
+
+        outputSeen();
+
+        await vi.waitFor(() => expect(isCandidate()).toBe(true));
+        expect(requestAgentAbsenceCheck).toHaveBeenCalledWith('session-1');
+      });
     });
 
     it('keeps waiting on output that names no cause', async () => {

@@ -1,3 +1,5 @@
+import { stripAnsiSequences } from './buffer/spawn-handoff';
+
 /**
  * Output-settle handshake: wait until the TUI has actually rendered a
  * response to bytes we just wrote, rather than sleeping on the wall clock.
@@ -9,12 +11,16 @@
  * settle waits for the render itself, so it is fast when the machine is fast
  * and patient when it is not.
  *
- * Three outcomes, all bounded:
+ * Four outcomes, all bounded:
  *   - `idle`       data arrived, then `idleMs` of quiet. The happy path.
  *   - `cap`        data arrived but never went quiet (busy session). Bounded
  *                  by `capMs`.
  *   - `floor-only` no data ever arrived (hookless agent, dead TUI). Bounded
  *                  by `capMs`, floored by `floorMs`.
+ *   - `exited`     the session ended. At once, whatever the floor: nothing is
+ *                  left to draw or to write to.
+ *
+ * A chunk that draws nothing (`drawsNothing`) is not data here.
  *
  * WHICH EVENT TO OBSERVE is the caller's decision and it matters:
  * `SessionManager`'s `'data'` event is gated on renderer focus
@@ -26,6 +32,21 @@
  * floor for exactly the sessions it cares about. See the comment on
  * `focusedSessionIds` in `session-manager.ts`.
  */
+
+/** A synchronized frame's markers (DEC 2026) and the cursor's show and hide. */
+const FRAME_MARKERS = /\x1b\[\?(?:2026|25)[hl]/g;
+
+/**
+ * Whether a chunk repaints without changing the screen: frame markers with
+ * nothing between them, as Codex sends while it reads keys. It says the program
+ * is alive, not that it answered what was written.
+ */
+export function drawsNothing(chunk: unknown): boolean {
+  return typeof chunk === 'string' && chunk.replace(FRAME_MARKERS, '') === '';
+}
+
+/** How much output `until` is matched against, escapes included: room for a phrase split between chunks. */
+const RECENT_OUTPUT_CHARACTERS = 8_000;
 
 /** Structural view of the emitter, so tests and rigs can supply a stub. */
 export interface OutputSettleSource {
@@ -42,7 +63,7 @@ export interface OutputSettleSource {
 export interface OutputSettleResult {
   waitedMs: number;
   observedOutput: boolean;
-  reason: 'idle' | 'cap' | 'floor-only';
+  reason: 'idle' | 'cap' | 'floor-only' | 'exited';
 }
 
 /** Stage at which an abort landed, so callers can build a precise message. */
@@ -58,6 +79,11 @@ export interface OutputSettleOptions {
   idleMs: number;
   /** Upper bound on the whole wait, whether or not output is ever seen. */
   capMs: number;
+  /**
+   * Text to wait for, matched with escapes and spaces removed: output before it
+   * does not count. `capMs` still ends the wait.
+   */
+  until?: RegExp;
   /** Lower bound on the whole wait. Use 0 when no commit floor is needed. */
   floorMs: number;
   signal: AbortSignal;
@@ -74,7 +100,7 @@ export function waitForOutputSettle(
   sessionId: string,
   options: OutputSettleOptions,
 ): Promise<OutputSettleResult> {
-  const { event, idleMs, capMs, floorMs, signal, abortError } = options;
+  const { event, idleMs, capMs, until, floorMs, signal, abortError } = options;
 
   return new Promise<OutputSettleResult>((resolve, reject) => {
     if (signal.aborted) {
@@ -84,6 +110,8 @@ export function waitForOutputSettle(
 
     const start = Date.now();
     let observedOutput = false;
+    /** The stream's recent output as it came, while `until` has not shown: an escape can be split between chunks too. */
+    let recentOutput = '';
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let capTimer: ReturnType<typeof setTimeout> | null = null;
     let resolved = false;
@@ -91,6 +119,7 @@ export function waitForOutputSettle(
 
     const cleanup = (): void => {
       source.off(event, onData);
+      source.off('exit', onExit);
       releaseTap?.();
       signal.removeEventListener('abort', onAbort);
       if (idleTimer) clearTimeout(idleTimer);
@@ -125,9 +154,21 @@ export function waitForOutputSettle(
 
     const onData = (...args: unknown[]): void => {
       if (args[0] !== sessionId) return;
+      if (drawsNothing(args[1])) return;
+      if (until && !observedOutput) {
+        recentOutput = (recentOutput + String(args[1])).slice(-RECENT_OUTPUT_CHARACTERS);
+        if (stripAnsiSequences(recentOutput).replace(/\s/g, '').search(until) === -1) return;
+      }
       observedOutput = true;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => finish('idle'), idleMs);
+    };
+
+    const onExit = (...args: unknown[]): void => {
+      if (args[0] !== sessionId || resolved) return;
+      resolved = true;
+      cleanup();
+      resolve({ waitedMs: Date.now() - start, observedOutput, reason: 'exited' });
     };
 
     const onAbort = (): void => {
@@ -138,6 +179,7 @@ export function waitForOutputSettle(
     };
 
     source.on(event, onData);
+    source.on('exit', onExit);
     signal.addEventListener('abort', onAbort, { once: true });
     capTimer = setTimeout(() => {
       finish(observedOutput ? 'cap' : 'floor-only');

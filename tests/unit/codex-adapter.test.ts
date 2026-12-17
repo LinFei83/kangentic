@@ -1412,11 +1412,11 @@ describe('Codex Adapter', () => {
 
   describe('onWorktreeRemoved', () => {
     // Same CODEX_HOME sandboxing as the ensureTrust block above - this writes
-    // to and reads back the same config.toml. Codex trust is keyed per
-    // directory and cannot be inherited, so a worktree Kangentic deletes must
-    // have its trust table dropped or ~/.codex/config.toml accumulates one
-    // dead entry per task forever (463 entries on one developer machine
-    // before this existed - see codex-trust-manager.test.ts).
+    // to and reads back the same config.toml. Kangentic writes one trust table
+    // per task worktree, so a worktree it deletes must have its table dropped
+    // or ~/.codex/config.toml accumulates one dead entry per task forever
+    // (463 entries on one developer machine before this existed - see
+    // codex-trust-manager.test.ts).
     //
     // notify-adapters-worktree-removed.test.ts proves the fan-out calls
     // whatever `onWorktreeRemoved` a mocked adapter exposes; this proves the
@@ -1760,6 +1760,116 @@ describe('Codex Adapter', () => {
         await expect(scan).resolves.toBeNull();
       });
 
+      // Codex stamps session_meta with its launch, and it launches when the shell runs the typed
+      // line. A zsh on macOS ran it 30 to 60 s after the spawn, so the stamp fell past a window
+      // measured from the spawn, and the file stayed ruled out for the rest of the scan (Sentry
+      // DESKTOP-36 on 0.72.0, GitHub #1261). The file is seen here before the line's time is known.
+      describe('when the shell runs the typed line late', () => {
+        it('captures a rollout stamped 45 s in, once the line is known to have run at 44 s', async () => {
+          const id = '5e5e5e5e-6f6f-4070-8181-929292929292';
+          const spawnedAt = new Date();
+          let typedLineRanAt: Date | null = null;
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-slow-shell', shouldContinue: () => true, typedLineRanAt: () => typedLineRanAt,
+          });
+          await vi.advanceTimersByTimeAsync(45_000);
+          writeRollout(id, '/tmp/task-slow-shell', new Date(spawnedAt.getTime() + 45_000));
+          await vi.advanceTimersByTimeAsync(1_500);
+          typedLineRanAt = new Date(spawnedAt.getTime() + 44_000);
+          await vi.advanceTimersByTimeAsync(1_500);
+          await expect(scan).resolves.toBe(id);
+        });
+
+        // The line's recorded time is the first text after the shell's clear, which can follow
+        // Codex's launch stamp by seconds. So only the ceiling moves with it, never the floor.
+        it('captures a rollout stamped before the line\'s recorded time', async () => {
+          const id = 'd6d6d6d6-e7e7-48f8-8909-1a1a1a1a1a1a';
+          const spawnedAt = new Date();
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-stamp-before-output', shouldContinue: () => true,
+            typedLineRanAt: () => new Date(spawnedAt.getTime() + 44_000),
+          });
+          await vi.advanceTimersByTimeAsync(45_000);
+          writeRollout(id, '/tmp/task-stamp-before-output', new Date(spawnedAt.getTime() + 40_000));
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await expect(scan).resolves.toBe(id);
+        });
+
+        it('never takes a sibling launched after its window, however late its own line ran', async () => {
+          const spawnedAt = new Date();
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-slow-sibling', shouldContinue: () => true,
+            typedLineRanAt: () => new Date(spawnedAt.getTime() + 44_000),
+          });
+          await vi.advanceTimersByTimeAsync(80_000);
+          writeRollout('6f6f6f6f-7070-4181-9292-a3a3a3a3a3a3', '/tmp/task-slow-sibling', new Date(spawnedAt.getTime() + 80_000));
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await expect(scan).resolves.toBeNull();
+        });
+
+        it('keeps the spawn\'s window for a line run at once', async () => {
+          const ownId = '70707070-8181-4292-a3a3-b4b4b4b4b4b4';
+          const spawnedAt = new Date();
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-quick-shell', shouldContinue: () => true,
+            typedLineRanAt: () => new Date(spawnedAt.getTime() + 500),
+          });
+          writeRollout('81818181-9292-43a3-b4b4-c5c5c5c5c5c5', '/tmp/task-quick-shell', new Date(spawnedAt.getTime() + 31_500));
+          await vi.advanceTimersByTimeAsync(1_500);
+          writeRollout(ownId, '/tmp/task-quick-shell', new Date(spawnedAt.getTime() + 3_000));
+          await vi.advanceTimersByTimeAsync(1_500);
+          await expect(scan).resolves.toBe(ownId);
+        });
+
+        it('still captures a rollout inside the spawn window when the line\'s time is not a number', async () => {
+          const id = 'a3a3a3a3-b4b4-45c5-86d6-e7e7e7e7e7e7';
+          const spawnedAt = new Date();
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-nan-line', shouldContinue: () => true,
+            typedLineRanAt: () => new Date(Number.NaN),
+          });
+          writeRollout(id, '/tmp/task-nan-line', new Date(spawnedAt.getTime() + 3_000));
+          await vi.advanceTimersByTimeAsync(1_500);
+          await expect(scan).resolves.toBe(id);
+        });
+
+        // The rollout is read while unclaimed and past the ceiling, so it is held. Another session then
+        // claims it, and the ceiling moves past its stamp. The held file must stay passed over until the
+        // claim is dropped.
+        it('does not take a held rollout while another session has claimed it', async () => {
+          const id = 'b4b4b4b4-c5c5-46d6-87e7-f8f8f8f8f8f8';
+          const spawnedAt = new Date();
+          const claimed = new Set<string>();
+          let typedLineRanAt: Date | null = null;
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-held-claimed', shouldContinue: () => true,
+            claimedSessionIds: () => claimed, typedLineRanAt: () => typedLineRanAt,
+          });
+          let settled = false;
+          void scan.then(() => { settled = true; });
+          writeRollout(id, '/tmp/task-held-claimed', new Date(spawnedAt.getTime() + 45_000));
+          await vi.advanceTimersByTimeAsync(1_500);
+          claimed.add(id);
+          typedLineRanAt = new Date(spawnedAt.getTime() + 44_000);
+          await vi.advanceTimersByTimeAsync(4_500);
+          expect(settled).toBe(false);
+          claimed.delete(id);
+          await vi.advanceTimersByTimeAsync(1_500);
+          await expect(scan).resolves.toBe(id);
+        });
+
+        it('keeps the spawn\'s window while the line\'s time is never known', async () => {
+          const spawnedAt = new Date();
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd: '/tmp/task-no-line', shouldContinue: () => true, typedLineRanAt: () => null,
+          });
+          await vi.advanceTimersByTimeAsync(45_000);
+          writeRollout('92929292-a3a3-44b4-c5c5-d6d6d6d6d6d6', '/tmp/task-no-line', new Date(spawnedAt.getTime() + 45_000));
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await expect(scan).resolves.toBeNull();
+        });
+      });
+
       // Each of these watches the parser's own file reads, so a regression that stops
       // remembering a ruled-out file shows as a second read of the same path.
       describe('across passes of one scan', () => {
@@ -1787,6 +1897,81 @@ describe('Codex Adapter', () => {
           await vi.advanceTimersByTimeAsync(4_500);
           expect(countCallsFor(openSpy, filePath)).toBe(1);
           void scan;
+        });
+
+        it('reads a rollout of this folder stamped past the ceiling once, however many passes follow', async () => {
+          const cwd = '/tmp/task-held-once';
+          const spawnedAt = new Date();
+          const filePath = writeRollout('c5c5c5c5-d6d6-47e7-88f8-090909090909', cwd, new Date(spawnedAt.getTime() + 45_000));
+          const openSpy = vi.spyOn(fs, 'openSync');
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd, shouldContinue: () => true, typedLineRanAt: () => null,
+          });
+          await vi.advanceTimersByTimeAsync(9_000);
+          expect(countCallsFor(openSpy, filePath)).toBe(1);
+          void scan;
+        });
+
+        it('reads a rollout that may be another session\'s once, and takes it once it may not', async () => {
+          const id = 'd7d7d7d7-e8e8-49f9-8a0a-1b1b1b1b1b1b';
+          const cwd = '/tmp/task-in-doubt';
+          const spawnedAt = new Date();
+          const createdAt = new Date(spawnedAt.getTime() + 3_000);
+          const filePath = writeRollout(id, cwd, createdAt);
+          const openSpy = vi.spyOn(fs, 'openSync');
+          const mayBeAnotherSessions = vi.fn().mockReturnValue(true);
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd, shouldContinue: () => true, mayBeAnotherSessions,
+          });
+          await vi.advanceTimersByTimeAsync(5_500);
+          expect(mayBeAnotherSessions.mock.calls.length).toBeGreaterThan(3);
+          expect(mayBeAnotherSessions).toHaveBeenLastCalledWith({ agentSessionId: id, startedAt: createdAt });
+          expect(countCallsFor(openSpy, filePath)).toBe(1);
+          mayBeAnotherSessions.mockReturnValue(false);
+          await vi.advanceTimersByTimeAsync(1_500);
+          await expect(scan).resolves.toBe(id);
+          expect(countCallsFor(openSpy, filePath)).toBe(1);
+        });
+
+        it('never asks about a rollout stamped past the ceiling, and asks once the ceiling moves past it', async () => {
+          const id = 'e8e8e8e8-f9f9-4a0a-8b1b-2c2c2c2c2c2c';
+          const cwd = '/tmp/task-past-ceiling';
+          const spawnedAt = new Date();
+          writeRollout(id, cwd, new Date(spawnedAt.getTime() + 45_000));
+          const mayBeAnotherSessions = vi.fn().mockReturnValue(false);
+          let typedLineRanAt: Date | null = null;
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd, shouldContinue: () => true, typedLineRanAt: () => typedLineRanAt, mayBeAnotherSessions,
+          });
+          await vi.advanceTimersByTimeAsync(9_000);
+          expect(mayBeAnotherSessions).not.toHaveBeenCalled();
+          typedLineRanAt = new Date(spawnedAt.getTime() + 44_000);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(mayBeAnotherSessions).toHaveBeenCalledWith({ agentSessionId: id, startedAt: new Date(spawnedAt.getTime() + 45_000) });
+          await expect(scan).resolves.toBe(id);
+        });
+
+        it('never asks about a held rollout whose id another session now claims, and asks again once it is released', async () => {
+          const id = 'f9f9f9f9-0a0a-4b1b-8c2c-3d3d3d3d3d3d';
+          const cwd = '/tmp/task-held-claim-asked';
+          const spawnedAt = new Date();
+          writeRollout(id, cwd, new Date(spawnedAt.getTime() + 3_000));
+          const claimed = new Set<string>();
+          const mayBeAnotherSessions = vi.fn().mockReturnValue(true);
+          const scan = CodexSessionHistoryParser.captureSessionIdFromFilesystem({
+            spawnedAt, cwd, shouldContinue: () => true, claimedSessionIds: () => claimed, mayBeAnotherSessions,
+          });
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(mayBeAnotherSessions).toHaveBeenCalled();
+          claimed.add(id);
+          mayBeAnotherSessions.mockClear();
+          await vi.advanceTimersByTimeAsync(4_500);
+          expect(mayBeAnotherSessions).not.toHaveBeenCalled();
+          claimed.delete(id);
+          mayBeAnotherSessions.mockReturnValue(false);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(mayBeAnotherSessions).toHaveBeenCalled();
+          await expect(scan).resolves.toBe(id);
         });
 
         it('reads a complete first line that is not JSON once, however many passes follow', async () => {
@@ -1870,11 +2055,8 @@ describe('Codex Adapter', () => {
         let capturedIds: Map<string, string>;
         let warnings: string[];
 
-        beforeEach(() => {
-          openTerminals = new Set();
-          capturedIds = new Map();
-          warnings = [];
-          manager = new SessionIdManager({
+        function makeSharedRootManager(mayHaveBeenPrompted?: (sessionId: string) => boolean): SessionIdManager {
+          return new SessionIdManager({
             hasAgentSessionId: (sessionId) => capturedIds.has(sessionId),
             notifyAgentSessionId: (sessionId, capturedId) => { capturedIds.set(sessionId, capturedId); },
             sessionExists: (sessionId) => openTerminals.has(sessionId),
@@ -1882,7 +2064,15 @@ describe('Codex Adapter', () => {
             claimedSessionIdsBesides: (sessionId) => new Set(
               [...capturedIds].filter(([holder]) => holder !== sessionId).map(([, claimedId]) => claimedId),
             ),
+            mayHaveBeenPrompted,
           });
+        }
+
+        beforeEach(() => {
+          openTerminals = new Set();
+          capturedIds = new Map();
+          warnings = [];
+          manager = makeSharedRootManager();
           vi.spyOn(console, 'warn').mockImplementation((message: unknown) => { warnings.push(String(message)); });
           vi.spyOn(console, 'log').mockImplementation(() => {});
         });
@@ -1942,6 +2132,31 @@ describe('Codex Adapter', () => {
           await vi.advanceTimersByTimeAsync(10_000);
 
           expect([...capturedIds]).toEqual([[owner, rolloutId]]);
+        });
+
+        // GitHub #1291. The older terminal's scan meets the newer one's rollout first, inside its
+        // own window. It used to take that match, drop it, and stop.
+        it('never takes the newer terminal\'s rollout, and still gets its own, when they started 18 s apart', async () => {
+          const olderRolloutId = 'dfdfdfdf-e0e0-41f1-8202-131313131313';
+          const prompted = new Set<string>();
+          manager = makeSharedRootManager((sessionId) => prompted.has(sessionId));
+          const startedAtMs = Date.now();
+          openTerminal(olderTerminal);
+          await vi.advanceTimersByTimeAsync(18_000);
+          openTerminal(newerTerminal);
+          await vi.advanceTimersByTimeAsync(10_000);
+          // Both were typed into, so only the stamps tell the rollouts apart.
+          prompted.add(olderTerminal);
+          prompted.add(newerTerminal);
+          codexWritesRollout(new Date(startedAtMs + 18_300));
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect([...capturedIds]).toEqual([]);
+
+          const olderPath = writeRollout(olderRolloutId, cwd, new Date(startedAtMs + 300));
+          const now = new Date();
+          fs.utimesSync(olderPath, now, now);
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(Object.fromEntries(capturedIds)).toEqual({ [olderTerminal]: olderRolloutId, [newerTerminal]: rolloutId });
         });
       });
     });
@@ -2178,8 +2393,8 @@ describe('agent-display-name - codex entry', () => {
 });
 
 describe('CodexAdapter.locateSessionHistoryFile - any day, no wait', () => {
-  // It used to be the live-telemetry locate, which looks only in today's and
-  // yesterday's UTC folders and polls 5 s for anything older. Every on-demand
+  // It used to be the live-telemetry locate, which looks only in the folders
+  // around today and polls 5 s for anything older. Every on-demand
   // read of an older conversation (the index, the archive, the handoff, a
   // Command Terminal's Earlier conversations row) then found nothing.
   const ROLLOUT_ID = '019df02a-e744-7de2-8f30-63d9ae3ab36a';

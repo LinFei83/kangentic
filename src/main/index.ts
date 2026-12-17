@@ -41,6 +41,7 @@ import { startMcpHttpServer, type McpHttpServerHandle } from './agent/mcp-http-s
 import { ARTIFACT_VIEWER_FOLDER, closeArtifactServer, configureArtifactServer } from './artifacts/local/artifact-server';
 import { setMcpRelayServer } from './pty/readers/wsl-mcp-relay';
 import { holdTaskMessage } from './held-messages/held-messages';
+import { designAgentGateway } from './artifacts/design-agent-send';
 import { recordMcpServerStartFailure } from './agent/mcp-server-start-failure';
 import { readBrowserAutomationConfig } from './browser/browser-automation-config';
 import { browserPaneRegistry } from './browser/browser-pane-registry';
@@ -113,7 +114,7 @@ import { popOutWindowManager } from './pop-out/pop-out-window-manager';
 import { noteWake } from './browser/wake-clock';
 import { noteCpuSpeedLimit } from './browser/cpu-speed-limit';
 import { destroyAllLanes } from './browser/browser-lane-manager';
-import { markBrowserGuestWebContents } from './analytics/renderer-classification';
+import { markArtifactViewerWebContents, markBrowserGuestWebContents } from './analytics/renderer-classification';
 import { trackGuestCrash } from './browser/guest-crash-state';
 import { sweepOrphanedBrowserPartitions } from './browser/browser-partition-cleanup';
 import { loadReactDevTools } from './devtools';
@@ -776,6 +777,8 @@ app.on('web-contents-created', (_event, contents) => {
   // Browser pane: no pane tool shortcut is its, and it zooms its own canvas.
   // Electron hands back one Session per partition, so identity tells them apart.
   const isArtifactViewerGuest = contents.session === session.fromPartition(ARTIFACT_VIEWER_PARTITION);
+  // Its crash is filed apart from a crash in the user's own page.
+  if (isArtifactViewerGuest) markArtifactViewerWebContents(contents.id);
 
   // Drop the `Electron/` token from the guest's user agent, which some web
   // application firewalls reject as a bot (decision 41). This runs at guest
@@ -2248,6 +2251,7 @@ app.whenReady().then(async () => {
           sessionManager: ctx.sessionManager,
           terminalSubmit: ctx.terminalSubmit,
           holdTaskMessage: (input) => holdTaskMessage(ctx, input),
+          designAgent: designAgentGateway(ctx),
         };
       },
     );
@@ -2839,6 +2843,12 @@ function getShutdownDependencies() {
     deleteProjectFromIndex,
     stopUpdaterTimers,
     stopAnnouncementTimers,
+    // The context's manager goes last, so its value is the one left on disk if both hold the
+    // same project: windowConfigManager only stands in for it before the context exists.
+    flushProjectSettings: () => {
+      windowConfigManager.flushUnwrittenProjectOverrides();
+      getOptionalIpcContext()?.configManager.flushUnwrittenProjectOverrides();
+    },
     clearPendingTimers: () => {
       if (activateAllProjectsTimer) {
         clearTimeout(activateAllProjectsTimer);

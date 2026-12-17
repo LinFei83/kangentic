@@ -48,6 +48,11 @@ export interface AnswerAgentRowsProps {
    * Model row shows it as its placeholder and is optional, like Effort's default.
    */
   defaultModel?: string | null;
+  /**
+   * The effort the run takes when none is chosen (the Design agent's adapter pick), shown as
+   * the Effort row's placeholder while the chosen model offers it.
+   */
+  defaultEffort?: string | null;
 }
 
 /**
@@ -66,7 +71,7 @@ export interface AnswerAgentRowsProps {
  * where the run takes a model, are both required: nothing spends on an agent
  * nobody chose, and there is no project fallback.
  */
-export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, onChange, settingIds, testIdPrefix, unsetLabel, defaultModel = null }: AnswerAgentRowsProps) {
+export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, onChange, settingIds, testIdPrefix, unsetLabel, defaultModel = null, defaultEffort = null }: AnswerAgentRowsProps) {
   const { t } = useLingui();
   // The chosen agent: the configured one when it is installed and capable (the
   // caller's `capableAgents`), so a choice the picker cannot offer reads as
@@ -76,6 +81,9 @@ export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, 
     [capableAgents, choice.agent],
   );
   const chosenName = chosen?.name ?? null;
+  // Agents take seconds to detect after launch. Until then a stored choice has no row to show, and
+  // the unset label would name the wrong agent.
+  const choiceUnread = useConfigStore((state) => !state.agentListLoaded) && choice.agent !== null;
   const { info, models, supportsModelOverride } = useAgentCapabilityResolution(chosenName);
   // The chosen model's own levels when the CLI reports them per model (Droid),
   // else the agent's: the same rule the run applies before passing a level.
@@ -94,11 +102,11 @@ export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, 
   // model is required: nothing runs on a default nobody chose.
   const takesModel = chosen !== null && (interactive ? supportsModelOverride : chosen.answerCapabilities?.model === true);
   // Effort shows wherever the run passes it on AND the CLI reports levels.
-  // Unset runs at the adapter's recommended level (an answer run) or the CLI's
-  // own (an interactive one), shown as the placeholder, so leaving it alone is a
-  // choice the user can see.
+  // Unset runs at the adapter's recommended level (an answer run), the caller's
+  // default (the Design agent's) or the CLI's own (any other interactive one),
+  // shown as the placeholder, so leaving it alone is a choice the user can see.
   const takesEffort = chosen !== null && (interactive || chosen.answerCapabilities?.effort === true) && effortLevels.length > 0;
-  const recommendedEffort = interactive ? undefined : chosen?.answerCapabilities?.defaultEffort;
+  const recommendedEffort = interactive ? defaultEffort : chosen?.answerCapabilities?.defaultEffort;
   const effortDefault = recommendedEffort && effortLevels.includes(recommendedEffort) ? recommendedEffort : null;
   // The default model's name as the picker's row shows it ("Opus"), for the placeholder.
   // The version an alias runs today stays in the picker, so an unset field names
@@ -115,7 +123,7 @@ export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, 
           // than carrying a flag the new agent will reject.
           onChange={(next) => onChange({ agent: next === '' ? null : next, model: null, effort: null })}
           options={capableAgents.map((agent) => ({ value: agent.name, label: agent.displayName }))}
-          placeholder={unsetLabel ?? t`Choose an agent`}
+          placeholder={choiceUnread ? t`Checking...` : unsetLabel ?? t`Choose an agent`}
           placeholderVariant="muted"
           allowClear={unsetLabel !== undefined}
           testId={`${testIdPrefix}-agent`}
@@ -124,14 +132,15 @@ export function AnswerAgentRows({ choice, capability = 'answer', capableAgents, 
 
       {/* Rendered once the chosen agent's run takes a model, and REQUIRED then:
           there is no "agent default" to fall back on, for the same reason there
-          is no default agent. */}
+          is no default agent. Where unset is a real answer (the Design agent), the
+          agent runs on its own model and the row says so. */}
       {takesModel ? (
         <CardRow {...settingProps(settingIds.model)}>
           <ModelCombobox
             value={choice.model ?? ''}
             onChange={(next) => onChange({ model: next === '' ? null : next })}
             availableModels={models}
-            placeholder={modelDefault ?? t`Choose a model`}
+            placeholder={modelDefault ?? (unsetLabel === undefined ? t`Choose a model` : t`Agent default`)}
             placeholderVariant={modelDefault ? 'resolved' : 'muted'}
             testId={`${testIdPrefix}-model`}
             onOpen={() => useConfigStore.getState().rescanModels()}

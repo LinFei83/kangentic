@@ -27,6 +27,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import {
+  classifiedOutputOf,
   classifyLaunchOutput,
   isIdentifiedFailureClass,
   isLaunchRetryPointless,
@@ -276,6 +277,19 @@ describe('launchTagsOf', () => {
     expect(launchTagsOf(session({ startPath: 'retry' }), NOW).attempt).toBe('2');
   });
 
+  // Sentry DESKTOP-76 and 3Q on 0.72.0: nothing said whether the command was a program or a batch file.
+  it.each([
+    ['C:\\Users\\dev\\.local\\bin\\claude.EXE', 'exe'],
+    ['C:\\Users\\dev\\AppData\\Roaming\\npm\\claude.cmd', 'batch'],
+    ['C:\\tools\\claude.bat', 'batch'],
+    ['C:\\tools\\claude.ps1', 'ps1'],
+    ['/home/dev/.local/bin/claude', 'other'],
+    ['claude.cmd', 'unknown'],
+    [undefined, 'unknown'],
+  ])('says what kind of file the command %s is as %s', (agentCliPath, kind) => {
+    expect(launchTagsOf(session({ agentCliPath }), NOW).command_head_kind).toBe(kind);
+  });
+
   // Sentry DESKTOP-76: a Claude whose Git Bash hooks found no node never showed it
   // started, and only the late-id report said whether node was on PATH.
   describe('node_on_path, for an agent whose hooks start a bare node', () => {
@@ -319,6 +333,26 @@ describe('launchTagsOf', () => {
     it('sends nothing for an agent that does not say', () => {
       expect(launchTagsOf(session({ hookTrust: null }), NOW)).not.toHaveProperty('hook_trust');
       expect(launchTagsOf(session({}), NOW)).not.toHaveProperty('hook_trust');
+    });
+  });
+
+  // Sentry DESKTOP-4C on 0.72.0: a Codex start stopped at the folder trust screen, and no tag said
+  // whether Kangentic's entry for the folder had been written, skipped or had failed.
+  describe('folder_trust, for an agent that records trust for the folder before the spawn', () => {
+    it.each(['written', 'already_trusted', 'already_untrusted', 'untrusted_root', 'quote_in_path', 'write_failed', 'unknown'] as const)('sends the spawn\'s answer %s', (outcome) => {
+      expect(launchTagsOf(session({ folderTrust: outcome }), NOW).folder_trust).toBe(outcome);
+    });
+
+    it('reads other, never the value, when a folder reaches the stamp', () => {
+      const folder = '/home/dev/secret-project/.kangentic/worktrees/7' as unknown as 'written';
+      const tags = launchTagsOf(session({ folderTrust: folder }), NOW);
+      expect(tags.folder_trust).toBe('other');
+      expect(JSON.stringify(tags)).not.toContain('secret-project');
+    });
+
+    it('sends nothing for an agent that does not say', () => {
+      expect(launchTagsOf(session({ folderTrust: null }), NOW)).not.toHaveProperty('folder_trust');
+      expect(launchTagsOf(session({}), NOW)).not.toHaveProperty('folder_trust');
     });
   });
 
@@ -439,6 +473,9 @@ describe('launchTagsOf', () => {
     const tags = launchTagsOf(session({ resumeEvidence }), NOW);
     expect(tags).not.toHaveProperty('resume_transcript_folder');
     expect(tags).not.toHaveProperty('resume_transcript_messages');
+    expect(tags).not.toHaveProperty('resume_gone_check');
+    // Sentry DESKTOP-7D: which step of the proof refused, when the adapter says.
+    expect(launchTagsOf(session({ resumeEvidence: { ...resumeEvidence, goneCheck: 'no_root' } }), NOW).resume_gone_check).toBe('no_root');
   });
 
   it('sends no resume tags on a fresh session, or a resume with no evidence', () => {
@@ -777,7 +814,7 @@ function useGoneWrapperShim(): { shimPath: () => string; setPlatform: (platform:
   afterEach(() => {
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     existsSync.mockReturnValue(true);
-    realFs.rmSync(root, { recursive: true, force: true });
+    realFs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   return {
     shimPath: () => shimPath,
@@ -791,6 +828,7 @@ const SHIM_TAG_NAMES = [
   'batch_shim_ps1',
   'shim_target',
   'shim_target_kind',
+  'shim_program_state',
   'batch_shim_variable',
   'batch_shim_variable_name',
   'batch_shim_arguments',
@@ -955,8 +993,12 @@ describe('reportSessionLaunchFailure', () => {
       for (const name of SHIM_TAG_NAMES) expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty(name);
     });
 
-    async function sentShimTags(overrides: Partial<ManagedSession>, stage: 'never_started' | 'abandoned' = 'never_started'): Promise<Record<string, string>> {
-      reportSessionLaunchFailure({ session: session({ shell: 'pwsh', ...overrides }), stage, readOutput: async () => CMD_PATH_NOT_FOUND });
+    async function sentShimTags(
+      overrides: Partial<ManagedSession>,
+      stage: 'never_started' | 'abandoned' = 'never_started',
+      printed: string = CMD_PATH_NOT_FOUND,
+    ): Promise<Record<string, string>> {
+      reportSessionLaunchFailure({ session: session({ shell: 'pwsh', ...overrides }), stage, readOutput: async () => printed });
       await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
       return reportHandledError.mock.calls[0][1];
     }
@@ -1048,7 +1090,6 @@ describe('reportSessionLaunchFailure', () => {
 
     it.each([
       ['a WSL shell', { shell: 'wsl.exe -d Ubuntu' }],
-      ['a session on an SSH host', { hostId: 'host-1' }],
       ['a CLI that runs in a WSL distro', { cliTarget: { kind: 'wsl', distro: 'Ubuntu' } as StoredCliTarget }],
       ['a relative head', { agentCliPath: 'codex.cmd' }],
       ['no head at all', { agentCliPath: undefined }],
@@ -1058,13 +1099,215 @@ describe('reportSessionLaunchFailure', () => {
       for (const name of SHIM_TAG_NAMES) expect(tags).not.toHaveProperty(name);
     });
 
-    it('reads no shim for an abandoned launch, whose no_such_file is not the chain\'s', async () => {
-      const tags = await sentShimTags({ agentCliPath: wrapper.shimPath() }, 'abandoned');
+    it('reads no shim for a session on an SSH host, whose head is not on this disk', async () => {
+      const printed = 'bash: /opt/claude: No such file or directory\r\n';
+      const tags = await sentShimTags({ agentCliPath: wrapper.shimPath(), hostId: 'host-1' }, 'never_started', printed);
       expect(tags.output_class).toBe('no_such_file');
+      for (const name of SHIM_TAG_NAMES) expect(tags).not.toHaveProperty(name);
+    });
+
+    // Sentry DESKTOP-76 on 0.72.0: a person stops a launch that printed this, and the report said nothing of the shim.
+    it('reads the head shim for an abandoned launch too', async () => {
+      const tags = await sentShimTags({ agentCliPath: wrapper.shimPath() }, 'abandoned');
+      expect(tags).toMatchObject({ output_class: 'no_such_file', batch_shim: 'target_missing', shim_target: 'missing' });
+    });
+  });
+
+  // Sentry DESKTOP-76 and 3Q on 0.72.0: cmd could not run a term that is nowhere in the typed line, and the
+  // report said only `unrecognized_term=other`. A `.cmd` head whose own program is gone prints exactly that.
+  describe('a .cmd head whose shim starts a program cmd cannot find', () => {
+    const wrapper = useGoneWrapperShim();
+    const CAPTURED_SHIM_FOLDER = 'C:\\Users\\Public\\kcap\\npm';
+    const shimFolder = (): string => path.dirname(wrapper.shimPath());
+    const output = (): string => launchCaptures.cmdShimTargetMissing.replaceAll(CAPTURED_SHIM_FOLDER, () => shimFolder());
+    const typedLine = (): string => launchCaptures.cmdLaunchTypedLines.cmdShimTargetMissing.replaceAll(CAPTURED_SHIM_FOLDER, () => shimFolder());
+    const launch = (overrides: Partial<ManagedSession> = {}): ManagedSession => (
+      session({ shell: 'cmd.exe', resuming: false, agentCliPath: wrapper.shimPath(), typedLine: typedLine(), ...overrides })
+    );
+
+    beforeEach(() => {
+      realFs.writeFileSync(wrapper.shimPath(), npmDirectCmdShim('node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'));
+      existsSync.mockImplementation((candidate: unknown) => !String(candidate).endsWith('claude.exe'));
+    });
+
+    async function sentTags(stage: 'never_started' | 'abandoned', overrides: Partial<ManagedSession> = {}, printed: string = output()): Promise<Record<string, string>> {
+      reportSessionLaunchFailure({ session: launch(overrides), stage, readOutput: async () => printed });
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+      return reportHandledError.mock.calls[0][1];
+    }
+
+    it.each(['never_started', 'abandoned'] as const)('names the shim\'s program and its missing target for %s, never the path', async (stage) => {
+      const tags = await sentTags(stage);
+      expect(tags).toMatchObject({
+        output_class: 'command_not_found',
+        unrecognized_term: 'shim_program',
+        command_head_kind: 'batch',
+        batch_shim: 'target_missing',
+      });
+      const sent = JSON.stringify(reportHandledError.mock.calls[0]);
+      for (const piece of ['node_modules', 'anthropic', 'claude.exe', 'invoices', path.basename(shimFolder())]) expect(sent).not.toContain(piece);
+    });
+
+    it('still does once a person has typed, rather than read the line as their typo', async () => {
+      expect(await sentTags('abandoned', { hasUserInput: true })).toMatchObject({
+        output_class: 'command_not_found',
+        unrecognized_term: 'shim_program',
+        user_input: 'yes',
+      });
+    });
+
+    it('reads the shim once for a term outside the typed line, and never for one in it', () => {
+      const readFile = vi.spyOn(realFs, 'readFileSync');
+      const shimReads = (): number => readFile.mock.calls.filter(([candidate]) => candidate === wrapper.shimPath()).length;
+      expect(classifiedOutputOf(launch({ hasUserInput: true }), output()).readTags).toEqual({ unrecognized_term: 'shim_program' });
+      expect(shimReads()).toBe(1);
+
+      const missingHead = `'"${wrapper.shimPath()}"' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n`;
+      const headLaunch = launch({ hasUserInput: true, typedLine: `cls & "${wrapper.shimPath()}" --permission-mode auto` });
+      expect(classifiedOutputOf(headLaunch, missingHead).readTags).toEqual({ unrecognized_term: 'head' });
+      expect(shimReads()).toBe(1);
+    });
+
+    it('reads the shim for a term it does not name, so the report still says what the shim is', async () => {
+      realFs.writeFileSync(wrapper.shimPath(), npmDirectCmdShim('bin\\other.exe'));
+      expect(await sentTags('never_started')).toMatchObject({ unrecognized_term: 'other', batch_shim: 'resolves' });
+    });
+
+    it('says the head is a program of its own, with no shim tags, for an .exe', async () => {
+      const tags = await sentTags('never_started', { agentCliPath: path.join(shimFolder(), 'claude.exe') });
+      expect(tags).toMatchObject({ unrecognized_term: 'other', command_head_kind: 'exe' });
+      for (const name of SHIM_TAG_NAMES) expect(tags).not.toHaveProperty(name);
+    });
+
+    it('reads no shim for a session on an SSH host, whose head is not on this disk', async () => {
+      // PowerShell runs on Linux too. It quotes the program this shim names, so a read of the shim would say `shim_program`.
+      const program = path.join(shimFolder(), 'node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe');
+      const printed = `&: The term '${program}' is not recognized as a name of a cmdlet, function, script file, or executable program.\r\n`;
+      const tags = await sentTags('never_started', { hostId: 'host-1' }, printed);
+      expect(tags).toMatchObject({ output_class: 'command_not_found', unrecognized_term: 'other' });
       for (const name of SHIM_TAG_NAMES) expect(tags).not.toHaveProperty(name);
     });
   });
 
+  // An npm-installed Claude whose program an update has moved aside, replaced by its placeholder, or holds
+  // open. cmd runs the `.cmd` shim and PowerShell its `.ps1` sibling, and each says so in its own words:
+  // PowerShell 7 behind a gutter, and 5.1 wrapped by hand, in the middle of the path in a narrow terminal.
+  describe('a shim whose program an update is replacing, as each shell says it', () => {
+    const typedLineOf = (name: string): string => launchCaptures.shimTargetTypedLines[name.startsWith('cmd') ? 'cmd' : 'powershell'];
+    const shimPrograms = (): string[] => [launchCaptures.shimTargetPath];
+
+    it.each([
+      ['cmdTargetPlaceholder', 'exec_format', {}],
+      ['cmdTargetInUse', 'file_in_use', {}],
+      ['powershell51TargetMissingNarrow', 'command_not_found', { unrecognized_term: 'shim_program' }],
+      ['powershell51TargetMissingNarrowResized', 'command_not_found', { unrecognized_term: 'shim_program' }],
+      ['powershell51TargetPlaceholder', 'exec_format', {}],
+      ['powershell51TargetPlaceholderNarrow', 'exec_format', {}],
+      ['powershell51TargetInUseNarrow', 'file_in_use', {}],
+      ['pwsh7TargetMissing', 'command_not_found', { unrecognized_term: 'shim_program' }],
+      ['pwsh7TargetMissingNarrowResized', 'command_not_found', { unrecognized_term: 'shim_program' }],
+      ['pwsh7TargetPlaceholder', 'exec_format', {}],
+      ['pwsh7TargetInUseNarrow', 'file_in_use', {}],
+      ['pwsh7NotAProgram', 'exec_format', {}],
+      ['powershell51NotAProgram', 'exec_format', {}],
+      ['cmdTargetEmpty', 'permission_denied', {}],
+    ] as const)('reads %s as %s', (name, outputClass, detailTags) => {
+      for (const userTyped of [false, true]) {
+        const typed = { typedLine: typedLineOf(name), userTyped, shimPrograms };
+        expect(classifyLaunchOutput(launchCaptures[name], undefined, null, typed)).toBe(outputClass);
+        expect(launchOutputDetailTags(launchCaptures[name], outputClass, undefined, typed)).toEqual(detailTags);
+      }
+    });
+
+    it.each(['exec_format', 'file_in_use'] as const)('keeps the retry for %s, since the update ends', (outputClass) => {
+      expect(isLaunchRetryPointless(outputClass)).toBe(false);
+    });
+
+
+    // The report is sent once the launch was judged, so what is at the program's path by then says which
+    // update it was: one that has ended, one still running, or one cut short, which nothing finishes.
+    describe('what is at the program\'s path when the report is sent', () => {
+      const wrapper = useGoneWrapperShim();
+      const binFolder = (): string => path.join(path.dirname(wrapper.shimPath()), 'node_modules', '@anthropic-ai', 'claude-code', 'bin');
+      const cmdHead = (): string => path.join(path.dirname(wrapper.shimPath()), 'claude.cmd');
+      const ps1Head = (): string => path.join(path.dirname(wrapper.shimPath()), 'claude.ps1');
+
+      beforeEach(() => {
+        existsSync.mockImplementation((candidate: unknown) => realFs.lstatSync(String(candidate), { throwIfNoEntry: false }) !== undefined);
+        realFs.mkdirSync(binFolder(), { recursive: true });
+        realFs.writeFileSync(cmdHead(), npmDirectCmdShim('node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'));
+        // npm 11's `.ps1` shim for a package whose bin is a program.
+        realFs.writeFileSync(ps1Head(), [
+          '#!/usr/bin/env pwsh',
+          '$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent',
+          '',
+          'if ($MyInvocation.ExpectingInput) {',
+          '  $input | & "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe"   $args',
+          '} else {',
+          '  & "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe"   $args',
+          '}',
+          'exit $LASTEXITCODE',
+          '',
+        ].join('\n'));
+      });
+
+      async function sentTags(capture: 'cmdTargetPlaceholder' | 'cmdTargetInUse' | 'cmdTargetEmpty' | 'pwsh7TargetMissing' | 'powershell51TargetMissingNarrow'): Promise<Record<string, string>> {
+        const cmd = capture.startsWith('cmd');
+        const launch = session({ shell: cmd ? 'cmd.exe' : 'pwsh.exe', resuming: false, agentCliPath: cmd ? cmdHead() : ps1Head(), typedLine: typedLineOf(capture) });
+        reportSessionLaunchFailure({ session: launch, stage: 'never_started', readOutput: async () => launchCaptures[capture] });
+        await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+        const sent = JSON.stringify(reportHandledError.mock.calls[0]);
+        for (const piece of ['node_modules', 'anthropic', 'claude.exe', 'invoices', 'kcap']) expect(sent).not.toContain(piece);
+        return reportHandledError.mock.calls[0][1];
+      }
+
+      it('is whole once the update has ended', async () => {
+        realFs.writeFileSync(path.join(binFolder(), 'claude.exe'), 'MZ whole');
+        expect(await sentTags('cmdTargetPlaceholder')).toMatchObject({ output_class: 'exec_format', batch_shim: 'resolves', shim_program_state: 'whole' });
+      });
+
+      it('is not a program while the package\'s placeholder stands there', async () => {
+        realFs.writeFileSync(path.join(binFolder(), 'claude.exe'), 'echo "Error: native binary not installed."\n');
+        expect(await sentTags('cmdTargetInUse')).toMatchObject({ output_class: 'file_in_use', shim_program_state: 'not_a_program' });
+      });
+
+      // cmd answers "Access is denied." for a program file with nothing in it, which reads permission_denied.
+      it('reads the shim for a launch that never started with permission_denied, and says an empty program is no program', async () => {
+        realFs.writeFileSync(path.join(binFolder(), 'claude.exe'), '');
+        expect(await sentTags('cmdTargetEmpty')).toMatchObject({ output_class: 'permission_denied', batch_shim: 'resolves', shim_program_state: 'not_a_program' });
+      });
+
+      it('gives a .ps1 npm did not write no word from the batch reader', async () => {
+        realFs.writeFileSync(ps1Head(), "# my own wrapper\r\nSet-Location $HOME\r\n& 'D:\\tools\\claude.exe' @args\r\n");
+        const tags = await sentTags('pwsh7TargetMissing');
+        expect(tags).toMatchObject({ command_head_kind: 'ps1', shim_program_state: 'unknown' });
+        expect(tags).not.toHaveProperty('batch_shim');
+      });
+
+      it.each(['pwsh7TargetMissing', 'powershell51TargetMissingNarrow'] as const)('is set aside for a .ps1 head after an update cut short (%s)', async (capture) => {
+        realFs.writeFileSync(path.join(binFolder(), 'claude.exe.old.1797443210123'), 'MZ old');
+        expect(await sentTags(capture)).toMatchObject({
+          output_class: 'command_not_found',
+          command_head_kind: 'ps1',
+          batch_shim: 'target_missing',
+          shim_program_state: 'set_aside',
+        });
+      });
+
+      it.each([
+        ['with its folder there', false],
+        ['with its folder gone too', true],
+      ])('is missing, %s, when nothing was set aside', async (_label, folderGone) => {
+        if (folderGone) realFs.rmSync(binFolder(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        expect(await sentTags('pwsh7TargetMissing')).toMatchObject({ shim_program_state: 'missing' });
+      });
+    });
+
+    it('does not take an agent\'s own words about a file in use for the shell\'s', () => {
+      const output = 'I saw that The process cannot access the file because it is being used by another process.\r\n| The term \'x\' is not recognized as a name of a cmdlet\r\n';
+      expect(classifyLaunchOutput(output)).toBe('other');
+    });
+  });
   // Sentry DESKTOP-2J: a launch whose output matched no class ended with
   // `output_class=other`, and a shell refusing the typed line reads the same as
   // an agent that started and left. Only the shell's own error record tells them
@@ -1091,7 +1334,151 @@ describe('reportSessionLaunchFailure', () => {
     ])('says $word for $label', ({ output, typedLine, word }) => {
       expect(classifyLaunchOutput(output)).toBe('command_not_found');
       expect(unrecognizedTermOf(output, typedLine)).toBe(word);
-      expect(launchOutputDetailTags(output, 'command_not_found', undefined, typedLine)).toEqual({ unrecognized_term: word });
+      expect(launchOutputDetailTags(output, 'command_not_found', undefined, { typedLine })).toEqual({ unrecognized_term: word });
+    });
+
+    // A command cmd runs at its own start and cannot find, as a failing `AutoRun` is. The agent ran in one
+    // capture and runs in the other, so the refusal must not stand in for how the launch went. On 0.72.0 it
+    // did, and read the same as a shim whose program is gone (`command_not_found`, `other`).
+    it.each([
+      ['cmdStartupCommandMissing', 'agent_exited'],
+      ['cmdStartupCommandMissingHolding', 'agent_running'],
+    ] as const)('does not let a refusal from before the typed line ran decide %s', (name, otherFrom) => {
+      const typed = { typedLine: launchCaptures.cmdLaunchTypedLines.cmdStartupCommandMissing };
+      expect(classifyLaunchOutput(launchCaptures[name], undefined, null, typed)).toBe('other');
+      expect(launchOutputDetailTags(launchCaptures[name], 'other', undefined, typed)).toMatchObject({ other_from: otherFrom, startup_refused: 'yes' });
+    });
+
+    it('still reads a shim\'s missing program behind such a refusal', () => {
+      const missing = launchCaptures.cmdShimTargetMissing;
+      const typed = {
+        typedLine: launchCaptures.cmdLaunchTypedLines.cmdShimTargetMissing,
+        shimPrograms: () => ['C:\\Users\\Public\\kcap\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'],
+      };
+      const output = `'missing-startup-tool' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n\r\n${missing}`;
+      expect(classifyLaunchOutput(output, undefined, null, typed)).toBe('command_not_found');
+      expect(launchOutputDetailTags(output, 'command_not_found', undefined, typed)).toEqual({ unrecognized_term: 'shim_program' });
+    });
+
+    it('sends no startup_refused for a launch whose shell started clean', () => {
+      const typed = { typedLine: launchCaptures.cmdLaunchTypedLines.cmdStartupCommandMissing };
+      expect(launchOutputDetailTags(launchCaptures.cmdPrintedAndExited, 'other', undefined, typed)).not.toHaveProperty('startup_refused');
+    });
+
+    // Each line below is put into the real cmdStartupCommandMissing capture, in place of the refusal
+    // it was recorded with (ahead of the clear) or of the agent's line (after it).
+    describe('a cmd refusal line, by where it was printed', () => {
+      const capture = launchCaptures.cmdStartupCommandMissing;
+      const typed = { typedLine: launchCaptures.cmdLaunchTypedLines.cmdStartupCommandMissing };
+      const FOREIGN_TERM = "'missing-startup-tool' is not recognized as an internal or external command,\r\noperable program or batch file.";
+      const ENDING_LINE = 'Something the agent printed';
+      const CMD_LINES = [
+        ['Access is denied.', 'permission_denied'],
+        ['The system cannot find the path specified.', 'no_such_file'],
+        ['The process cannot access the file because it is being used by another process.', 'file_in_use'],
+        ["This version of C:\\Users\\dev\\claude.exe is not compatible with the version of Windows you're running. Check your computer's system information and then contact the software publisher.", 'exec_format'],
+      ] as const;
+
+      function replaced(recorded: string, recordedLine: string, line: string): string {
+        expect(recorded).toContain(recordedLine);
+        return recorded.replace(recordedLine, () => line);
+      }
+      const startupLine = (line: string): string => replaced(capture, FOREIGN_TERM, line);
+      const endingLine = (line: string): string => replaced(capture, ENDING_LINE, line);
+
+      it.each(CMD_LINES)('passes over "%s" printed ahead of the clear, and says so', (line) => {
+        const output = startupLine(line);
+        expect(classifyLaunchOutput(output, undefined, null, typed)).toBe('other');
+        expect(launchOutputDetailTags(output, 'other', undefined, typed)).toMatchObject({ other_from: 'agent_exited', startup_refused: 'yes' });
+      });
+
+      it.each(CMD_LINES)('still reads "%s" after the clear, and with no clear at all, as %s', (line, outputClass) => {
+        expect(classifyLaunchOutput(endingLine(line), undefined, null, typed)).toBe(outputClass);
+        expect(classifyLaunchOutput(`${line}\r\n`, undefined, null, typed)).toBe(outputClass);
+      });
+
+      it('still reads a foreign term after the clear, and with no clear at all', () => {
+        expect(classifyLaunchOutput(endingLine(FOREIGN_TERM), undefined, null, typed)).toBe('command_not_found');
+        expect(classifyLaunchOutput(`${FOREIGN_TERM}\r\n`, undefined, null, typed)).toBe('command_not_found');
+        expect(launchOutputDetailTags(`${FOREIGN_TERM}\r\n`, 'command_not_found', undefined, typed)).toEqual({ unrecognized_term: 'other' });
+      });
+
+      it('does not pass over a refusal of the term the typed line runs, ahead of the clear', () => {
+        const headRefusal = "'C:\\Users\\Public\\kcap\\npm\\claude.cmd' is not recognized as an internal or external command,\r\noperable program or batch file.";
+        const output = startupLine(headRefusal);
+        expect(classifyLaunchOutput(output, undefined, null, typed)).toBe('command_not_found');
+        expect(launchOutputDetailTags(output, 'command_not_found', undefined, typed)).toEqual({ unrecognized_term: 'head' });
+      });
+
+      describe('on an SSH host, where no shell prints cmd\'s lines', () => {
+        const POWERSHELL_NOT_A_PROGRAM = "Program 'claude.exe' failed to run: The specified executable is not a valid application for this OS platform.\r\n";
+
+        it.each([...CMD_LINES, [FOREIGN_TERM, 'command_not_found']] as const)('reads "%s" as other, and as %s on a local session', (line, outputClass) => {
+          const output = `${line}\r\n`;
+          expect(classifiedOutputOf(session({ resuming: false }), output).outputClass).toBe(outputClass);
+          expect(classifiedOutputOf(session({ resuming: false, hostId: 'host-1' }), output).outputClass).toBe('other');
+        });
+
+        it('still reads the line PowerShell prints, which runs on Linux too', () => {
+          expect(classifiedOutputOf(session({ resuming: false, hostId: 'host-1' }), POWERSHELL_NOT_A_PROGRAM).outputClass).toBe('exec_format');
+        });
+      });
+    });
+
+    it('sends no unrecognized_term for a refused term that is only spaces', () => {
+      const cmdTyped = 'cls & "C:\\Users\\dev\\claude.exe" --x';
+      const cmdSpaces = "'   ' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n";
+      const powershellTyped = 'Clear-Host; & "C:\\Users\\dev\\claude.exe" --x';
+      const powershellSpaces = "&: The term '   ' is not recognized as a name of a cmdlet, function, script file, or executable program.\r\n";
+      for (const [output, typedLine] of [[cmdSpaces, cmdTyped], [powershellSpaces, powershellTyped]]) {
+        expect(classifyLaunchOutput(output)).toBe('command_not_found');
+        expect(unrecognizedTermOf(output, typedLine)).toBeNull();
+        expect(launchOutputDetailTags(output, 'command_not_found', undefined, { typedLine })).toEqual({});
+      }
+    });
+
+    // PowerShell's error record from a profile, ahead of the clear, says nothing of how the launch ended.
+    it.each([
+      ['PowerShell 7', launchCaptures.pwsh7PrintedAndExited],
+      ['PowerShell 5.1', launchCaptures.powershell51PrintedAndExited],
+    ])('does not read a profile\'s error record ahead of the clear as the shell refusing the launch (%s)', (_label, exited) => {
+      const profileRecord = [
+        "oh-my-posh : The term 'oh-my-posh' is not recognized as the name of a cmdlet, function, script file, or operable program.",
+        '+ CategoryInfo          : ObjectNotFound: (oh-my-posh:String) [], CommandNotFoundException',
+        '+ FullyQualifiedErrorId : CommandNotFoundException',
+        '',
+        '',
+      ].join('\r\n');
+      const clean = launchOutputDetailTags(exited, 'other');
+      expect(clean.other_from).not.toBe('shell');
+      // Drawn at the top of the screen the capture starts with, as a profile prints it before the prompt.
+      const withRecord = exited.replace('\u001b[H', () => `\u001b[H${profileRecord}`);
+      expect(withRecord).not.toBe(exited);
+      expect(launchOutputDetailTags(withRecord, 'other').other_from).toBe(clean.other_from);
+    });
+
+    describe('a shim\'s program as the shell printed it', () => {
+      const typedLine = 'cls & "C:\\Users\\dev\\npm\\claude.cmd" --x';
+      const shimPrograms = (): string[] => ['C:\\Users\\dev\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'];
+      const refusalOf = (term: string): string => `'${term}' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n`;
+
+      it.each([
+        ['lower case', 'c:\\users\\dev\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'],
+        ['upper case', 'C:\\USERS\\DEV\\NPM\\NODE_MODULES\\@ANTHROPIC-AI\\CLAUDE-CODE\\BIN\\CLAUDE.EXE'],
+        ['forward slashes', 'C:/Users/dev/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe'],
+        ['a doubled backslash', 'C:\\Users\\dev\\npm\\\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'],
+      ])('matches it printed in %s', (_label, term) => {
+        expect(unrecognizedTermOf(refusalOf(term), typedLine, { shimPrograms })).toBe('shim_program');
+      });
+
+      it('does not match a program the shim does not name', () => {
+        expect(unrecognizedTermOf(refusalOf('C:\\Users\\dev\\npm\\other.exe'), typedLine, { shimPrograms })).toBe('other');
+      });
+    });
+
+    it('leaves a PowerShell 5.1 record start with no end row as it is', () => {
+      const output = "oh-my-posh : The term 'oh-my-posh' is not recognized as the name of a cmdlet\r\nKilled\r\n";
+      expect(classifyLaunchOutput(output)).toBe('killed');
     });
 
     it('reads a single-quoted head the way it reads a double-quoted one', () => {
@@ -1131,7 +1518,7 @@ describe('reportSessionLaunchFailure', () => {
       const typedLine = 'Clear-Host; & "C:\\Users\\dev\\agent\\claude.exe" --permission-mode auto';
       expect(unrecognizedTermOf(POWERSHELL_TERM('ear-Host'), typedLine)).toBe('prelude');
       expect(unrecognizedTermOf(POWERSHELL_TERM('Clear-Host'), typedLine)).toBe('prelude');
-      expect(launchOutputDetailTags(POWERSHELL_TERM('ear-Host'), 'command_not_found', undefined, typedLine)).toEqual({ unrecognized_term: 'prelude' });
+      expect(launchOutputDetailTags(POWERSHELL_TERM('ear-Host'), 'command_not_found', undefined, { typedLine })).toEqual({ unrecognized_term: 'prelude' });
 
       expect(unrecognizedTermOf(POWERSHELL_TERM('auto'), typedLine)).toBe('line_piece');
       // `e` is in `Clear-Host` too; a piece after the head is still read first.
@@ -1161,7 +1548,7 @@ describe('reportSessionLaunchFailure', () => {
       expect(launchOutputDetailTags(launchCaptures.pwsh7MissingHead, 'command_not_found')).toEqual({});
       // cmd says "cannot find the path" when the head's folder is missing too, which is another class.
       expect(classifyLaunchOutput(launchCaptures.cmdMissingQuotedHead)).toBe('no_such_file');
-      expect(launchOutputDetailTags(launchCaptures.cmdMissingQuotedHead, 'no_such_file', undefined, typedLines.cmdMissingQuotedHead)).toEqual({});
+      expect(launchOutputDetailTags(launchCaptures.cmdMissingQuotedHead, 'no_such_file', undefined, { typedLine: typedLines.cmdMissingQuotedHead })).toEqual({});
     });
 
     it('sends the word from a never-started launch, and nothing of the term or the line', async () => {
@@ -1176,6 +1563,111 @@ describe('reportSessionLaunchFailure', () => {
       expect(tags).toMatchObject({ output_class: 'command_not_found', unrecognized_term: 'head' });
       const sent = JSON.stringify(reportHandledError.mock.calls[0]);
       for (const piece of ['claude.exe', '.local', 'invoices', '6f1d7c2e']) expect(sent).not.toContain(piece);
+    });
+  });
+
+  // Sentry DESKTOP-7Q: an agent left early, the person typed a word at the bare PowerShell
+  // prompt, and the report blamed the word. The bytes are the committed PowerShell captures:
+  // an agent that printed and left, then the shell's own refusal of a word typed after it.
+  describe('a word a person typed after the agent left', () => {
+    const TYPED_LINE = "Clear-Host; & \"C:\\Users\\dev\\.local\\bin\\claude.exe\" --permission-mode auto \"Fix the export button\"";
+    const AGENT_FAILURE = "error: unknown option '--made-up'";
+
+    /** The refusal a capture ends on, its prompt included, naming `word` instead of the word it was recorded with. */
+    function refusalOf(capture: string, recordedWord: string, word: string): string {
+      const refusal = capture.slice(capture.lastIndexOf(`${recordedWord}`, capture.lastIndexOf("The term '")));
+      expect(refusal).toContain(`The term '${recordedWord}' is not recognized`);
+      return `${word}\r\n${refusal.replaceAll(recordedWord, word)}`;
+    }
+
+    const shells = [
+      {
+        label: 'PowerShell 7',
+        exited: launchCaptures.pwsh7PrintedAndExited,
+        refusal: (word: string) => refusalOf(launchCaptures.pwsh7SplitLine, 'auto', word),
+        otherFromBehindAListing: { other_from: 'agent_exited' },
+      },
+      {
+        label: 'PowerShell 5.1',
+        exited: launchCaptures.powershell51PrintedAndExited,
+        refusal: (word: string) => refusalOf(launchCaptures.powershell51SplitLine, 'auto', word),
+        otherFromBehindAListing: { other_from: 'unknown', other_unknown_by: 'user_typed' },
+      },
+    ];
+
+    async function sentTags(output: string, overrides: Partial<ManagedSession> = {}): Promise<Record<string, string>> {
+      reportSessionLaunchFailure({
+        session: session({ shell: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', typedLine: TYPED_LINE, agentCliPath: null, hasUserInput: true, ...overrides }),
+        stage: 'agent_exited',
+        readOutput: async () => output,
+      });
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+      return reportHandledError.mock.calls[0][1];
+    }
+
+    describe.each(shells)('$label', ({ exited, refusal, otherFromBehindAListing }) => {
+      it('reads the agent\'s own failure line, not the word', async () => {
+        const tags = await sentTags(exited.replace('Something the agent printed', AGENT_FAILURE) + refusal('mistyped'));
+        expect(tags).toMatchObject({ output_class: 'unknown_option', user_input: 'yes' });
+        expect(tags).not.toHaveProperty('unrecognized_term');
+        expect(JSON.stringify(reportHandledError.mock.calls[0])).not.toContain('mistyped');
+      });
+
+      it('reads other when the agent named no failure, and never says the shell refused the launch', async () => {
+        const tags = await sentTags(exited + refusal('mistyped'));
+        expect(tags.output_class).toBe('other');
+        expect(tags.other_from).not.toBe('shell');
+      });
+
+      it('reads the agent\'s own failure line behind several typed words', async () => {
+        const words = ['mistyped', 'misspelled', 'mistaken'].map(refusal).join('');
+        const tags = await sentTags(exited.replace('Something the agent printed', AGENT_FAILURE) + words);
+        expect(tags.output_class).toBe('unknown_option');
+      });
+
+      it('never says the shell refused the launch once a later command printed more than the final lines', async () => {
+        const prompt = exited.slice(exited.lastIndexOf('PS '));
+        const listing = Array.from({ length: 15 }, (_unused, index) => `listed-file-${index}.txt\r\n`).join('');
+        const tags = await sentTags(`${exited}${refusal('mistyped')}Get-ChildItem\r\n${listing}${prompt}`);
+        // PowerShell 7's one-line error leaves nothing that reads as a refusal of the launch. 5.1's error record does.
+        expect(tags).toMatchObject({ output_class: 'other', ...otherFromBehindAListing });
+      });
+
+      it('still reads command_not_found for a word of the typed line', async () => {
+        expect(await sentTags(exited + refusal('auto'))).toMatchObject({ output_class: 'command_not_found', unrecognized_term: 'line_piece' });
+      });
+
+      it('still reads command_not_found when nobody typed, and when the typed line is unknown', async () => {
+        const output = exited + refusal('mistyped');
+        expect(await sentTags(output, { hasUserInput: undefined })).toMatchObject({ output_class: 'command_not_found', unrecognized_term: 'other', user_input: 'no' });
+        reportHandledError.mockClear();
+        resetLaunchReports();
+        expect((await sentTags(output, { typedLine: null })).output_class).toBe('command_not_found');
+      });
+    });
+
+    it('names the term of the older line that decides once the typed word is passed over', async () => {
+      const [{ exited, refusal }] = shells;
+      expect(await sentTags(exited + refusal('auto') + refusal('mistyped'))).toMatchObject({ output_class: 'command_not_found', unrecognized_term: 'line_piece' });
+    });
+
+    it('says why it cannot tell who wrote the ending when only the typed word\'s error record is left', async () => {
+      expect(await sentTags(shells[1].exited + shells[1].refusal('mistyped'))).toMatchObject({ output_class: 'other', other_from: 'unknown', other_unknown_by: 'user_typed' });
+    });
+
+    const POSIX_TYPED_LINE = "clear; '/home/dev/.local/bin/claude' --permission-mode auto 'Fix the export button'";
+    it.each([
+      ['cmd', "'mistyped' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", 'cls & "C:\\Users\\dev\\claude.exe" --x', 'other'],
+      // cmd keeps the quotes around the term, and the line it was typed from may have none.
+      ['cmd refusing the launch\'s own quoted head', "'\"C:\\Users\\dev\\claude.exe\"' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", 'cls & C:\\Users\\dev\\claude.exe --x', 'command_not_found'],
+      ['zsh', 'zsh: command not found: mistyped\r\n', POSIX_TYPED_LINE, 'other'],
+      ['bash', 'bash: mistyped: command not found\r\n', POSIX_TYPED_LINE, 'other'],
+      ['bash naming the head by its file name', 'bash: claude: command not found\r\n', POSIX_TYPED_LINE, 'command_not_found'],
+      ['zsh naming no term', 'zsh: command not found:\r\n', POSIX_TYPED_LINE, 'command_not_found'],
+      // Claude's hooks in Git Bash, never the person (DESKTOP-76).
+      ['Git Bash with no node for a hook', '/usr/bin/bash: line 1: node: command not found\r\n', TYPED_LINE, 'command_not_found'],
+    ])('reads %s', async (_label, output, typedLine, outputClass) => {
+      expect((await sentTags(output, { typedLine })).output_class).toBe(outputClass);
     });
   });
 
@@ -1213,7 +1705,7 @@ describe('reportSessionLaunchFailure', () => {
       expect(classifyLaunchOutput(output)).toBe('command_not_found');
       expect(unrecognizedTermOf(output, typedLine)).toBeNull();
       expect(missingProgramOf(output, typedLine)).toBe(word);
-      expect(launchOutputDetailTags(output, 'command_not_found', undefined, typedLine)).toEqual({ missing_program: word });
+      expect(launchOutputDetailTags(output, 'command_not_found', undefined, { typedLine })).toEqual({ missing_program: word });
     });
 
     // Ties the tags to the classifier: whatever line made a real capture read
@@ -1224,8 +1716,9 @@ describe('reportSessionLaunchFailure', () => {
       const typedLines: Record<string, string> = launchCaptures.windowsTermTypedLines;
       const checked: string[] = [];
       for (const [name, capture] of Object.entries(launchCaptures)) {
-        if (typeof capture !== 'string' || classifyLaunchOutput(capture) !== 'command_not_found') continue;
+        if (typeof capture !== 'string') continue;
         const typedLine = typedLines[name] ?? fallbackTypedLine;
+        if (classifyLaunchOutput(capture, undefined, null, { typedLine }) !== 'command_not_found') continue;
         const named = unrecognizedTermOf(capture, typedLine) ?? missingProgramOf(capture, typedLine);
         expect(named, name).not.toBeNull();
         checked.push(name);
@@ -1241,7 +1734,7 @@ describe('reportSessionLaunchFailure', () => {
     ] as const)('reads %s from real Git Bash as %s', (name, word) => {
       const typedLine = launchCaptures.windowsTermTypedLines[name];
       expect(classifyLaunchOutput(launchCaptures[name])).toBe('command_not_found');
-      expect(launchOutputDetailTags(launchCaptures[name], 'command_not_found', undefined, typedLine)).toEqual({ missing_program: word });
+      expect(launchOutputDetailTags(launchCaptures[name], 'command_not_found', undefined, { typedLine })).toEqual({ missing_program: word });
     });
 
     // The prelude reasserts account variables in each value form (`buildEnvReassertPrelude`),
@@ -1424,9 +1917,10 @@ describe('reportSessionLaunchFailure', () => {
         ['a handoff clear with no prompt in front of the typed line', launchCaptures.zshTypeaheadBeforePrompt.replaceAll('dev-host% ', ''), 'no_echo'],
         ['a one-character prompt in front of it', launchCaptures.zshOneCharPrompt, 'short_prompt'],
         ['a one-character PowerShell prompt in front of its line', launchCaptures.pwsh7OneCharPrompt, 'short_prompt'],
-        // cmd echoes nothing after its clear, so no typed line is found in front of it (recorded under ConPTY).
-        ['cmd with a missing quoted head', launchCaptures.cmdMissingQuotedHead, 'no_echo'],
-        ['cmd with a missing bare head', launchCaptures.cmdMissingBareHead, 'no_echo'],
+        // ConPTY drew neither cmd's prompt nor its echo before `cls`, so nothing says the shell has not drawn another prompt since.
+        ['cmd whose clear took the echo with it, with no prompt back', launchCaptures.cmdNoEchoHolding, 'echo_cleared'],
+        ['cmd with no echo and a prompt that is not its folder', launchCaptures.cmdNoEchoPrintedAndExited.replaceAll('C:\\Users\\Public\\kcap>', '[dev] '), 'echo_cleared'],
+        ['cmd that echoed its line after a prompt that is not its folder', launchCaptures.cmdPrintedAndExited.replaceAll('C:\\Users\\Public\\kcap>', '[dev] '), 'no_echo'],
       ])('says why other_from read unknown for %s', (_name, output, unknownBy) => {
         expect(launchOutputDetailTags(output, 'other')).toMatchObject({ other_from: 'unknown', other_unknown_by: unknownBy });
       });
@@ -1440,6 +1934,81 @@ describe('reportSessionLaunchFailure', () => {
       });
     });
 
+    // Sentry DESKTOP-5P and 2E on Arch, 0.72.0: a zsh that never ran the typed line read `no_handoff`, with
+    // nothing about what it was showing instead. Real zsh 5.9; each question is a stand-in of ours.
+    describe('newest_line', () => {
+      it.each([
+        ['a question that reads one key at a time', launchCaptures.zshQuestionKeepsWaiting, 'question'],
+        ['a question the typed line was echoed after', launchCaptures.zshQuestionThenTypedLine, 'question'],
+        ['a question printed under the typed line', launchCaptures.zshQuestionAfterTypedLine, 'question'],
+        ['a question that took the typed line as its answer', launchCaptures.zshQuestionAteTypedLine, 'bare_prompt'],
+        ['startup files that print nothing', launchCaptures.zshStartupHung, 'typed_line'],
+        ['startup files stopped at a percentage', launchCaptures.zshProgress, 'text'],
+        ['the typed line at a prompt that never ran it', 'dev-host% clear; eval "$(cat \'/tmp/kcap/session/launch.sh\')"\r\n', 'typed_line'],
+        ['cmd at its prompt with no line typed', 'Microsoft Windows [Version 10.0.26300.10251]\r\n\r\nC:\\Users\\Public\\kcap>', 'bare_prompt'],
+        // zsh marks a missing newline with a reverse-video `%` before it draws its prompt.
+        ['zsh stopped between its newline mark and its prompt', 'Loading the theme\r\n\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m      \r \r', 'text'],
+        // The rest are written here, not captured: the shapes a question can end in.
+        ['a line that ends in a colon and has ended', 'Installing these plugins:\r\n', 'text'],
+        ['a colon still waiting', 'Password: ', 'question'],
+        ['a choice in round brackets', 'Update now (y/N) ', 'question'],
+        ['nothing at all', '\x1b[?2004h\r\n', 'none'],
+      ])('reads %s as its own word', async (_name, output, newestLine) => {
+        const tags = await sentTags(output);
+        expect(tags).toMatchObject({ output_class: 'other', other_unknown_by: 'no_handoff', newest_line: newestLine });
+        const sent = JSON.stringify(reportHandledError.mock.calls[0]);
+        for (const text of ['theme', 'plugins', 'Installing', 'launch.sh', 'dev-host', 'kcap', 'Password', 'Update']) expect(sent).not.toContain(text);
+      });
+
+      it('is sent beside no other answer', () => {
+        for (const output of [launchCaptures.cmdNoEchoHolding, launchCaptures.zshOneCharPrompt, launchCaptures.wrappedZshHolding]) {
+          expect(launchOutputDetailTags(output, 'other')).not.toHaveProperty('newest_line');
+        }
+      });
+    });
+
+    // Sentry DESKTOP-2J and 2E on 0.72.0: every cmd launch read `unknown` by `no_echo`, so one whose agent had
+    // left and one still running read the same. cmd under ConPTY, in each way its echo survives `cls`.
+    describe('a cmd launch', () => {
+      const CAPTURED_PROMPT = 'C:\\Users\\Public\\kcap>';
+
+      it.each([
+        ['cmdPrintedAndExited', launchCaptures.cmdPrintedAndExited, 'agent_exited'],
+        ['cmdHolding', launchCaptures.cmdHolding, 'agent_running'],
+        ['cmdPromptOnlyHolding', launchCaptures.cmdPromptOnlyHolding, 'agent_running'],
+        ['cmdNoEchoPrintedAndExited', launchCaptures.cmdNoEchoPrintedAndExited, 'agent_exited'],
+        ['cmdShimTargetMissing', launchCaptures.cmdShimTargetMissing, 'shell'],
+        ['cmdMissingQuotedHead', launchCaptures.cmdMissingQuotedHead, 'shell'],
+        ['cmdMissingBareHead', launchCaptures.cmdMissingBareHead, 'shell'],
+      ])('says who wrote %s', (_name, output, expected) => {
+        const tags = launchOutputDetailTags(output, 'other');
+        expect(tags).toMatchObject({ other_from: expected });
+        expect(tags).not.toHaveProperty('other_unknown_by');
+        const sent = JSON.stringify(tags);
+        for (const text of ['Something the agent printed', 'invoices', 'kcap', 'claude']) expect(sent).not.toContain(text);
+      });
+
+      // A stand-in: cmd starts on a share only with its `DisableUNCCheck` registry value set, so the share's
+      // prompt is put into a real capture.
+      it('reads the prompt on a network share', () => {
+        expect(otherFromOf(launchCaptures.cmdPrintedAndExited.replaceAll(CAPTURED_PROMPT, '\\\\fileserver\\projects>'))).toBe('agent_exited');
+      });
+
+      it('is still read as cmd when its task prompt holds another shell\'s clear', () => {
+        const withPrompt = (output: string): string => {
+          expect(output).toContain('"Fix the export');
+          return output.replaceAll('"Fix the export', '"Do not type clear; or Clear-Host; but fix the export');
+        };
+        expect(otherFromOf(withPrompt(launchCaptures.cmdPrintedAndExited))).toBe('agent_exited');
+        expect(otherFromOf(withPrompt(launchCaptures.cmdHolding))).toBe('agent_running');
+      });
+
+      it('does not take an agent\'s own line about a folder for the prompt', () => {
+        const output = launchCaptures.cmdNoEchoHolding.replace('Something the agent printed', 'C:\\Users\\Public\\kcap> is the folder');
+        expect(launchOutputDetailTags(output, 'other')).toMatchObject({ other_from: 'unknown', other_unknown_by: 'echo_cleared' });
+      });
+    });
+
     // PowerShell 7.7 and 5.1 under ConPTY, typed the line performSpawn types. Every
     // PowerShell launch of Sentry DESKTOP-4Z read `unknown` here, so a Codex that died
     // early and one the sweep retired while it still drew read the same.
@@ -1449,12 +2018,10 @@ describe('reportSessionLaunchFailure', () => {
       ['pwsh7LongLineAltScreenExited', launchCaptures.pwsh7LongLineAltScreenExited, 'agent_exited'],
       ['pwsh7Holding', launchCaptures.pwsh7Holding, 'agent_running'],
       ['pwsh7AltScreenHolding', launchCaptures.pwsh7AltScreenHolding, 'agent_running'],
-      ['pwsh7NotAProgram', launchCaptures.pwsh7NotAProgram, 'shell'],
       ['powershell51PrintedAndExited', launchCaptures.powershell51PrintedAndExited, 'agent_exited'],
       ['powershell51AltScreenExited', launchCaptures.powershell51AltScreenExited, 'agent_exited'],
       ['powershell51Holding', launchCaptures.powershell51Holding, 'agent_running'],
       ['powershell51AltScreenHolding', launchCaptures.powershell51AltScreenHolding, 'agent_running'],
-      ['powershell51NotAProgram', launchCaptures.powershell51NotAProgram, 'shell'],
       // A line refused at parse time runs nothing, Clear-Host included.
       ['pwsh7ParseRefused', launchCaptures.pwsh7ParseRefused, 'shell'],
       ['powershell51ParseRefused', launchCaptures.powershell51ParseRefused, 'shell'],
@@ -1473,19 +2040,23 @@ describe('reportSessionLaunchFailure', () => {
     describe('shellAtBarePrompt on the captured launches', () => {
       const captures = Object.entries(launchCaptures).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
       const isPowerShellCapture = (name: string): boolean => /^(?:pwsh7|powershell51|linuxPwsh)/.test(name);
+      const isCmdCapture = (name: string): boolean => name.startsWith('cmd');
 
       it('is true for every POSIX capture whose agent exited and the shell drew its bare prompt back', () => {
-        const exited = captures.filter(([name, output]) => !isPowerShellCapture(name) && otherFromOf(output) === 'agent_exited');
+        const exited = captures.filter(([name, output]) => !isPowerShellCapture(name) && !isCmdCapture(name) && otherFromOf(output) === 'agent_exited');
         expect(exited.length).toBeGreaterThan(0);
         expect(exited.map(([name, output]) => [name, shellAtBarePrompt(output)])).toEqual(exited.map(([name]) => [name, true]));
       });
 
       // A PowerShell launch's prompt is read for the report only. This answer judges a
       // host launch (`isHostPromptBack`), and nothing measured a PowerShell host.
-      it('is false for every PowerShell capture, though its agent reads as exited', () => {
-        const powershell = captures.filter(([name]) => isPowerShellCapture(name));
-        expect(powershell.filter(([, output]) => otherFromOf(output) === 'agent_exited').length).toBeGreaterThan(0);
-        expect(powershell.map(([name, output]) => [name, shellAtBarePrompt(output)])).toEqual(powershell.map(([name]) => [name, false]));
+      it.each([
+        ['PowerShell', isPowerShellCapture],
+        ['cmd', isCmdCapture],
+      ])('is false for every %s capture, though its agent reads as exited', (_shell, isCapture) => {
+        const shellCaptures = captures.filter(([name]) => isCapture(name));
+        expect(shellCaptures.filter(([, output]) => otherFromOf(output) === 'agent_exited').length).toBeGreaterThan(0);
+        expect(shellCaptures.map(([name, output]) => [name, shellAtBarePrompt(output)])).toEqual(shellCaptures.map(([name]) => [name, false]));
       });
 
       it('is false for every capture that does not read agent_exited', () => {
@@ -2426,6 +2997,26 @@ describe('the session id capture reports', () => {
     });
   });
 
+  // Sentry DESKTOP-4C and DESKTOP-36: a late or missed id can sit behind the folder trust question.
+  describe('a late capture says what came of the folder\'s trust entry', () => {
+    it('sends folder_trust write_failed', async () => {
+      await settle({ agentName: 'codex', folderTrust: 'write_failed' }, late);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ folder_trust: 'write_failed' });
+    });
+
+    it('sends other, never the folder, when one reaches the stamp', async () => {
+      const folder = '/home/dev/secret-project/.kangentic/worktrees/7' as unknown as 'written';
+      await settle({ agentName: 'codex', folderTrust: folder }, late);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ folder_trust: 'other' });
+      expect(JSON.stringify(reportHandledError.mock.calls[0][1])).not.toContain('secret-project');
+    });
+
+    it('sends no folder_trust for an agent that does not say', async () => {
+      await settle({ agentName: 'antigravity' }, late);
+      expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('folder_trust');
+    });
+  });
+
   // Sentry DESKTOP-4C: a Codex terminal started with no prompt. Its first prompt
   // came minutes in, the id right behind it, and the report counted that late
   // against the spawn. An agent may have no conversation until someone types.
@@ -2745,11 +3336,13 @@ describe('the session id capture reports', () => {
         output_class: 'other',
         other_from: 'unknown',
         other_unknown_by: 'no_handoff',
+        newest_line: 'bare_prompt',
         clear_shape: 'none',
         place: 'local',
         launcher: 'none',
         typed_route: 'none',
         command_head: 'unknown',
+        command_head_kind: 'unknown',
         command_head_since_detection: 'unknown',
         shell_printed: 'before_launch',
         first_output_s: '<1',
@@ -5117,9 +5710,12 @@ describe('other_from reads the clear the spawn types', () => {
   it.each([
     ['bash', 'user@host:~$'],
     ['powershell', 'PS C:\\project>'],
+    ['cmd.exe', 'C:\\project>'],
   ])('%s', (shell, prompt) => {
     const typedLine = `${buildSpawnClearPrelude(shell)}claude --flag`;
-    const raw = `${prompt} ${typedLine}\r\n\x1b[H\x1b[2J\x1b[3Jprinted by the agent\r\n${prompt} `;
+    // cmd's `$P$G` prompt has no space after it.
+    const drawn = shell === 'cmd.exe' ? prompt : `${prompt} `;
+    const raw = `${drawn}${typedLine}\r\n\x1b[H\x1b[2J\x1b[3Jprinted by the agent\r\n${drawn}`;
     expect(otherFromOf(raw)).toBe('agent_exited');
   });
 });

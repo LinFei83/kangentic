@@ -23,6 +23,7 @@ import { sendChangesComment } from '../../changes-comments/send-comment';
 import { sendBoardPromptToTask } from '../../board-prompts/send-board-prompt';
 import { planExitTargetFor } from '../helpers/plan-exit-target';
 import { markResumeMiss } from '../helpers/resume-miss';
+import { copyFileToSessionHost } from '../helpers/session-file-delivery';
 import { readTaskLastMessage, readTaskReport, readTaskRoute } from '../helpers/task-report';
 import { announceTaskWrite } from '../helpers/task-write-announce';
 import { handleTaskMove } from './task-move';
@@ -157,6 +158,7 @@ export function registerSessionHandlers(context: IpcContext): void {
     const facts = sessionLinkFacts(context, sessionId);
     return facts ? presentLinkPaths(printedPaths, facts) : printedPaths.map(() => false);
   });
+  ipcMain.handle(IPC.SESSION_COPY_FILE_TO_HOST, (_, sessionId: unknown, localPath: unknown) => copyFileToSessionHost(context, sessionId, localPath));
   ipcMain.handle(IPC.SESSION_REVEAL_LINK_PATH, (_, sessionId: string, printedPath: string) => {
     const facts = sessionLinkFacts(context, sessionId);
     return facts ? revealLinkPath(printedPath, facts) : false;
@@ -1271,7 +1273,7 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
   // strongest hint there is, so it skips the 60s coalesce an idle resolve
   // may have stamped after the push (but not the terminal-state skip).
   context.sessionManager.on('pr-candidate', (sessionId: string, scrollback: string) => {
-    void linkPR(context, { sessionId, scrollback, bypassThrottle: true }).catch((error) => {
+    void linkPR(context, { sessionId, scrollback, bypassThrottle: true, caller: 'link_pass' }).catch((error) => {
       // The PR the agent just opened does not link to its task until the background sweep.
       prReporter.report(error, { tags: { stage: 'link' } });
       console.error(`[pr-candidate] Failed to resolve PR for session ${sessionId}:`, error);
@@ -1304,7 +1306,7 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
     }
     // Announced however the resolve settles, like every other task write.
     try {
-      const result = await linkPR(context, { projectId: resolvedProjectId, taskId, force: true });
+      const result = await linkPR(context, { projectId: resolvedProjectId, taskId, force: true, caller: 'person' });
       return {
         task: result.task,
         linked: result.status === 'linked' || result.status === 'unchanged',

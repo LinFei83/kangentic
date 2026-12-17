@@ -83,6 +83,22 @@ vi.mock('../../src/main/ipc/handlers/session-metrics', () => ({
   refineTranscriptToolCounts: vi.fn(),
 }));
 
+// Same shape as the usage history mock: record each construction so a test can
+// assert the instance reached captureDesignAgentUsage.
+const createdDesignUsageInstances: object[] = [];
+vi.mock('../../src/main/db/repositories/design-agent-usage-repository', () => ({
+  DesignAgentUsageRepository: class {
+    constructor() {
+      createdDesignUsageInstances.push(this);
+    }
+  },
+}));
+
+const mockCaptureDesignAgentUsage = vi.fn();
+vi.mock('../../src/main/artifacts/design-agent-usage', () => ({
+  captureDesignAgentUsage: (...args: unknown[]) => mockCaptureDesignAgentUsage(...args),
+}));
+
 vi.mock('../../src/main/transition-engine/session-lifecycle', () => ({
   markRecordExited: vi.fn(),
   markRecordSuspended: vi.fn(),
@@ -157,6 +173,7 @@ function buildMockDependencies(
     deleteProjectFromIndex: vi.fn(),
     stopUpdaterTimers: vi.fn(),
     stopAnnouncementTimers: vi.fn(),
+    flushProjectSettings: vi.fn(),
     clearPendingTimers: vi.fn(),
     isEphemeral: false,
     isRestartRequested: () => false,
@@ -173,6 +190,7 @@ describe('syncShutdownCleanup history wire-up', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     createdHistoryInstances.length = 0;
+    createdDesignUsageInstances.length = 0;
   });
 
   it('writes the launches a quit is ending while their rows still read running, ahead of the kill', () => {
@@ -292,6 +310,14 @@ describe('syncShutdownCleanup history wire-up', () => {
     const dependencies = buildMockDependencies([]);
     syncShutdownCleanup(dependencies);
     expect(dependencies.stopAnnouncementTimers).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes the project settings that are only in memory before any other step', () => {
+    const dependencies = buildMockDependencies([]);
+    syncShutdownCleanup(dependencies);
+    expect(dependencies.flushProjectSettings).toHaveBeenCalledTimes(1);
+    expect(dependencies.flushProjectSettings.mock.invocationCallOrder[0])
+      .toBeLessThan(dependencies.clearPendingTimers.mock.invocationCallOrder[0]);
   });
 
   it('returns the kill report killAll produced, so the before-quit drain has something to wait on', () => {
@@ -656,6 +682,62 @@ describe('syncShutdownCleanup history wire-up', () => {
       expect(mockCaptureSessionMetrics.mock.calls[0][3]).toBe('pty-task');
       expect(markRecordSuspended).toHaveBeenCalledTimes(1);
       expect(vi.mocked(markRecordSuspended).mock.calls[0][1]).toBe('record-001');
+    });
+  });
+
+  /**
+   * A task's Design agent is a transient session carrying `designAgentFor`. It
+   * has no `sessions` row either; its spend goes to design_agent_usage through
+   * its own synchronous writer. The running record is set up so the task path
+   * WOULD reach markRecordSuspended if the branch were missing.
+   */
+  describe('a task\'s Design agent', () => {
+    const runningTaskRecord = {
+      id: 'record-001',
+      status: 'running',
+      agent_session_id: 'agent-aaa',
+      session_type: 'claude_agent',
+      started_at: '2026-01-01T10:00:00Z',
+    };
+
+    it('is captured through captureDesignAgentUsage and never reaches the task path', () => {
+      mockFindByAnyId.mockReturnValue(runningTaskRecord);
+      const designAgent = buildRunningSession({ id: 'pty-design', taskId: 'task-111', transient: true, designAgentFor: 'task-111' });
+      const dependencies = buildMockDependencies([designAgent]);
+      const sessionManager = dependencies.getSessionManager();
+      dependencies.getSessionManager.mockReturnValue(sessionManager);
+
+      syncShutdownCleanup(dependencies);
+
+      expect(mockCaptureDesignAgentUsage).toHaveBeenCalledTimes(1);
+      expect(createdDesignUsageInstances).toHaveLength(1);
+      // Both tables from the project's own database: the usage ledger the Usage page reads too.
+      expect(mockCaptureDesignAgentUsage).toHaveBeenCalledWith(
+        sessionManager,
+        { designAgentUsage: createdDesignUsageInstances[0], usageHistory: createdHistoryInstances[createdHistoryInstances.length - 1] },
+        designAgent,
+      );
+      expect(mockCaptureWorkflowAgentUsage).not.toHaveBeenCalled();
+      expect(mockFindByAnyId).not.toHaveBeenCalled();
+      expect(mockCaptureSessionMetrics).not.toHaveBeenCalled();
+      expect(markRecordSuspended).not.toHaveBeenCalled();
+    });
+
+    it('does not stop a task session in the same project from being captured and suspended', () => {
+      mockFindByAnyId.mockReturnValue(runningTaskRecord);
+      const designAgent = buildRunningSession({ id: 'pty-design', taskId: 'task-111', transient: true, designAgentFor: 'task-111' });
+      const taskSession = buildRunningSession({ id: 'pty-task', taskId: 'task-111' });
+      const dependencies = buildMockDependencies([designAgent, taskSession]);
+      const sessionManager = dependencies.getSessionManager();
+      dependencies.getSessionManager.mockReturnValue(sessionManager);
+
+      syncShutdownCleanup(dependencies);
+
+      expect(mockCaptureDesignAgentUsage).toHaveBeenCalledTimes(1);
+      expect(mockFindByAnyId).toHaveBeenCalledTimes(1);
+      expect(mockFindByAnyId).toHaveBeenCalledWith('pty-task');
+      expect(mockCaptureSessionMetrics).toHaveBeenCalledTimes(1);
+      expect(markRecordSuspended).toHaveBeenCalledTimes(1);
     });
   });
 });

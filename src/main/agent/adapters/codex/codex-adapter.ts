@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { msg } from '@lingui/core/runtime-macro';
 import { translateText } from '../../../i18n/main-i18n';
 import { codexNamesMissingConversation, codexNamesStartupScreen, codexStartupScreenWaitsOnUser, describeCodexStartupFailure, identifyCodexUserSetupFailure } from './startup-failure';
@@ -10,7 +11,8 @@ import { codexLoginEvidence } from './accounts';
 import { createCodexCommandInjectionVerifier } from './command-injection-verifier';
 import { parseCodexTranscript, codexHostRolloutSearch, findCodexTranscriptFile, locateCodexTranscriptFile, readCodexTranscriptPage, CODEX_PATCH_TOOL, CODEX_PATCH_PATH_FIELD } from './transcript-parser';
 import { migrateCodexProjectData } from './project-relocation';
-import { ensureWorktreeTrust, removeWorktreeTrust, sweepRemovedFolderTrust } from './trust-manager';
+import { ensureWorktreeTrust, removeWorktreeTrust, sweepRemovedFolderTrust, type FolderTrustOutcome } from './trust-manager';
+import { normalizeForCompare } from './config-toml';
 import { CodexStatusParser } from './status-parser';
 import { CodexHookTrustCheck, readHostCodexVersion } from './hook-trust';
 import { CODEX_WSL_HOOK_COPY_NAME } from './hook-manager';
@@ -27,7 +29,7 @@ import { CodexProgramStatusParser } from './program-status-parser';
 import { CODEX_SUBAGENT_SPAWN_TOOL, parseCodexSubagentUsage, statCodexSubagentTranscripts } from './subagent-usage';
 import { codexTranscriptToolCounts, codexTranscriptToolResultTokens, codexTranscriptUsage } from './transcript-usage';
 import { runCliPrintSummarize, buildSummarizePrompt } from '../../shared/auto-name';
-import { isPlainIdName, placeFromStored, resolveCliTarget, type CliPlace } from '../../shared/cli-target';
+import { isPlainIdName, placeFromStored, placeIdentity, resolveCliTarget, type CliPlace } from '../../shared/cli-target';
 import { runCliPrintAnswer } from '../../shared/cli-answer';
 import { SharedFolderHolds } from '../../shared/shared-folder-holds';
 import type {
@@ -42,12 +44,25 @@ import type {
   TranscriptPageReadRequest,
   TranscriptPageReadResult,
 } from '../../agent-adapter';
-import type { AgentPermissionEntry, AgentStartupScreen, PermissionMode, AdapterRuntimeStrategy, SubmissionContextType, SubmissionVerifier, AgentCapabilities, AgentLaunchOptionInfo, ExitSequenceStep, RemoteTranscriptSearch, SpawnHookTrust, StoredCliTarget, TranscriptUsage, TranscriptToolCounts } from '../../../../shared/types';
+import type { AgentPermissionEntry, AgentStartupScreen, PermissionMode, AdapterRuntimeStrategy, SubmissionContextType, SubmissionVerifier, AgentCapabilities, AgentLaunchOptionInfo, ExitSequenceStep, RemoteTranscriptSearch, SpawnFolderTrust, SpawnHookTrust, StoredCliTarget, TranscriptUsage, TranscriptToolCounts } from '../../../../shared/types';
 import type { AnswerFromContextOptions } from '../../agent-adapter';
 import { ActivityDetection } from '../../../../shared/types';
 
 /** How long a spawn waits for the hook trust, model list and help reads before going without them. */
 const SPAWN_READS_SETTLE_MS = 8_000;
+
+/** How every `folderTrustKey` for this folder ends, whatever the machine. */
+function folderTrustKeyEnd(folder: string): string {
+  return `\n${normalizeForCompare(path.resolve(folder))}`;
+}
+
+/**
+ * One folder on one machine, however a caller spells it. `ensureTrust` and `buildCommand` both name the
+ * folder as this computer does, so a host or a distro is told apart by its place alone.
+ */
+function folderTrustKey(folder: string, place: CliPlace | null | undefined): string {
+  return `${placeIdentity(place ?? null) ?? 'local'}${folderTrustKeyEnd(folder)}`;
+}
 
 /**
  * Codex CLI adapter - wraps CodexDetector, CodexCommandBuilder, and
@@ -122,6 +137,16 @@ export class CodexAdapter implements AgentAdapter {
 
   /** What each built command's hooks came to, by `ptySessionId`, until the spawn takes it (`takeSpawnHookTrust`). */
   private readonly spawnHookTrust = new Map<string, SpawnHookTrust>();
+
+  /**
+   * What the last trust write for each folder came to, by `folderTrustKey`. `ensureTrust` has no session
+   * id, so `buildCommand` reads it from here. Read and kept, never taken: an early agent and its task's
+   * start share one folder. Dropped for every machine when the worktree is removed.
+   */
+  private readonly folderTrust = new Map<string, FolderTrustOutcome>();
+
+  /** The same for each built command, by `ptySessionId`, until the spawn takes it (`takeSpawnFolderTrust`). */
+  private readonly spawnFolderTrust = new Map<string, SpawnFolderTrust>();
 
   /** Codex's own model list, per binary (model-catalog.ts). */
   private readonly modelCatalog = new CodexModelCatalogCache();
@@ -259,13 +284,12 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async ensureTrust(workingDirectory: string, place?: CliPlace | null): Promise<void> {
-    // Codex DOES have a directory-trust dialog (this was previously
-    // documented here as a no-op because it was believed not to). Because
-    // trust is keyed on the git repo root and every task gets its own
-    // worktree, the user would otherwise be prompted on EVERY task with no
-    // answer that carries forward. See trust-manager.ts. A Codex in a WSL
-    // distro keeps its trust in the distro's config.toml.
-    await ensureWorktreeTrust(workingDirectory, place ?? null);
+    // Codex stops at a directory-trust dialog for a folder it has no answer
+    // for, and the task's prompt waits behind it. See trust-manager.ts for
+    // what one answer from the user covers. A Codex in a WSL distro keeps
+    // its trust in the distro's config.toml.
+    const folderTrustOutcome = await ensureWorktreeTrust(workingDirectory, place ?? null);
+    this.folderTrust.set(folderTrustKey(workingDirectory, place), folderTrustOutcome);
     // A Codex on a host is never detected here, so its hook trust is read now, from the host, once
     // per host and version. A host without a Codex answers no version, and its session goes without hooks.
     // Its `--help` is read there too, once per version, for the flags the builder passes only where listed.
@@ -339,6 +363,7 @@ export class CodexAdapter implements AgentAdapter {
     }
     if (options.ptySessionId) {
       this.spawnHookTrust.set(options.ptySessionId, this.spawnHookTrustOf(options.eventsOutputPath, hooksPassed, hostId, agentPath));
+      this.spawnFolderTrust.set(options.ptySessionId, this.folderTrust.get(folderTrustKey(options.cwd, options.cliTarget)) ?? 'unknown');
     }
     return command;
   }
@@ -356,6 +381,12 @@ export class CodexAdapter implements AgentAdapter {
     const state = this.spawnHookTrust.get(sessionId) ?? null;
     this.spawnHookTrust.delete(sessionId);
     return state;
+  }
+
+  takeSpawnFolderTrust(sessionId: string): SpawnFolderTrust | null {
+    const outcome = this.spawnFolderTrust.get(sessionId) ?? null;
+    this.spawnFolderTrust.delete(sessionId);
+    return outcome;
   }
 
   /**
@@ -414,6 +445,9 @@ export class CodexAdapter implements AgentAdapter {
     // (no TUI redraws), so PtyActivityTracker's silence timer
     // (`PTY_SILENCE_THRESHOLD_MS`) fires reliably for a session without hooks.
     reportsTurnEnd: true,
+    // On Windows Codex reads a paste as keys, 0.48 to 0.5 ms each on 0.171.0, and draws
+    // nothing until it has them all: 3.8 s for 7,833 characters. "[Pasted Content 7833 chars]".
+    longPasteShownAs: { pattern: /\[PastedContent\d+chars\]/, overCharacters: 1000 },
     activity: ActivityDetection.hooksAndPty(),
     sessionId: {
       fromHook(hookContext) {
@@ -461,7 +495,8 @@ export class CodexAdapter implements AgentAdapter {
       loginEvidence: codexLoginEvidence,
       // Codex writes its rollout, and so has an id, only once a prompt starts the first
       // turn: an untouched terminal wrote none on 0.171.0 (Windows). So an untouched Command
-      // Terminal's `present` store is another Codex's rollout in the folder (DESKTOP-36).
+      // Terminal's `present` store is another Codex's rollout in the folder (DESKTOP-36), and
+      // the folder scan never gives it one or waits on it for a sibling's (GitHub #1291).
       conversationStartsAtFirstPrompt: true,
     },
     sessionHistory: {
@@ -484,8 +519,11 @@ export class CodexAdapter implements AgentAdapter {
   };
 
   removeHooks(directory: string, sessionId?: string): void {
-    // A command built and never spawned is released here, so its answer is not kept for the run.
-    if (sessionId) this.spawnHookTrust.delete(sessionId);
+    // A command built and never spawned is released here, so its answers are not kept for the run.
+    if (sessionId) {
+      this.spawnHookTrust.delete(sessionId);
+      this.spawnFolderTrust.delete(sessionId);
+    }
     const folder = this.hookHolds.release(sessionId, directory);
     // Null while another session in the project still holds it.
     if (folder) removeCodexHooks(folder);
@@ -565,8 +603,8 @@ export class CodexAdapter implements AgentAdapter {
   /**
    * On demand, any day's rollout: the whole sessions tree newest-first, with
    * no wait. The live telemetry keeps `CodexSessionHistoryParser.locate`
-   * (`runtime.sessionHistory`), which polls today's and yesterday's folders for a
-   * rollout the CLI is about to write.
+   * (`runtime.sessionHistory`), which polls the UTC yesterday, today and tomorrow
+   * folders for a rollout the CLI is about to write.
    */
   async locateSessionHistoryFile(agentSessionId: string, _cwd: string, place?: CliPlace | null): Promise<string | null> {
     return findCodexTranscriptFile(agentSessionId, place ?? null);
@@ -823,12 +861,17 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   /**
-   * Codex trust is keyed per directory and cannot be inherited, so Kangentic
-   * writes one entry per task worktree. Dropping it here is what keeps
+   * Kangentic writes one trust entry per task worktree. Dropping it here is what keeps
    * `~/.codex/config.toml` tracking live worktrees instead of growing by one
    * dead table per task, forever.
    */
   async onWorktreeRemoved(worktreePath: string, place?: CliPlace | null): Promise<void> {
+    // Every machine's answer goes: the removal of a worktree on an SSH host names no place, nor does
+    // one whose distro is stopped.
+    const keyEnd = folderTrustKeyEnd(worktreePath);
+    for (const key of this.folderTrust.keys()) {
+      if (key.endsWith(keyEnd)) this.folderTrust.delete(key);
+    }
     await removeWorktreeTrust(worktreePath, place ?? null);
   }
 

@@ -129,6 +129,16 @@ function jiraName(url: URL): string | null {
 /** A YouTube video, Short, live stream, embed or playlist, on the desktop and the mobile host alike. */
 const YOUTUBE_PATH = /^\/(watch$|playlist$|(shorts|live|embed)\/[\w-]+)/;
 
+/**
+ * A Sentry issue in each shape Sentry's own routes serve: `/issues/<id>`,
+ * `/organizations/<org>/issues/<id>`, and the older `/<org>/issues/<id>` and
+ * `/<org>/<project>/issues/<id>`. The id is a number or a short id (`WEB-7R`),
+ * matched strictly, because the issue list (`/issues/`) and alert rules
+ * (`/issues/alerts/...`) share the path. `/api/0/issues/<id>` is an API
+ * endpoint, not a page.
+ */
+const SENTRY_ISSUE_PATH = /^\/(?!api\/)(?:[^/]+\/){0,2}issues\/(\d+|[A-Z0-9][A-Z0-9_-]*-[A-Z0-9]+)(\/|$)/;
+
 export const ARTIFACT_PLATFORMS: readonly ArtifactPlatform[] = [
   // ── Design and prototyping ──
   {
@@ -285,6 +295,13 @@ export const ARTIFACT_PLATFORMS: readonly ArtifactPlatform[] = [
   { id: 'azuredevops', name: 'Azure DevOps', kind: 'tracker', detection: 'manual', patterns: [{ host: 'dev.azure.com', path: /\/_(workitems|boards|wiki)\// }] },
   { id: 'jira', name: 'Jira', kind: 'tracker', detection: 'manual', nameFromUrl: jiraName, patterns: [{ host: '*.atlassian.net', path: /^\/browse\/[A-Z][A-Z0-9]*-\d+/ }] },
   { id: 'linear', name: 'Linear', kind: 'tracker', detection: 'manual', patterns: [{ host: 'linear.app', path: /^\/[^/]+\/(issue|project)\// }] },
+  {
+    id: 'sentry', name: 'Sentry', kind: 'tracker', detection: 'manual',
+    // Sentry's routes are the same on every host, so an organization's subdomain, a region host
+    // (`us.sentry.io`) and the bare domain share one path. A self-hosted Sentry on its own domain
+    // cannot be told apart by host.
+    patterns: [{ host: '*.sentry.io', path: SENTRY_ISSUE_PATH }, { host: 'sentry.io', path: SENTRY_ISSUE_PATH }],
+  },
   { id: 'trello', name: 'Trello', kind: 'tracker', detection: 'manual', patterns: [{ host: 'trello.com', path: /^\/[bc]\// }] },
   { id: 'gitlab', name: 'GitLab', kind: 'tracker', detection: 'manual', patterns: [{ host: 'gitlab.com', path: /^\/.+\/-\/(issues|work_items|boards|merge_requests)\/\d+/ }] },
   { id: 'bitbucket', name: 'Bitbucket', kind: 'tracker', detection: 'manual', patterns: [{ host: 'bitbucket.org', path: /^\/[^/]+\/[^/]+\/pull-requests\/\d+/ }] },
@@ -669,13 +686,16 @@ export function findLinks(text: string): string[] {
   return found;
 }
 
-const PRIVATE_SUFFIXES = ['.local', '.localhost', '.internal', '.intranet', '.lan', '.home', '.home.arpa', '.corp', '.test', '.example', '.invalid'];
+const PRIVATE_SUFFIXES = ['.local', '.localhost', '.internal', '.intranet', '.lan', '.home', '.home.arpa', '.corp', '.test', '.example', '.invalid', '.ts.net'];
 
 /**
- * Whether a host is one that only means something inside a private network: a
- * bare name, an IP address, or a reserved suffix. Such a host is never
- * reported anywhere. A fully qualified name's trailing dot (`nas.local.`) is
- * not part of the name.
+ * Whether a host is one never to report anywhere: a name that only means
+ * something inside a private network (a bare name, an IP address, a reserved
+ * suffix), or a Tailscale machine name (`.ts.net`). Tailscale Funnel can make
+ * that machine public, but it is still one person's machine, and its name is
+ * never useful to report. Each suffix keeps its leading dot, so `notts.net` is
+ * not private. A fully qualified name's trailing dot (`nas.local.`) is not part
+ * of the name.
  */
 export function isPrivateHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '');

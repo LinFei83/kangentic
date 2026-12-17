@@ -13,6 +13,7 @@ sources:
   - resource: src/main/pty/automated-keys-guard.ts
   - resource: src/main/pty/prompt-draft-ledger.ts
   - resource: src/main/pty/output-settle.ts
+  - resource: src/main/pty/paste-engine.ts
   - resource: src/main/ipc/helpers/auto-command-outcome.ts
   - resource: src/main/ipc/helpers/exit-message-delivery.ts
   - resource: src/main/automations/sent-message-runs.ts
@@ -422,10 +423,12 @@ An enter message rides the move and its run row is written "Sent" at once, so a 
 
 | Context | Caller | What gets verified | Latency |
 |---------|--------|-------------------|---------|
-| `'paste'` | `TerminalSubmit.submitContent` (browser captures, single auto-command paste, and a column message of more than one line or over 1,000 characters that is not a slash command and did not ride a fresh spawn's opening) | "the agent acknowledged this prompt" | 100-500ms |
+| `'paste'` | `TerminalSubmit.submitContent` (browser captures, single auto-command paste, and a column message of more than one line or over 1,000 characters that is not a slash command and did not ride a fresh spawn's opening) | "the agent acknowledged this prompt" | at least 1s (the wait before the Enter), longer for a long paste |
 | `'command-injection'` | `TerminalSubmit.submitKeystrokes` (chained slash commands) | "this exact command was processed as a discrete invocation" | 50-150ms typical, ~12s worst case (five 400ms windows plus the 2000ms grace and the 8000ms passive window) |
 
 The two contexts solve different problems: `'paste'` confirms one-shot paste submissions of arbitrary user prompts, while `'command-injection'` confirms each link in a multi-command chain landed cleanly. They share an interface (`getSubmissionVerifier`) so adapters declare what they support per context, and the renderer/IPC layer never has to branch on agent name.
+
+**The wait before the Enter.** A paste's Enter waits for the output to settle after the write. A paste longer than an adapter's `longPasteShownAs.overCharacters` (Codex, 1,000 characters) also waits until the TUI has drawn the paste placeholder, because an Enter that arrives while the agent still reads the paste joins the text as a newline. The wait has a cap that grows with the paste (`paste-engine.ts`), doubled for such a placeholder. Packets pasted ahead of the text (`leadingPackets`) share its one settle and one Enter. A session that exits during the wait gets no Enter: the paste fails as held, with the reason `the session exited`. An exit after the Enter, with no proof yet that the agent took it, fails the same way and at once (`retry-enter`). An agent turns bracketed paste off as it exits, and waiting out the window blamed an open prompt.
 
 **OR-combine vs poll-and-retry.** The two contexts also differ in how the engine consumes the verifier:
 
@@ -439,7 +442,7 @@ The two contexts solve different problems: `'paste'` confirms one-shot paste sub
 - `tests/unit/injection-load-rig.test.ts` - the delivery-rate rig and its recorded before/after.
 - `tests/unit/injection-tui-simulator.ts` - the shared TUI model (not a test file).
 - `tests/unit/terminal-submit.test.ts` - byte contract, prompt-state policy, verification modes, retry recovery, that exhaustion never writes Ctrl+C, the late-flush cases (a submission visible only 900ms or 2300ms after the Enter confirms on a later attempt or in the grace; five swallowed Enters still fail), the prompt hook's confirmation, a burst held by the keys guard, and an Enter that reached a permission prompt.
-- `tests/unit/paste-engine.test.ts` - an automated paste's wait for the keys guard before it writes and before each Enter, and that a person's paste never waits.
+- `tests/unit/paste-engine.test.ts` - an automated paste's wait for the keys guard before it writes and before each Enter, that a person's paste never waits, the wait for a long paste's placeholder, and that a session that exits gets no Enter.
 - `tests/unit/mcp-session-send.test.ts` - the `now` refusal on an open prompt or an open tool call.
 - `tests/unit/terminal-submit-scheduler.test.ts` - scheduling, the FIFO queue (no silent drop), deferred mode, escalation, outcome reporting, and the late confirmation at the escalation gate (a verifier that confirms during the wait or on the final check cancels the restart; one that never confirms still restarts; one that throws is a miss on the poll and on the final check alike; a cancelled burst stops polling), the hold for a session still starting (typed once after launch, later bursts queued behind it, a timeout or exit reported with nothing typed, a cancel that reports every held burst), and a queued session that waits for idle after it starts (boot-paint thinking is ignored, the hard timeout starts only then).
 - `tests/unit/session-manager-agent-launching.test.ts` - `isAgentLaunching` and `awaitAgentLaunched` on the real `SessionManager`: an agent not on screen yet, its first output ending the wait, the overlay's ceiling, an ended session, and a queued one waited through its promotion.
@@ -469,6 +472,7 @@ The two contexts solve different problems: `'paste'` confirms one-shot paste sub
 - `src/main/pty/terminal-submit.ts` - byte-level engine: `submitContent` (bracketed paste) + `submitKeystrokes` (handshake chain, prompt-state policy, per-command verification). Both take an `origin` (`TypedOrigin`, `'kangentic'` by default or `'person'`, #1078). Before a Kangentic-origin text is typed, the optional recorder given to the constructor (`recordKangenticTyped`, wired in `register-all.ts`) stores a hash of it in `session_typed_messages`, so a Text match on the user's message never reads Kangentic's own words as the user's. A `'person'` origin (the phone's message, dictation, a Browser pane Send, a Changes comment, a saved prompt picked from a menu and sent to a running agent) is never recorded. A caller that forgets to say is recorded, which can only keep a row from running. The spawn and resume command-line prompt is recorded the same way, right after the session row is written (`commitSessionRecord`).
 - `src/main/pty/automated-keys-guard.ts` - the one gate every automated keystroke asks (`waitForAutomatedKeysClearance`, `waitUntilAutomatedKeysClear`), `automatedKeysRefusal` for a check that reads no screen (workflow recovery's, before its nudge asks the gate), and `KeysReachedPermissionPromptError`.
 - `src/main/pty/output-settle.ts` - the settle primitive, shared with `paste-engine.ts`.
+- `src/main/pty/paste-engine.ts` - the bracketed paste behind `submitContent`: the wait before the Enter, its cap, the retry Enter and the outcome.
 - `src/main/pty/prompt-draft-ledger.ts` - unsent-user-text accounting.
 - `src/main/ipc/helpers/auto-command-outcome.ts` - persists the outcome and rations the notice.
 - `src/main/agent/adapters/claude/slash-command-verifier.ts` - Claude's JSONL-polling implementation, including the `submitted` exact-content scan.

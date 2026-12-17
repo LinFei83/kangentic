@@ -1,6 +1,7 @@
 /**
  * The one report a failed Publish sends: it ended with no link while waiting on
- * the Design agent's publish tool (`no-link` or `timed-out`). The Publish reads
+ * the Design agent's publish tool (`no-link` or `timed-out`), or because the agent
+ * died under it (`agent-exited`, never a stop someone asked for). The Publish reads
  * its link out of that tool's result (Claude's `Artifact` tool, through its
  * PostToolUse hook), a contract no test of ours can run, so a change to the
  * tool's name, its input or its result shows here first.
@@ -16,13 +17,13 @@ import type { ArtifactPublishFailure } from '../../../shared/types';
 /**
  * What the session's publish tool did while the Publish waited. `no_link`: it ran
  * a publish and its result carried no link. `unrecognised_link`: its result
- * carried links, none to a platform Kangentic knows. `not_seen`: no result of a
- * publish reached us.
+ * carried links, none to a platform Kangentic knows. `unfinished`: it made a page
+ * and did not upload all of it. `not_seen`: no result of a publish reached us.
  */
-export type PublishToolOutcome = 'no_link' | 'unrecognised_link' | 'not_seen';
+export type PublishToolOutcome = 'no_link' | 'unrecognised_link' | 'unfinished' | 'not_seen';
 
 export interface PublishWithoutLinkReport {
-  failure: Extract<ArtifactPublishFailure, 'no-link' | 'timed-out'>;
+  failure: Extract<ArtifactPublishFailure, 'no-link' | 'timed-out' | 'agent-exited'>;
   /** The Design agent's adapter name, or `unknown` once its session is gone. */
   agent: string;
   publishTool: PublishToolOutcome;

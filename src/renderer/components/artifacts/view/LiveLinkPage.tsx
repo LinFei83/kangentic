@@ -1,47 +1,66 @@
 import { useEffect, useRef, useState, type Ref } from 'react';
 import { useLingui } from '@lingui/react/macro';
+import { CenteredSpinner } from '../../CenteredSpinner';
 import { Tooltip } from '../../Tooltip';
 import { ALLOW_POPUPS_ATTRIBUTE, type WebviewElement } from '../../browser/webview-types';
 import { browserPartitionForOwner } from '../../../../shared/browser/browser-partition';
+import { registerBrowserNavigationTarget } from '../../../utils/browser-navigation-registry';
 import { escapeOwnedElsewhere } from '../../../utils/escape-ownership';
 import { reportRendererFailure } from '../../../utils/renderer-failure';
 
 /** How long the jar sync may hold the page back, as the Browser pane caps it. */
 const JAR_SYNC_CAP_MS = 3000;
+/** How long the page may stay covered while it loads. */
+const LOAD_COVER_CAP_MS = 3000;
 const ESCAPE_KEY_LABEL = 'Esc'; // i18n-ok: the key's name, as printed on the key
 
 interface LiveLinkPageProps {
   projectId: string;
   taskId: string;
   url: string;
-  /** Leave live: Esc, the Live chip, or a click outside the page. */
-  onLeave: () => void;
-  /** The page went away, however it went. The Original is copied again from what it shows now. */
+  /** What the Live chip's tip says it does. */
+  leaveTip: string;
+  /** Asked once, as the page first loads. Absent after Play, which was the person's own click a moment ago. */
+  mayTakeFocus?: () => boolean;
+  /**
+   * Leave live: Esc, the Live chip, a click outside the page, or back from its first page. `moved` is whether the page, or a
+   * frame inside it, went anywhere after it first loaded, as a sign-in makes it do. A page that was only looked at has not.
+   */
+  onLeave: (moved: boolean) => void;
+  /** The page went away, however it went. */
   onClosed: () => void;
 }
 
 /**
- * A link's board made live (#1370 [41]): the real site, over the canvas, at
- * 100%. It runs in the task's own browser jar, so a sign-in here is the
+ * A link's board made live (#1370 [41]), or a link that can't be opened (#1470):
+ * the real site, over the canvas, at 100%. It runs in the task's own browser jar, so a sign-in here is the
  * project's sign-in, and a popup opens its own window through the same policy
  * a Browser pane's does. It is not the task's Browser pane: it is never
  * registered with the pane registry, so no `kangentic_browser_*` tool can find
  * or drive it.
  *
- * Leaving live (Esc, the chip, a click outside) closes it, and closing it copies
- * the Original again, since the person may have signed in or moved the page.
+ * Leaving live (Esc, the chip, a click outside, back from its first page) closes it, and its host
+ * decides whether to copy the link again, since the person may have signed in or moved the page.
  */
-export function LiveLinkPage({ projectId, taskId, url, onLeave, onClosed }: LiveLinkPageProps) {
+export function LiveLinkPage({ projectId, taskId, url, leaveTip, mayTakeFocus, onLeave, onClosed }: LiveLinkPageProps) {
   const { t } = useLingui();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<WebviewElement | null>(null);
   const guestIdRef = useRef<number | null>(null);
   const [partition] = useState(() => browserPartitionForOwner(projectId, taskId));
   const [jarSynced, setJarSynced] = useState(false);
-  const onLeaveRef = useRef(onLeave);
-  useEffect(() => { onLeaveRef.current = onLeave; }, [onLeave]);
+  // Until the page has loaded it is a blank white box, so the app's own surface covers it.
+  const [loaded, setLoaded] = useState(false);
+  const arrivedRef = useRef(false);
+  // Set as the page is uncovered. Nobody can act on a page they cannot see.
+  const uncoveredRef = useRef(false);
+  const movedRef = useRef(false);
+  const onLeaveRef = useRef(() => onLeave(movedRef.current));
+  useEffect(() => { onLeaveRef.current = () => onLeave(movedRef.current); }, [onLeave]);
   const onClosedRef = useRef(onClosed);
   useEffect(() => { onClosedRef.current = onClosed; }, [onClosed]);
+  const mayTakeFocusRef = useRef(mayTakeFocus);
+  useEffect(() => { mayTakeFocusRef.current = mayTakeFocus; }, [mayTakeFocus]);
 
   // Seed the task's jar from the project's sign-ins before the page loads, and
   // install the write-back that carries a sign-in made here to the project.
@@ -56,9 +75,9 @@ export function LiveLinkPage({ projectId, taskId, url, onLeave, onClosed }: Live
     return () => { cancelled = true; clearTimeout(timeout); };
   }, [projectId, taskId]);
 
-  // However the page goes, the copy is taken again once. Deferred one tick and
-  // cancelled by the effect running again, so StrictMode's rehearsal unmount in
-  // development copies nothing.
+  // However the page goes, its host is told once. Deferred one tick and cancelled
+  // by the effect running again, so StrictMode's rehearsal unmount in development
+  // tells it nothing.
   const pendingCloseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (pendingCloseRef.current !== null) {
@@ -88,17 +107,76 @@ export function LiveLinkPage({ projectId, taskId, url, onLeave, onClosed }: Live
         // Without it Esc typed into the page does nothing; the chip and a click outside still leave.
         reportRendererFailure('local-artifacts', 'mark-live-link-guest', error);
       });
-      // Play was the person's own click, so the page takes the keyboard.
-      if (firstLoad) webview.focus();
+      // The person asked for this page, so it takes the keyboard, unless they have moved on meanwhile.
+      if (firstLoad && (mayTakeFocusRef.current?.() ?? true)) webview.focus();
     };
+    // The first navigation is the link itself. A site that sends everyone on by script counts as
+    // moved too, which only costs a copy.
+    const onNavigate = () => {
+      if (arrivedRef.current) movedRef.current = true;
+      arrivedRef.current = true;
+    };
+    // A page that rewrites its own address as it loads has not moved, so these two count only once
+    // the person can see it.
+    const onNavigateInPage = (event: Event) => {
+      if (uncoveredRef.current && (event as Event & { isMainFrame?: boolean }).isMainFrame !== false) movedRef.current = true;
+    };
+    // A sign-in form may sit in a frame of its own. A frame that loads late counts too, which only
+    // costs a copy. One that only changes its hash does not.
+    const onFrameNavigate = (event: Event) => {
+      if (uncoveredRef.current && (event as Event & { isMainFrame?: boolean }).isMainFrame === false) movedRef.current = true;
+    };
+    const onLoaded = () => {
+      uncoveredRef.current = true;
+      setLoaded(true);
+    };
+    // A page that keeps loading is still shown: it may be usable long before its last request ends.
+    const uncover = setTimeout(onLoaded, LOAD_COVER_CAP_MS);
     webview.addEventListener('dom-ready', onReady);
-    return () => webview.removeEventListener('dom-ready', onReady);
+    webview.addEventListener('did-navigate', onNavigate);
+    webview.addEventListener('did-navigate-in-page', onNavigateInPage);
+    webview.addEventListener('did-frame-navigate', onFrameNavigate);
+    webview.addEventListener('did-stop-loading', onLoaded);
+    return () => {
+      clearTimeout(uncover);
+      webview.removeEventListener('dom-ready', onReady);
+      webview.removeEventListener('did-navigate', onNavigate);
+      webview.removeEventListener('did-navigate-in-page', onNavigateInPage);
+      webview.removeEventListener('did-frame-navigate', onFrameNavigate);
+      webview.removeEventListener('did-stop-loading', onLoaded);
+    };
   }, [jarSynced]);
 
   // An Escape typed into the page, which main sends back.
   useEffect(() => window.electronAPI.localArtifacts.onLiveLinkEscape((webContentsId) => {
     if (webContentsId === guestIdRef.current) onLeaveRef.current();
   }), []);
+
+  // The mouse's back and forward buttons pressed in the page, which main sends back: through the
+  // page's own history first, and back from its first page leaves live. Never active, so a press
+  // on the app's own UI is still the host's.
+  useEffect(() => {
+    const ask = (question: (webview: WebviewElement) => boolean): boolean => {
+      try {
+        return webviewRef.current ? question(webviewRef.current) : false;
+      } catch {
+        // report-ok: a webview not attached yet has no history
+        return false;
+      }
+    };
+    const pageCanGoBack = () => ask((webview) => webview.canGoBack());
+    return registerBrowserNavigationTarget({
+      isActive: () => false,
+      webContentsId: () => guestIdRef.current,
+      canGoBack: () => true,
+      canGoForward: () => ask((webview) => webview.canGoForward()),
+      goBack: () => {
+        if (pageCanGoBack()) webviewRef.current?.goBack();
+        else onLeaveRef.current();
+      },
+      goForward: () => { webviewRef.current?.goForward(); },
+    });
+  }, []);
 
   // An Escape with focus in the app (the chip, the message field) leaves live
   // before the task window would take it as its own close.
@@ -129,7 +207,7 @@ export function LiveLinkPage({ projectId, taskId, url, onLeave, onClosed }: Live
     <div ref={containerRef} className="absolute inset-0 z-30 flex flex-col bg-surface" data-testid="artifact-live-link">
       {/* The chip sits above the page, never on it: a webview does not honour CSS stacking for the pointer. */}
       <div className="flex h-9 flex-shrink-0 items-center justify-end border-b border-edge px-2">
-        <Tooltip label={t`Back to the saved copy`}>
+        <Tooltip label={leaveTip}>
           <button
             type="button"
             onClick={() => onLeaveRef.current()}
@@ -157,6 +235,7 @@ export function LiveLinkPage({ projectId, taskId, url, onLeave, onClosed }: Live
             data-testid="artifact-live-link-webview"
           />
         )}
+        {!loaded && <CenteredSpinner testId="artifact-live-link-loading" className="absolute inset-0 bg-surface" />}
       </div>
     </div>
   );

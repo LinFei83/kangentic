@@ -173,6 +173,7 @@ function makeConfigManager(overrides?: {
     // rather than throw - see write-failure-notice.ts).
     save: vi.fn(() => true),
     saveProjectOverrides: vi.fn(() => true),
+    projectOverridesWritten: vi.fn(async () => true),
     loadProjectOverrides: vi.fn(() => null),
     currentProjectPath: overrides?.currentProjectPath ?? null,
   };
@@ -340,27 +341,27 @@ describe('config write handlers - report whether the write reached disk', () => 
     expect(invokeHandler('config:set', { theme: 'dark' })).toEqual({ persisted: false });
   });
 
-  it('config:setProject reports the project-override write too', () => {
+  it('config:setProject reports the project-override write too', async () => {
     // The project-scoped half is the one most likely to be missed: the settings
     // panel routes every per-project tab through it, so leaving it returning
     // undefined would make those tabs silently unreportable.
     const context = makeContext({ currentProjectPath: '/repo/main' });
-    (context.configManager.saveProjectOverrides as ReturnType<typeof vi.fn>).mockReturnValue(false);
+    (context.configManager.projectOverridesWritten as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(invokeHandler('config:setProject', { theme: 'dark' })).toEqual({ persisted: false });
+    expect(await invokeHandler('config:setProject', { theme: 'dark' })).toEqual({ persisted: false });
   });
 
-  it('config:setProjectByPath reports for the currently-open project', () => {
+  it('config:setProjectByPath reports for the currently-open project', async () => {
     const context = makeContext({ currentProjectPath: '/repo/main', projectPaths: ['/repo/main'] });
-    (context.configManager.saveProjectOverrides as ReturnType<typeof vi.fn>).mockReturnValue(false);
+    (context.configManager.projectOverridesWritten as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(invokeHandler('config:setProjectByPath', '/repo/main', { theme: 'dark' }))
+    expect(await invokeHandler('config:setProjectByPath', '/repo/main', { theme: 'dark' }))
       .toEqual({ persisted: false });
   });
 
-  it('config:setProjectByPath reports for a background project too', () => {
+  it('config:setProjectByPath reports for a background project too', async () => {
     // The early-return branch for a non-current project skips applyRuntimeConfig
     // and the broadcast; it must not also skip the result, or a write from the
     // project-settings dialog for a background project reports nothing.
@@ -368,11 +369,47 @@ describe('config write handlers - report whether the write reached disk', () => 
       currentProjectPath: '/repo/main',
       projectPaths: ['/repo/main', '/repo/other'],
     });
-    (context.configManager.saveProjectOverrides as ReturnType<typeof vi.fn>).mockReturnValue(false);
+    (context.configManager.projectOverridesWritten as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(invokeHandler('config:setProjectByPath', '/repo/other', { theme: 'dark' }))
+    expect(await invokeHandler('config:setProjectByPath', '/repo/other', { theme: 'dark' }))
       .toEqual({ persisted: false });
+  });
+});
+
+describe('project config write handlers - apply and broadcast before the disk answer', () => {
+  // `projectOverridesWritten` can take as long as a disk read. The running app must take the new
+  // settings and every window hear about them at once, with only the `persisted` answer waiting.
+  beforeEach(() => {
+    capturedHandlers.clear();
+    capturedOnHandlers.clear();
+    applyRuntimeConfigSpy.mockClear();
+  });
+
+  it.each([
+    ['config:setProject', (): unknown[] => [{ theme: 'dark' }]],
+    ['config:setProjectByPath', (): unknown[] => ['/repo/main', { theme: 'dark' }]],
+  ])('%s applies and broadcasts while the write answer is pending, then returns it', async (channel, makeArguments) => {
+    const context = makeContext({ currentProjectPath: '/repo/main', projectPaths: ['/repo/main'] });
+    let answerWrite: (persisted: boolean) => void = () => undefined;
+    (context.configManager.projectOverridesWritten as ReturnType<typeof vi.fn>).mockReturnValue(
+      new Promise<boolean>((resolve) => { answerWrite = resolve; }),
+    );
+    registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
+
+    const settled = vi.fn();
+    const answer = Promise.resolve(invokeHandler(channel, ...makeArguments())).then(settled);
+    // The handler runs to its await synchronously, so these have happened with the answer pending.
+    expect(applyRuntimeConfigSpy).toHaveBeenCalledTimes(1);
+    expect(context.mainWindow.webContents.send).toHaveBeenCalledWith(IPC.CONFIG_CHANGED);
+    expect(context.configManager.projectOverridesWritten).toHaveBeenCalledWith('/repo/main');
+    // Not a timed wait: it only lets the already-queued microtasks run, to show none ends the handler.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+
+    answerWrite(true);
+    await answer;
+    expect(settled).toHaveBeenCalledWith({ persisted: true });
   });
 });
 
@@ -589,11 +626,11 @@ describe('CONFIG_SET_PROJECT IPC handler - applyRuntimeConfig wiring', () => {
     );
   });
 
-  it('throws when no project is open (currentProjectPath is null)', () => {
+  it('throws when no project is open (currentProjectPath is null)', async () => {
     const context = makeContext({ currentProjectPath: null });
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(() => invokeHandler('config:setProject', {})).toThrow('No project open');
+    await expect(invokeHandler('config:setProject', {})).rejects.toThrow('No project open');
     expect(applyRuntimeConfigSpy).not.toHaveBeenCalled();
   });
 });
@@ -637,13 +674,13 @@ describe('CONFIG_SET_PROJECT_BY_PATH IPC handler - applyRuntimeConfig wiring', (
     expect(applyRuntimeConfigSpy).not.toHaveBeenCalled();
   });
 
-  it('throws for unknown project paths (not in projectRepo)', () => {
+  it('throws for unknown project paths (not in projectRepo)', async () => {
     const context = makeContext({ currentProjectPath: '/repo/active', projectPaths: [] });
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(() =>
+    await expect(
       invokeHandler('config:setProjectByPath', '/unknown/path', {}),
-    ).toThrow('Unknown project path');
+    ).rejects.toThrow('Unknown project path');
     expect(applyRuntimeConfigSpy).not.toHaveBeenCalled();
   });
 });
@@ -718,13 +755,13 @@ describe('CONFIG_SET_PROJECT_BY_PATH IPC handler - prRefreshScheduler wiring', (
     );
   });
 
-  it('does NOT call startForProject when the project path is unknown (throws before scheduler)', () => {
+  it('does NOT call startForProject when the project path is unknown (throws before scheduler)', async () => {
     const context = makeContext({ currentProjectPath: '/repo/active', projectPaths: [] });
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    expect(() =>
+    await expect(
       invokeHandler('config:setProjectByPath', '/unknown/path', {}),
-    ).toThrow('Unknown project path');
+    ).rejects.toThrow('Unknown project path');
     expect(startForProjectSpy).not.toHaveBeenCalled();
   });
 });
@@ -766,29 +803,29 @@ describe('CONFIG_SYNC_DEFAULT_TO_PROJECTS IPC handler - applyRuntimeConfig wirin
     expect(applyRuntimeConfigSpy).not.toHaveBeenCalled();
   });
 
-  it('returns the count of updated projects', () => {
+  it('returns the count of updated projects', async () => {
     const context = makeContext({
       currentProjectPath: '/repo/current',
       projectPaths: ['/repo/a', '/repo/b', '/repo/current'],
     });
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    const result = invokeHandler('config:syncDefaultToProjects', { agent: { maxConcurrentSessions: 2 } });
+    const result = await invokeHandler('config:syncDefaultToProjects', { agent: { maxConcurrentSessions: 2 } });
 
     expect(result).toBe(3);
   });
 
-  it('does not count a project whose write failed, and still syncs the rest', () => {
+  it('does not count a project whose write failed, and still syncs the rest', async () => {
     const context = makeContext({
       currentProjectPath: '/repo/current',
       projectPaths: ['/repo/a', '/repo/unwritable', '/repo/current'],
     });
-    (context.configManager.saveProjectOverrides as ReturnType<typeof vi.fn>).mockImplementation(
-      (projectPath: string) => projectPath !== '/repo/unwritable',
+    (context.configManager.projectOverridesWritten as ReturnType<typeof vi.fn>).mockImplementation(
+      async (projectPath: string) => projectPath !== '/repo/unwritable',
     );
     registerSystemHandlers(context as Parameters<typeof registerSystemHandlers>[0]);
 
-    const result = invokeHandler('config:syncDefaultToProjects', { agent: { maxConcurrentSessions: 2 } });
+    const result = await invokeHandler('config:syncDefaultToProjects', { agent: { maxConcurrentSessions: 2 } });
 
     // One unwritable project's directory must not abort the sync for its
     // siblings, and must not count as "updated" - saveProjectOverrides()

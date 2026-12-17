@@ -134,7 +134,8 @@ const EMPTY_COMMAND_TERMINAL_SUMMARY: CommandTerminalSummary = { count: 0, tone:
 
 /**
  * How many Command Terminals a project has running, and their aggregate activity
- * tone. Drives the title-bar glyph and the per-project sidebar indicator.
+ * tone. Drives the toolbar button, the app rail's item and the per-project sidebar
+ * indicator.
  *
  * Reads the SESSIONS list rather than the `transientSessions` map on purpose. That
  * map is renderer-owned window pairing, reconstructed after a reload by
@@ -175,7 +176,7 @@ export interface TransientSessionSlice {
   setCommandBarVisible: (visible: boolean) => void;
 
   /** An open asked for while main is still bringing terminals back after a restart.
-   *  The panel waits, and the title-bar toggle shows it is on its way. Resets on a
+   *  The panel waits, and its buttons show it is on its way. Resets on a
    *  reload on purpose: the wait it reports does not survive one. */
   commandBarOpening: boolean;
   setCommandBarOpening: (opening: boolean) => void;
@@ -316,7 +317,7 @@ export function createTransientSessionSlice(preserved: {
         projectId: currentProject.id,
         // The window is anchored to this slot before it spawns, so it asks main
         // for it. Main owns the allocation (a phone may hold slots too) and
-        // refuses a slot that is taken; the caller's catch toasts that.
+        // refuses a slot that is taken, and the window starts in the next one.
         slot,
         branch,
         cols: grid?.cols,

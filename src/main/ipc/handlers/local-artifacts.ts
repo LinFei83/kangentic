@@ -8,21 +8,22 @@
  * fire `localArtifactEvents`, which this module forwards as `ARTIFACTS_CHANGED`.
  */
 
-import { BrowserWindow, clipboard, ClipboardItem, ipcMain, webContents, type WebContents } from 'electron';
+import { clipboard, ClipboardItem, ipcMain, webContents, type WebContents } from 'electron';
 import { writeClipboardImage } from '../helpers/clipboard-image';
 import { previewStaysInBackground } from '../../background-preview';
-import { TerminalHolds } from '../../artifacts/terminal-holds';
 import { markLiveLinkGuest } from '../../artifacts/local/live-link-guests';
 import { pickBoardElement } from '../../artifacts/local/board-pick';
 import { IPC } from '../../../shared/ipc-channels';
 import { RefusalError } from '../../../shared/error-reporting/refusal';
-import { cleanArtifactName, isArtifactTaskId, isLocalArtifactId, linkKey } from '../../../shared/artifacts/local-artifacts';
-import type { ArtifactImportProgress, ArtifactPublishing, ArtifactSendResult, LocalArtifact, LocalArtifactUrls, LocalArtifactsChangedEvent } from '../../../shared/types';
+import { cleanArtifactName, isArtifactTaskId, isLocalArtifactId, linkKey, neverCopied } from '../../../shared/artifacts/local-artifacts';
+import type { ArtifactImportProgress, ArtifactLinkCopy, ArtifactPublishing, ArtifactSendResult, LocalArtifact, LocalArtifactUrls, LocalArtifactsChangedEvent } from '../../../shared/types';
 import { guideConversationOf, inDeliveryOrder, sendArtifactMessage } from '../../artifacts/local/artifact-delivery';
 import { activeArtifactPublisher } from '../../artifacts/local/artifact-publish';
+import { buildPublish } from '../../artifacts/local/publish-build';
+import { agentRunFolderFor, drawingFolderFor } from '../../artifacts/drawing-folder';
 import { publishButtonsShown } from '../../artifacts/local/publish-buttons-shown';
 import { linkKind, originalFromAnyLink, originalFromFile, originalFromPath, type OriginalInput } from '../../artifacts/local/artifact-originals';
-import { designAgentPublishTool, designAgentSessionFor, registerDesignAgentLifecycle, warmDesignAgent } from '../../artifacts/design-agent';
+import { designAgentPublishing, designAgentSessionFor, registerDesignAgentLifecycle, warmDesignAgent } from '../../artifacts/design-agent';
 import { registerDesignGuideDelivery } from '../../artifacts/design-guide-delivery';
 import { getProjectDb } from '../../db/database';
 import { TaskRepository } from '../../db/repositories/task-repository';
@@ -31,11 +32,10 @@ import { announceArtifactsChanged } from '../../artifacts/artifact-linking';
 import { artifactServerKey as serverKey } from '../../artifacts/local/artifact-server';
 import { artifactPicture, artifactStill, type PictureCrop } from '../../artifacts/local/artifact-still';
 import { BLANK_CANVAS_NAME, blankCanvasFiles } from '../../artifacts/local/blank-canvas';
-import { artifactPlaceFor, artifactStoreFor, localArtifactEvents, refreshLocalArtifactIndex, type ArtifactPlace } from '../../artifacts/local/local-artifact-service';
+import { artifactPlaceFor, artifactStoreFor, drawingsFsFor, localArtifactEvents, refreshLocalArtifactIndex, type ArtifactPlace } from '../../artifacts/local/local-artifact-service';
 import type { LocalArtifactStore } from '../../artifacts/local/local-artifact-store';
 import type { IpcContext } from '../ipc-context';
 import { broadcast } from '../../pop-out/window-broadcast';
-import { recordPush } from '../../diagnostics/ipc-recorder';
 import { withTaskLock } from '../task-lifecycle-lock';
 import { removeArtifactParts, servedViewerUrl } from '../../artifacts/local/artifact-actions';
 
@@ -142,9 +142,9 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     const scope = scopeOf(context, projectId, taskId);
     const validArtifactId = artifactIdOf(artifactId);
     const artifact = await recordedArtifact(scope, validArtifactId, drawn === 'original' ? undefined : drawn);
-    const image = await artifactPicture(artifact, () => servedViewerUrl(scope, validArtifactId), drawn, board, validCrop);
-    if (!image) return false;
-    await writeClipboardImage(image, clipboard, (payloads) => new ClipboardItem(payloads));
+    const picture = await artifactPicture(artifact, () => servedViewerUrl(scope, validArtifactId), drawn, board, 'copy', validCrop);
+    if (!picture) return false;
+    await writeClipboardImage(picture.image, clipboard, (payloads) => new ClipboardItem(payloads));
     return true;
   });
 
@@ -187,24 +187,45 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
       taskId: scope.taskId,
       store: scope.store,
       designAgentSession: () => designAgentSessionFor(context, scope.projectId, scope.taskId),
+      drawingFolder: () => {
+        const task = scope.tasks.getById(scope.taskId);
+        return task ? drawingFolderFor(task, project.path) : null;
+      },
     }, input);
   });
 
   // Resolves once the request is in the Design agent's terminal; the outcome is ARTIFACTS_PUBLISH_ENDED.
-  // Queued behind the task's earlier sends, so it never pastes into the middle of one.
+  // The agent's start and the paste each take their turn behind the task's earlier sends, so it never
+  // pastes into the middle of one. The files are written between the two, where no note waits for them.
   ipcMain.handle(IPC.ARTIFACTS_PUBLISH, async (_event, taskId: unknown, artifactId: unknown, version: unknown, projectId: unknown): Promise<void> => {
     const scope = scopeOf(context, projectId, taskId);
     const validArtifactId = artifactIdOf(artifactId);
     const number = versionOf(version);
-    await inDeliveryOrder(scope.projectId, scope.taskId, () => activeArtifactPublisher().publish({
+    const publishing = designAgentPublishing(context, scope.projectId);
+    const inTurn = <Result>(run: () => Promise<Result>): Promise<Result> => inDeliveryOrder(scope.projectId, scope.taskId, run);
+    await activeArtifactPublisher().publish({
       projectId: scope.projectId,
       taskId: scope.taskId,
       artifactId: validArtifactId,
       version: number,
       store: scope.store,
-      publishTool: designAgentPublishTool(context, scope.projectId),
-      designAgentSession: () => designAgentSessionFor(context, scope.projectId, scope.taskId),
-    }));
+      build: publishing && ((artifact, unfinished) => {
+        const task = scope.tasks.getById(scope.taskId);
+        const project = context.projectRepo.getById(scope.projectId);
+        if (!task || !project) throw new RefusalError('That task is no longer on the board.');
+        return buildPublish({
+          artifact,
+          version: number,
+          store: scope.store,
+          publishing,
+          drawings: drawingsFsFor(scope.place, agentRunFolderFor(task, project.path)),
+          viewerUrl: () => servedViewerUrl(scope, validArtifactId),
+          unfinished,
+        });
+      }),
+      designAgentSession: () => inTurn(() => designAgentSessionFor(context, scope.projectId, scope.taskId)),
+      inTurn,
+    });
   });
 
   ipcMain.handle(IPC.ARTIFACTS_PUBLISHING, (_event, taskId: unknown, projectId: unknown): ArtifactPublishing[] => {
@@ -245,7 +266,8 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
 
   // One copy per task and link: a request for a link already being copied waits for that copy,
   // and one for a link the task already holds a copy of gets that copy, whichever window asked.
-  ipcMain.handle(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, async (_event, taskId: unknown, url: unknown, projectId: unknown): Promise<LocalArtifact> => {
+  // A link that can't be opened saves nothing (#1470).
+  ipcMain.handle(IPC.ARTIFACTS_SNAPSHOT_ORIGINAL, async (_event, taskId: unknown, url: unknown, projectId: unknown): Promise<ArtifactLinkCopy> => {
     const scope = scopeOf(context, projectId, taskId);
     if (typeof url !== 'string') throw new RefusalError('That is not a web address.');
     const link = linkKind(url);
@@ -253,12 +275,20 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     const key = `${scope.projectId}:${scope.taskId}:${linkKey(link.url.href)}`;
     const inFlight = copiesInFlight.get(key);
     if (inFlight) return inFlight;
-    const copying = (async () => {
+    const copying = (async (): Promise<ArtifactLinkCopy> => {
       const existing = await copyOfLink(scope, link.url.href);
-      if (existing) return existing;
+      if (existing && !neverCopied(existing)) return { outcome: 'saved', artifact: existing };
       // The page loads outside the lock: it takes seconds, and a save is its own turn in the store.
-      const original = await originalFromAnyLink({ projectId: scope.projectId, taskId: scope.taskId, url: link.url, kind: link.kind });
-      return saveOriginalOf(context, scope, { ...original, name: linkNameOnTask(scope, link.url.href) ?? original.name });
+      const copy = await originalFromAnyLink({ projectId: scope.projectId, taskId: scope.taskId, url: link.url, kind: link.kind });
+      if (copy.outcome === 'unopened') return copy;
+      const name = linkNameOnTask(scope, link.url.href) ?? copy.original.name;
+      // An older build saved a sign-in or an error page for this link: the copy takes its place, and
+      // keeps its id and the name a person gave it. Asked again, since the page took seconds to load.
+      const held = existing ? await copyOfLink(scope, link.url.href) : null;
+      const artifact = held
+        ? await retakeOriginalOf(context, scope, held.id, copy.original, name)
+        : await saveOriginalOf(context, scope, { ...copy.original, name });
+      return { outcome: 'saved', artifact };
     })().finally(() => {
       if (copiesInFlight.get(key) === copying) copiesInFlight.delete(key);
     });
@@ -278,17 +308,11 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     const link = linkKind(source.url);
     // The page loads outside the lock; the store checks again that no version
     // landed meanwhile before it writes.
-    const original = await originalFromAnyLink({ projectId: scope.projectId, taskId: scope.taskId, url: link.url, kind: link.kind });
+    const copy = await originalFromAnyLink({ projectId: scope.projectId, taskId: scope.taskId, url: link.url, kind: link.kind });
+    // A sign-in that lapsed, or a link since deleted: the copy taken while it opened stays.
+    if (copy.outcome === 'unopened') return artifact;
     // A copy nobody named follows the link's name on the task, else the page it shows now.
-    const name = linkNameOnTask(scope, source.url) ?? original.name;
-    return withTaskLock(scope.taskId, async () => {
-      const { artifact: next, retaken, renamed } = await scope.store.retakeOriginal(scope.taskId, validArtifactId, original.files, name);
-      // The server never caches `original/`, so the next read is the new copy. A new name is in the
-      // task row's index too, which the card reads.
-      if (renamed) await afterChange(context, scope, validArtifactId);
-      else if (retaken) localArtifactEvents.emit('changed', { projectId: scope.projectId, taskId: scope.taskId, artifactId: validArtifactId, version: null });
-      return next;
-    });
+    return retakeOriginalOf(context, scope, validArtifactId, copy.original, linkNameOnTask(scope, source.url) ?? copy.original.name);
   });
 
   // The webview of a live link board (#1370 [41]). Only a webview guest this
@@ -308,18 +332,6 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     pickBoardElement(event.sender, webContentsId, frameUrl, x, y, width, height)
   ));
 
-  // A popped-out view's drawer, and the terminals it shows (#1370 [50]).
-  ipcMain.handle(IPC.ARTIFACTS_HOLD_TERMINALS, (event, sessionIds: unknown): void => {
-    if (!Array.isArray(sessionIds) || !sessionIds.every((sessionId): sessionId is string => typeof sessionId === 'string')) {
-      throw new RefusalError('That is not a list of sessions.');
-    }
-    const sender = event.sender;
-    const senderId = sender.id;
-    watchWindowEnd(sender, watchedTerminalHolders, () => {
-      if (terminalHolds.sync(senderId, [])) publishTerminalsElsewhere();
-    });
-    if (terminalHolds.sync(senderId, sessionIds)) publishTerminalsElsewhere();
-  });
   // The Publish buttons a window shows, so a page that lands under one raises no toast (#1370 [85]).
   ipcMain.handle(IPC.ARTIFACTS_SHOW_PUBLISH_BUTTONS, (event, keys: unknown): void => {
     if (!Array.isArray(keys) || !keys.every((key): key is string => typeof key === 'string')) {
@@ -330,7 +342,6 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     watchWindowEnd(sender, watchedPublishButtonWindows, () => publishButtonsShown.sync(senderId, []));
     publishButtonsShown.sync(senderId, keys);
   });
-  ipcMain.handle(IPC.ARTIFACTS_GET_TERMINALS_ELSEWHERE, (event): string[] => terminalHolds.heldElsewhere(event.sender.id));
 
   // A popped-out view's Choose agent. A person clicked it, so the main window comes forward.
   ipcMain.handle(IPC.ARTIFACTS_OPEN_SETTINGS, (): void => {
@@ -344,24 +355,8 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
   });
 }
 
-/** Which terminals each popped-out view shows, across every window. */
-const terminalHolds = new TerminalHolds();
-/** Windows whose end already releases what they hold. */
-const watchedTerminalHolders = new Set<number>();
 /** Windows whose end already clears the Publish buttons they show. */
 const watchedPublishButtonWindows = new Set<number>();
-
-/** Tell each window which terminals the others hold. */
-function publishTerminalsElsewhere(): void {
-  for (const browserWindow of BrowserWindow.getAllWindows()) {
-    if (browserWindow.isDestroyed() || browserWindow.webContents.isDestroyed()) continue;
-    const target = browserWindow.webContents;
-    // Each window gets its own list, so this is no `broadcast`, which records the push itself.
-    const heldElsewhere = terminalHolds.heldElsewhere(target.id);
-    target.send(IPC.ARTIFACTS_TERMINALS_ELSEWHERE, heldElsewhere);
-    recordPush(IPC.ARTIFACTS_TERMINALS_ELSEWHERE, [heldElsewhere]);
-  }
-}
 
 /** A window that reloads, crashes or closes gives back what it reported: `release` runs then. */
 function watchWindowEnd(sender: WebContents, watched: Set<number>, release: () => void): void {
@@ -379,7 +374,7 @@ function watchWindowEnd(sender: WebContents, watched: Set<number>, release: () =
 }
 
 /** Links being copied now, by `projectId:taskId:link`, so a second request waits for the first copy. */
-const copiesInFlight = new Map<string, Promise<LocalArtifact>>();
+const copiesInFlight = new Map<string, Promise<ArtifactLinkCopy>>();
 
 /** The task's copy of `url` already on disk (or the host), newest first, or null. */
 async function copyOfLink(scope: Scope, url: string): Promise<LocalArtifact | null> {
@@ -414,6 +409,18 @@ function progressTo(sender: WebContents, importId: string): (sentBytes: number, 
     const progress: ArtifactImportProgress = { importId, sentBytes, totalBytes };
     sender.send(IPC.ARTIFACTS_IMPORT_PROGRESS, progress);
   };
+}
+
+/** A link's copy taken over the one `artifactId` holds, then the index, the board and the open view. */
+async function retakeOriginalOf(context: IpcContext, scope: Scope, artifactId: string, original: OriginalInput, name: string): Promise<LocalArtifact> {
+  return withTaskLock(scope.taskId, async () => {
+    const { artifact, retaken, renamed } = await scope.store.retakeOriginal(scope.taskId, artifactId, original.files, name, original.provisional === true);
+    // The server never caches `original/`, so the next read is the new copy. A new name is in the
+    // task row's index too, which the card reads.
+    if (renamed) await afterChange(context, scope, artifactId);
+    else if (retaken) localArtifactEvents.emit('changed', { projectId: scope.projectId, taskId: scope.taskId, artifactId, version: null });
+    return artifact;
+  });
 }
 
 /** A new artifact from what the person brought, then the index, the board and the open view. */

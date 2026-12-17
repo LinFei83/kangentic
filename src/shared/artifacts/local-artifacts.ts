@@ -88,6 +88,8 @@ export function parsePublished(value: unknown): LocalArtifactPublished | null {
   return {
     url: value.url,
     version: value.version,
+    ...(value.form === 'page' || value.form === 'canvas' ? { form: value.form } : {}),
+    ...(Array.isArray(value.files) ? { files: value.files.filter((file): file is string => typeof file === 'string') } : {}),
     ...(typeof value.accountId === 'string' && value.accountId !== '' ? { accountId: value.accountId } : {}),
     publishedAt: typeof value.publishedAt === 'string' ? value.publishedAt : '',
   };
@@ -102,6 +104,23 @@ export function latestVersion(artifact: Pick<LocalArtifact, 'versions'>): number
   return artifact.versions.length > 0 ? artifact.versions[artifact.versions.length - 1].number : null;
 }
 
+/**
+ * The PDF file the version on screen is, or null for anything else. A board is a sandboxed frame,
+ * which runs no plugin, and Chromium's PDF viewer is one, so a PDF is never drawn as a page.
+ */
+export function shownPdf(artifact: Pick<LocalArtifact, 'original' | 'versions'>, shown: number | 'original' | null): string | null {
+  if (shown === null) return null;
+  if (shown === 'original') return artifact.original?.kind === 'pdf' ? artifact.original.file ?? null : null;
+  return artifact.versions.find((version) => version.number === shown)?.pdf ?? null;
+}
+
+/** A published page as the task row lists it: its file list stays in the artifact's own record. */
+function summarizePublished(published: LocalArtifactPublished | undefined): LocalArtifactPublished | null {
+  if (!published) return null;
+  const { files: _files, ...listed } = published;
+  return listed;
+}
+
 export function summarizeLocalArtifact(artifact: LocalArtifact): LocalArtifactSummary {
   return {
     id: artifact.id,
@@ -110,10 +129,19 @@ export function summarizeLocalArtifact(artifact: LocalArtifact): LocalArtifactSu
     latestVersion: latestVersion(artifact),
     originalKind: artifact.original?.kind ?? null,
     originalUrl: artifact.original?.url ?? null,
-    published: artifact.published ?? null,
+    published: summarizePublished(artifact.published),
     createdAt: artifact.createdAt,
     updatedAt: artifact.updatedAt,
   };
+}
+
+/**
+ * Whether a link's artifact holds only a page saved in place of the link's own (`standIn`, from a
+ * build before #1470), so the link counts as never copied: its card shows no picture, nothing
+ * takes it again by itself, and a click tries the link.
+ */
+export function neverCopied(artifact: Pick<LocalArtifact, 'original' | 'versions'>): boolean {
+  return artifact.original?.standIn === true && artifact.original.url !== undefined && artifact.versions.length === 0;
 }
 
 /** A link as main stores an Original's: `URL.href`, or the text as written when it does not parse. */
@@ -199,6 +227,9 @@ export function parseLocalArtifactSummaries(text: string | null | undefined): Lo
   return summaries;
 }
 
+/** The name of an Original nothing else names. English in every language: it is saved, and an agent reads it back. */
+export const UNNAMED_ORIGINAL = 'Original';
+
 /** A name as an agent or a person gave it: trimmed, one line, cut to the limit. Null when nothing is left. */
 export function cleanArtifactName(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -215,3 +246,6 @@ export function versionsBefore<Version extends { number: number }>(artifact: { v
     .filter((version) => version.number < number)
     .sort((left, right) => left.number - right.number);
 }
+
+/** The most images one message to an agent carries. The message box stops there, and main refuses more. */
+export const MAX_MESSAGE_IMAGES = 10;

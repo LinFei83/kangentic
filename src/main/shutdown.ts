@@ -10,7 +10,9 @@ import { TaskRepository } from './db/repositories/task-repository';
 import { UsageHistoryRepository } from './db/repositories/usage-history-repository';
 import { markRecordSuspended, settleQueuedRecord } from './transition-engine/session-lifecycle';
 import { captureSessionMetrics, captureWorkflowAgentUsage } from './ipc/handlers/session-metrics';
-import { isWorkflowAgentSession } from '../shared/sessions/session-owner';
+import { isDesignAgentSession, isWorkflowAgentSession } from '../shared/sessions/session-owner';
+import { DesignAgentUsageRepository } from './db/repositories/design-agent-usage-repository';
+import { captureDesignAgentUsage } from './artifacts/design-agent-usage';
 import { stopMetricsSnapshotTimer } from './ipc/handlers/metrics-snapshot-timer';
 import { stopAccounts } from './ipc/handlers/accounts';
 import { recordAbandonedLaunches } from './pty/abandoned-launches';
@@ -33,6 +35,8 @@ interface ShutdownDependencies {
   stopUpdaterTimers: () => void;
   stopAnnouncementTimers: () => void;
   clearPendingTimers: () => void;
+  /** Writes any project setting that is served from memory and not on disk yet. */
+  flushProjectSettings: () => void;
   isEphemeral: boolean;
   /**
    * Whether this quit is a restart the app asked for (app-relaunch.ts). An
@@ -102,6 +106,8 @@ function runCleanupStep(name: string, step: () => void): void {
 export function syncShutdownCleanup(dependencies: ShutdownDependencies): PtyKillReport {
   console.log('[SHUTDOWN] cleanup:start');
   let ptyKillReport: PtyKillReport = { pids: [], killedCount: 0, deferredCount: 0 };
+  // First, so no later step can cost the user a setting they changed.
+  runCleanupStep('flushProjectSettings', () => dependencies.flushProjectSettings());
   // Clear pending timers that could fire during shutdown
   runCleanupStep('clearPendingTimers', () => dependencies.clearPendingTimers());
   runCleanupStep('stopUpdaterTimers', () => dependencies.stopUpdaterTimers());
@@ -199,12 +205,19 @@ export function syncShutdownCleanup(dependencies: ShutdownDependencies): PtyKill
           const db = getProjectDb(projectId);
           const sessionRepo = new SessionRepository(db);
           const usageHistoryRepo = new UsageHistoryRepository(db);
+          const designAgentUsageRepo = new DesignAgentUsageRepository(db);
           const taskRepo = new TaskRepository(db);
           for (const session of sessions) {
             // A workflow's agent has no sessions row to suspend; its spend has
             // its own synchronous writer, and its conversation is on the workflow.
             if (isWorkflowAgentSession(session)) {
               captureWorkflowAgentUsage(sessionManager, usageHistoryRepo, session);
+              continue;
+            }
+            // A Design agent has no sessions row either, and its conversation is on its
+            // task. Its spend has its own table and writer.
+            if (isDesignAgentSession(session)) {
+              captureDesignAgentUsage(sessionManager, { designAgentUsage: designAgentUsageRepo, usageHistory: usageHistoryRepo }, session);
               continue;
             }
             // The session's own record with no fallback (see

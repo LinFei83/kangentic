@@ -871,14 +871,62 @@ describe('the PR ladder\'s git reads', () => {
 
   it('reports a ref listing git refused as refs_read, and answers with no branches', async () => {
     hoisted.makeGit = () => fakeGit(async () => {
-      throw gitRefusal(`fatal: not a git repository (or any of the parent directories): ${USER_SLUG}/.git`);
+      throw gitRefusal(`fatal: malformed object at 'refs/remotes/origin/${USER_SLUG}'`);
     });
     const { readRefsPointingAtSha } = await import('../../src/main/git/worktree-head');
 
     expect(await readRefsPointingAtSha(projectPath, HEAD_SHA, 'main')).toEqual({ remoteBranches: [], pointsAtBaseTip: false });
 
-    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'refs_read', git_cause: 'not_a_repository' });
+    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'refs_read', git_cause: 'broken_ref' });
     expectNoUserText();
+  });
+
+  // Sentry DESKTOP-6B: a project that is a plain folder has no refs to read, so nothing failed.
+  it('reports nothing for a folder that is not a repository, and answers with no branches', async () => {
+    // This test's own copy of the class: the modules are re-imported per test, and the skip reads it by `instanceof`.
+    const { GitCommandError: CurrentGitCommandError } = await import('../../src/main/git/git-command-error');
+    hoisted.makeGit = () => fakeGit(async () => {
+      const stderr = `fatal: not a git repository (or any of the parent directories): ${USER_SLUG}/.git\n`;
+      throw new CurrentGitCommandError({ stdout: '', stderr, exitCode: 128 });
+    });
+    const { readRefsPointingAtSha } = await import('../../src/main/git/worktree-head');
+
+    expect(await readRefsPointingAtSha(projectPath, HEAD_SHA, 'main')).toEqual({ remoteBranches: [], pointsAtBaseTip: false });
+
+    expect(reports()).toEqual([]);
+  });
+
+  // git says "not a repository" for a damaged .git too, and that one is a failure.
+  it('reports a folder whose .git is there but damaged as refs_read, though git says it is not a repository', async () => {
+    fs.mkdirSync(path.join(projectPath, '.git'));
+    const { GitCommandError: CurrentGitCommandError } = await import('../../src/main/git/git-command-error');
+    hoisted.makeGit = () => fakeGit(async () => {
+      const stderr = 'fatal: not a git repository (or any of the parent directories): .git\n';
+      throw new CurrentGitCommandError({ stdout: '', stderr, exitCode: 128 });
+    });
+    const { readRefsPointingAtSha } = await import('../../src/main/git/worktree-head');
+
+    expect(await readRefsPointingAtSha(projectPath, HEAD_SHA, 'main')).toEqual({ remoteBranches: [], pointsAtBaseTip: false });
+
+    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'refs_read' });
+  });
+
+  it('reports nothing for a remote project\'s folder that git calls not a repository, whatever this computer holds there', async () => {
+    // A local .git would read as damaged, so only the host's answer can make this expected.
+    fs.mkdirSync(path.join(projectPath, '.git'));
+    const { GitCommandError: CurrentGitCommandError } = await import('../../src/main/git/git-command-error');
+    const { setRemoteGitResolver } = await import('../../src/main/git/remote-git');
+    setRemoteGitResolver((directory) => (directory === projectPath ? ({} as unknown as import('../../src/main/git/remote-git').RemoteGitRunner) : null));
+    hoisted.makeGit = () => fakeGit(async () => {
+      const stderr = 'fatal: not a git repository (or any of the parent directories): .git\n';
+      throw new CurrentGitCommandError({ stdout: '', stderr, exitCode: 128 });
+    });
+    const { readRefsPointingAtSha } = await import('../../src/main/git/worktree-head');
+
+    expect(await readRefsPointingAtSha(projectPath, HEAD_SHA, 'main')).toEqual({ remoteBranches: [], pointsAtBaseTip: false });
+
+    expect(reports()).toEqual([]);
+    setRemoteGitResolver(null);
   });
 
   it('reports nothing from either read for a folder that is gone', async () => {

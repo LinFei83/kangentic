@@ -207,6 +207,123 @@ describe('markResumeMiss', () => {
 });
 
 /**
+ * Sentry DESKTOP-7D, GitHub #1269: a conversation with turns whose transcript is gone, which the
+ * check could not prove. Claude said so itself, and every Resume ran the same `--resume` again.
+ */
+describe('a miss on a conversation that ran', () => {
+  let transcriptPath: string;
+
+  function missingAt(id: string): string | null {
+    return repository.listForTaskNewestFirst(TASK_ID).find((record) => record.id === id)?.conversation_missing_at ?? null;
+  }
+
+  function outcomeOf(): Promise<string> {
+    return markResumeMiss(fakeContext('conversation_missing'), { sessionId: 'resume-1', taskId: TASK_ID, projectId: PROJECT_ID });
+  }
+
+  /** What the next Resume decides, from the rows the miss left. */
+  function nextVerdict(): Promise<string> {
+    const { lineage } = resolveResumeLineage({
+      taskRecords: repository.listForTaskNewestFirst(TASK_ID),
+      retiringRecordId: 'resume-1',
+      resumedAgentSessionId: AGENT_SESSION_ID,
+    });
+    return assessResumeConversation({
+      adapter: adapter.value as AgentAdapter, agentSessionId: AGENT_SESSION_ID, records: lineage, cwd: projectPath, projectPath, place: null,
+    });
+  }
+
+  beforeEach(() => {
+    transcriptPath = path.join(projectPath, 'projects', '-work', `${AGENT_SESSION_ID}.jsonl`);
+    repository.insert({ ...BASE_ROW, id: 'ran', started_at: '2026-01-01T00:00:01.000Z' });
+    database.prepare('UPDATE sessions SET total_output_tokens = 40, transcript_path = ? WHERE id = ?').run(transcriptPath, 'ran');
+  });
+
+  it('marks it and starts the next one fresh, not with the same command', async () => {
+    // The adapter here proves nothing, so only the mark can end the loop.
+    await expect(nextVerdict()).resolves.toBe('unknown');
+
+    await expect(outcomeOf()).resolves.toBe('marked');
+
+    expect(missingAt('resume-1')).not.toBeNull();
+    // Never the launch mark: that one replays a prompt this conversation already answered.
+    expect(failedAt('resume-1')).toBeNull();
+    await expect(nextVerdict()).resolves.toBe('expired');
+  });
+
+  it('resumes as before while the transcript is on disk', async () => {
+    fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+    fs.writeFileSync(transcriptPath, '{"type":"user"}\n', 'utf8');
+
+    await expect(outcomeOf()).resolves.toBe('left_unmarked');
+
+    expect(missingAt('resume-1')).toBeNull();
+    await expect(nextVerdict()).resolves.toBe('unknown');
+  });
+
+  it('resumes a transcript that came back after the mark', async () => {
+    await outcomeOf();
+    fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+    fs.writeFileSync(transcriptPath, '{"type":"user"}\n', 'utf8');
+
+    await expect(nextVerdict()).resolves.toBe('unknown');
+  });
+
+  it('needs every recorded path missing, not the newest alone', async () => {
+    const olderPath = path.join(projectPath, 'projects', '-before-rename', `${AGENT_SESSION_ID}.jsonl`);
+    fs.mkdirSync(path.dirname(olderPath), { recursive: true });
+    fs.writeFileSync(olderPath, '{"type":"user"}\n', 'utf8');
+    database.prepare('UPDATE sessions SET transcript_path = ? WHERE id = ?').run(olderPath, 'fresh');
+
+    await expect(outcomeOf()).resolves.toBe('left_unmarked');
+  });
+
+  it('takes no stat failure but ENOENT as missing', async () => {
+    const realStat = fs.promises.stat.bind(fs.promises) as (...args: unknown[]) => Promise<unknown>;
+    const stat = vi.spyOn(fs.promises, 'stat').mockImplementation((async (...args: unknown[]) => {
+      if (String(args[0]) === transcriptPath) throw Object.assign(new Error('EACCES: stubbed by the test'), { code: 'EACCES' });
+      return realStat(...args);
+    }) as unknown as typeof fs.promises.stat);
+
+    await expect(outcomeOf()).resolves.toBe('left_unmarked');
+    stat.mockRestore();
+  });
+
+  /** What a recorded path that names no file on this computer must leave: no mark, and no fresh start over a real conversation. */
+  async function expectNoProofFrom(recordedPath: string): Promise<void> {
+    database.prepare('UPDATE sessions SET transcript_path = ? WHERE id = ?').run(recordedPath, 'ran');
+
+    await expect(outcomeOf()).resolves.toBe('left_unmarked');
+    expect(missingAt('resume-1')).toBeNull();
+
+    database.prepare('UPDATE sessions SET conversation_missing_at = ? WHERE id = ?').run('2026-01-01T00:00:09.000Z', 'resume-1');
+    await expect(nextVerdict()).resolves.toBe('unknown');
+  }
+
+  it('does not count a relative recorded path as a missing transcript, so the conversation is resumed', async () => {
+    // Windows already refuses a path with no drive, which would hide the relative-path check, so read it as POSIX.
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      await expectNoProofFrom(path.posix.join('projects', '-work', `${AGENT_SESSION_ID}.jsonl`));
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it.runIf(process.platform === 'win32')('does not count a Linux path on Windows as a missing transcript, so a distro\'s conversation is resumed', async () => {
+    await expectNoProofFrom(`/home/dev/.claude/projects/-home-dev-app/${AGENT_SESSION_ID}.jsonl`);
+  });
+
+  it('marks nothing for a lineage that kept no transcript path', async () => {
+    database.prepare('UPDATE sessions SET transcript_path = NULL').run();
+
+    await expect(outcomeOf()).resolves.toBe('left_unmarked');
+    expect(missingAt('resume-1')).toBeNull();
+  });
+});
+
+/**
  * What `markResumeMiss` answers decides the listener's retry: an unmarked miss
  * would rerun the same `--resume` and get the same answer (DESKTOP-2M).
  */

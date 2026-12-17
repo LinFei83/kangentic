@@ -51,6 +51,11 @@ msgstr "{configPath} is not JSON Kangentic can add its server to"
 msgid "{count, plural, one {# agent needs you} other {# agents need you}}"
 msgstr "{count, plural, one {# agent needs you} other {# agents need you}}"
 
+#. editButton is the label of the Edit button in the Artifacts view, already translated.
+#: src/main/artifacts/local/artifact-originals.ts
+msgid "{editButton} asks the agent to rebuild it from Figma."
+msgstr "{editButton} asks the agent to rebuild it from Figma."
+
 #: src/main/notifications/custom-sound.ts
 msgid "{fileName} is {megabytes} MB, over the 2 MB limit"
 msgstr "{fileName} is {megabytes} MB, over the 2 MB limit"
@@ -59,6 +64,14 @@ msgstr "{fileName} is {megabytes} MB, over the 2 MB limit"
 msgid "{fileName} is not a wav, mp3, ogg or m4a file"
 msgstr "{fileName} is not a wav, mp3, ogg or m4a file"
 
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "{leftOut, plural, one {# more board} other {# more boards}}"
+msgstr "{leftOut, plural, one {# more board} other {# more boards}}"
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "{leftOut, plural, one {This canvas has # more board than a copy can hold.} other {This canvas has # more boards than a copy can hold.}}"
+msgstr "{leftOut, plural, one {This canvas has # more board than a copy can hold.} other {This canvas has # more boards than a copy can hold.}}"
+
 #: src/main/notifications/desktop-notifier.ts
 msgid "{place}. Stalled: {reason}"
 msgstr "{place}. Stalled: {reason}"
@@ -66,6 +79,11 @@ msgstr "{place}. Stalled: {reason}"
 #: src/main/notifications/desktop-notifier.ts
 msgid "{place}. Waiting on you: {reason}"
 msgstr "{place}. Waiting on you: {reason}"
+
+#. playButton is the label of the Play button on the board, already translated.
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "{playButton} opens the canvas on claude.ai."
+msgstr "{playButton} opens the canvas on claude.ai."
 
 #: src/main/config/board-config/config-helpers.ts
 msgid "{problem} Board loaded from local database."
@@ -415,6 +433,22 @@ msgstr "Droid does not stream live telemetry to Kangentic.\n"
 msgid "Droid needs Node.js to run a workflow. Install it, then restart Kangentic."
 msgstr "Droid needs Node.js to run a workflow. Install it, then restart Kangentic."
 
+#: src/main/artifacts/local/artifact-originals.ts
+msgid "Edit"
+msgstr "Edit"
+
+#: src/main/artifacts/local/page-serializer.ts
+msgid "Embedded content was not copied"
+msgstr "Embedded content was not copied"
+
+#: src/main/artifacts/local/page-serializer.ts
+msgid "Embedded content was not copied ({host})"
+msgstr "Embedded content was not copied ({host})"
+
+#: src/main/artifacts/local/artifact-originals.ts
+msgid "Figma file: {address}"
+msgstr "Figma file: {address}"
+
 #: src/main/boards/adapters/obsidian/vault-reader.ts
 msgid "Folder not found: {folder}"
 msgstr "Folder not found: {folder}"
@@ -507,6 +541,10 @@ msgstr "Kangentic does not have permission, so it may be lost on restart."
 msgid "Kangentic does not know the agent \"{agentName}\"."
 msgstr "Kangentic does not know the agent \"{agentName}\"."
 
+#: src/main/remote/remote-board-config.ts
+msgid "kangentic.json could not be applied, so the board loaded from the local database. {reason}"
+msgstr "kangentic.json could not be applied, so the board loaded from the local database. {reason}"
+
 #: src/main/config/board-config-manager.ts
 msgid "kangentic.json could not be read, so board edits are not saved to it until it is fixed. {reason}"
 msgstr "kangentic.json could not be read, so board edits are not saved to it until it is fixed. {reason}"
@@ -555,9 +593,17 @@ msgstr "kangentic.json has duplicate column name \"{columnName}\"."
 msgid "kangentic.json has no columns defined."
 msgstr "kangentic.json has no columns defined."
 
+#: src/main/remote/remote-board-config.ts
+msgid "kangentic.json has not been read from the host yet."
+msgstr "kangentic.json has not been read from the host yet."
+
 #: src/main/config/board-config-manager.ts
 msgid "kangentic.json holds automations this build cannot read, so board edits are not saved to it until the file is fixed."
 msgstr "kangentic.json holds automations this build cannot read, so board edits are not saved to it until the file is fixed."
+
+#: src/main/remote/remote-board-config.ts
+msgid "kangentic.json is 1 MB or larger, more than Kangentic reads from a host."
+msgstr "kangentic.json is 1 MB or larger, more than Kangentic reads from a host."
 
 #: src/main/config/board-config/apply-config.ts
 msgid "kangentic.json is missing a done column. Added default."
@@ -676,6 +722,10 @@ msgstr "Not in a vault: {folder}"
 msgid "Not secure - {host}"
 msgstr "Not secure - {host}"
 
+#: src/main/ipc/handlers/search.ts
+msgid "Nothing in the indexed conversations matched that question, so there is nothing to answer from."
+msgstr "Nothing in the indexed conversations matched that question, so there is nothing to answer from."
+
 #: src/main/index.ts
 msgid "OK"
 msgstr "OK"
@@ -687,6 +737,10 @@ msgstr "Ollama does not report live telemetry to Kangentic."
 #: src/main/index.ts
 msgid "Open in default browser"
 msgstr "Open in default browser"
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "Other pages"
+msgstr "Other pages"
 
 #: src/main/agent/adapters/warp/warp-adapter.ts
 msgid "Oz CLI does not report live telemetry to Kangentic.\n"
@@ -740,6 +794,10 @@ msgstr "Personal Access Token cannot be empty."
 #: src/main/config/board-config/apply-config.ts
 msgid "planExitTarget references unknown column \"{columnName}\". Cleared."
 msgstr "planExitTarget references unknown column \"{columnName}\". Cleared."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "Play"
+msgstr "Play"
 
 #: src/main/db/global-db-dialog.ts
 msgid "Quit"
@@ -831,10 +889,6 @@ msgstr "Terminals restarted"
 msgid "That does not look like an Asana Personal Access Token. Copy the full token from app.asana.com/0/my-apps."
 msgstr "That does not look like an Asana Personal Access Token. Copy the full token from app.asana.com/0/my-apps."
 
-#: src/main/remote/host-status.ts
-msgid "The connection has not come up."
-msgstr "The connection has not come up."
-
 #: src/main/config/write-failure-notice.ts
 msgid "The disk is full, so it may be lost on restart."
 msgstr "The disk is full, so it may be lost on restart."
@@ -854,6 +908,18 @@ msgstr "The file is in use or read-only, so it may be lost on restart."
 #: src/main/config/board-config-manager.ts
 msgid "The file is not a JSON object."
 msgstr "The file is not a JSON object."
+
+#: src/main/remote/remote-board-config.ts
+msgid "The host is not connected."
+msgstr "The host is not connected."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "The list of this canvas's boards could not be read, so a board on another of its pages is not here."
+msgstr "The list of this canvas's boards could not be read, so a board on another of its pages is not here."
+
+#: src/main/remote/remote-board-config.ts
+msgid "The log has the details."
+msgstr "The log has the details."
 
 #: src/main/agent/adapters/kilo/remote-client.ts
 msgid "The server did not answer as a Kilo CLI server"
@@ -902,6 +968,18 @@ msgid "This Antigravity session has not reported live telemetry to Kangentic.\n"
 msgstr "This Antigravity session has not reported live telemetry to Kangentic.\n"
 "Older agy versions cannot; the agy TUI footer shows the active\n"
 "model and effort."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "This board could not be copied. claude.ai did not show it in time."
+msgstr "This board could not be copied. claude.ai did not show it in time."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "This board could not be copied. It is larger than 25 MB."
+msgstr "This board could not be copied. It is larger than 25 MB."
+
+#: src/main/artifacts/local/claude-canvas-original.ts
+msgid "This board could not be copied. The boards before it fill the 80 MB a copy may hold."
+msgstr "This board could not be copied. The boards before it fill the 80 MB a copy may hold."
 
 #: src/main/boards/adapters/trello/ipc-handlers.ts
 #: src/main/boards/adapters/trello/oauth.ts
@@ -971,6 +1049,14 @@ msgstr "Unknown site"
 #: src/main/ipc/handlers/backlog.ts
 msgid "Unsupported source: {source}"
 msgstr "Unsupported source: {source}"
+
+#: src/main/ipc/handlers/search.ts
+msgid "Untitled conversation"
+msgstr "Untitled conversation"
+
+#: src/main/remote/remote-board-config.ts
+msgid "Writing kangentic.json to the host failed. The log has the details."
+msgstr "Writing kangentic.json to the host failed. The log has the details."
 
 #: src/main/boards/adapters/bitbucket/oauth.ts
 msgctxt "Bitbucket sign-in browser page"

@@ -2,10 +2,11 @@
  * Whether an agent can be stopped and resumed now without losing anything: the checks that need no
  * transcript read. Shared by the two things that restart a running agent on their own, a move to another
  * account (`accounts/account-session-move.ts`, task #1200) and an update of an SSH host's program
- * (`remote/program-update.ts`).
+ * (`remote/program-update.ts`). `anyAgentWorking` answers the app-wide question, for the pty host's stall
+ * report.
  */
 
-import { requiresUserInteraction } from '../../shared/activity-engine/activity-state';
+import { isActive, requiresUserInteraction } from '../../shared/activity-engine/activity-state';
 import type { SessionManager } from './session-manager';
 
 /**
@@ -34,4 +35,14 @@ export function quickSafePoint(sessionManager: SafePointReader, sessionId: strin
   if ((sessionManager.getPendingDraft(sessionId) ?? '').trim() !== '') return null;
   // A permission prompt is refused above, so a session needing the user here is one whose turn is over.
   return requiresUserInteraction(sessionManager.getActivityCache()[sessionId]) ? 'idle' : 'mid-turn';
+}
+
+/**
+ * Whether any agent is mid-turn now, here or on an SSH host. The App Nap activity is held for exactly
+ * that (`platform/app-nap-holder.ts`). Only a running session counts, because a crash or a suspend in the
+ * middle of a turn can leave its last activity reading active.
+ */
+export function anyAgentWorking(sessionManager: Pick<SessionManager, 'listSessions' | 'getActivityCache'>): boolean {
+  const activity = sessionManager.getActivityCache();
+  return sessionManager.listSessions().some((session) => session.status === 'running' && isActive(activity[session.id]));
 }

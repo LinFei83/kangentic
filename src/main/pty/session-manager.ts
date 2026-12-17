@@ -44,6 +44,7 @@ import { AGENT_READY_CEILING_MS, AGENT_START_CEILING_MS } from './lifecycle/agen
 import { disposeAdapterAttachment, releaseCommandHold, removeAdapterHooks } from './lifecycle/adapter-lifecycle';
 import { safeKillPty } from './lifecycle/pty-kill';
 import { DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, performSpawn, type RejoinSpawn } from './lifecycle/session-spawn-flow';
+import { waitForOutputSettle } from './output-settle';
 import { SessionRegistry, toSession, filterCacheByProject, isSyntheticSessionEvent, type AgentRanSignal, type ManagedSession, type ManagedSessionSummary, type SuspendedPlaceholderInput } from './session-registry';
 import { AgentBatchShimUnresolvedError, AgentStartRefusedError } from './spawn/pty-spawn';
 import type { RemoteHostRequest, RemoteSessionRoute } from '../remote/protocol/messages';
@@ -100,13 +101,16 @@ import { TASK_PROCESS_TAG_ENV, isValidTaskTagValue, parseWslShellSpec, type WslS
 import { reapTaggedProcessesInWsl, wslReapSpecs } from './process-tag/wsl-reap';
 import { childProcessEnv } from '../shared/child-env';
 import { resolveTaskDirectories } from './process-tag/task-directories';
-import { hostFailureCodeOf, mayAskForRetry, reportTaskReapFailure, settleTaskReapFailure, type TaskReapFailureSettlement, type TaskReapFailureToSettle } from './task-reap-failure-report';
+import { hostFailureCodeOf, mayAskForRetry, reportOrHoldTaskReapFailure, settleTaskReapFailure, type TaskReapCaller, type TaskReapFailureSettlement, type TaskReapFailureToSettle, type TaskReapReportHold } from './task-reap-failure-report';
 import { hostSchedulingGap, type HostSchedulingGapMark } from './host/host-scheduling-gap';
 import { sessionManagerReporter } from './session-manager-report';
 import {
   LAUNCH_ABANDON_MS,
-  classifySessionOutput,
+  classifiedOutputOf,
   countStopBeforeShellsUsualLine,
+  endedOnItsOwn,
+  exitFactTags,
+  hasAgentOwnRunEvidence,
   hasAgentRunEvidence,
   isIdentifiedFailureClass,
   isLaunchRetryPointless,
@@ -127,7 +131,7 @@ import {
   type LaunchTags,
   type SessionLaunchFailure,
 } from './agent-launch-report';
-import { launchOutputDetailTags, shellAtBarePrompt } from './launch-output-class';
+import { shellAtBarePrompt } from './launch-output-class';
 import { agentProcessPresenceOf, type AgentProcessPresence } from './host/agent-process-presence';
 import { leftoverLogLine, type LeftoverProcessEntry, type StopProcessOutcome, type StopProcessRequest, type StopProcessResult, type TaggedReapRequest, type TaggedReapResult, type TaskProbeEntry } from './process-tag/tagged-reap';
 
@@ -180,6 +184,19 @@ const EVENTS_A_HIDDEN_SESSION_EMITS: ReadonlySet<string | symbol> = new Set(['ou
 const HIDDEN_SESSION_EXIT = 'hidden-session-exit';
 /** How often `awaitAltScreen` reads the alt-screen mirror while it waits. */
 const ALT_SCREEN_POLL_MS = 100;
+/**
+ * `awaitStartupDrawn`: the quiet that ends an agent's startup drawing, and the
+ * longest it waits. Codex 0.171.0 paused 340 ms between its first frame and its last.
+ */
+const STARTUP_DRAWN_IDLE_MS = 600;
+const STARTUP_DRAWN_CAP_MS = 5_000;
+/**
+ * How long `hasAgentLeft` waits for the process of a launch whose agent has not
+ * reported itself, and how often it looks. The launch line runs the agent within
+ * a second or so, and Windows may scan the program first.
+ */
+const AGENT_PROCESS_WAIT_MS = 5_000;
+const AGENT_PROCESS_POLL_MS = 250;
 /**
  * How long a Reset terminal repaint holds its first resize leg before putting the
  * grid back (`resetTerminal`), which is how long the child's frame sits a row short.
@@ -238,11 +255,18 @@ interface HostReapOutcome {
 const UNANSWERED_HOST_REAP_OUTCOME: HostReapOutcome = { killedPids: [], entries: [], failed: true };
 
 /**
+ * Where a reap's failure reports go: the caller's word, sent as a `caller` tag,
+ * and the caller's hold when it reaps again later (`TaskReapReportHold`). The
+ * same two fields a failure carries, so a failure spreads it in.
+ */
+type TaskReapReportRoute = Pick<TaskReapFailureToSettle, 'caller' | 'hold'>;
+
+/**
  * Log what a host reap answered, whether in time or after main stopped waiting,
  * and return its failure for `settleReapFailure`, or null when it did not fail.
  * A request that may not retry is the one retry, so its failure carries `retried`.
  */
-function noteHostReapResult(result: TaggedReapResult, hostGapMark: HostSchedulingGapMark, mayRetry: boolean): TaskReapFailureToSettle | null {
+function noteHostReapResult(result: TaggedReapResult, hostGapMark: HostSchedulingGapMark, mayRetry: boolean, route: TaskReapReportRoute): TaskReapFailureToSettle | null {
   let failure: TaskReapFailureToSettle | null = null;
   if (result.failureReason) {
     console.warn(`[TASK-REAP] reap failed (non-fatal): ${result.failureReason}`);
@@ -256,6 +280,7 @@ function noteHostReapResult(result: TaggedReapResult, hostGapMark: HostSchedulin
       hostGapMark,
       mayRetry,
       retried: !mayRetry,
+      ...route,
     };
   }
   // Processes whose environment could not be read (elevated on Windows,
@@ -288,6 +313,7 @@ function noteHostStopResult(result: StopProcessResult, hostGapMark: HostScheduli
     cause: result.failureCause,
     hostGapMark,
     mayRetry: false,
+    caller: 'leftover_list',
   });
 }
 
@@ -933,6 +959,15 @@ export class SessionManager extends EventEmitter {
         const session = this.registry.get(id);
         return session ? this.claimedSessionIdsBesides(session) : new Set<string>();
       },
+      typedLineRanAt: (id) => this.registry.get(id)?.agentOutputAt ?? null,
+      mayHaveBeenPrompted: (id) => {
+        const session = this.registry.get(id);
+        // A row that is gone, or a spawn that did not say how its prompt went in, proves nothing.
+        if (!session || session.openingPrompt !== 'none') return true;
+        return session.hasUserInput === true
+          || session.hasSystemSubmit === true
+          || typeof session.promptObservedAt === 'number';
+      },
       onCaptureWindowPassed: (id) => {
         const session = this.registry.get(id);
         if (!session) return;
@@ -1379,6 +1414,10 @@ export class SessionManager extends EventEmitter {
         const hookSession = rawLines.length > 0 ? this.registry.get(sessionId) : undefined;
         if (hookSession) {
           hookSession.agentHookLineAt ??= Date.now();
+          for (const event of events) {
+            if (event.type === EventType.SessionEnd) hookSession.agentAnnouncedEndAt = Date.now();
+            if (event.type === EventType.SessionStart) hookSession.agentAnnouncedEndAt = null;
+          }
           this.telemetry.notifyHookLines(sessionId);
         }
         this.telemetry.captureHookSessionIds(sessionId, rawLines);
@@ -1714,8 +1753,18 @@ export class SessionManager extends EventEmitter {
   }
 
   /** Add or remove an SSH host's link, or ask its helper, through the pty host that holds the links (#913). */
-  remoteHostRequest(request: RemoteHostRequest): Promise<unknown> {
-    return this.host.remote(request);
+  async remoteHostRequest(request: RemoteHostRequest): Promise<unknown> {
+    const answer = await this.host.remote(request);
+    // A pty host that restarted routes these sessions again, and has not heard that their agents work.
+    // Without this it holds no App Nap activity for them until the next change.
+    if (request.op === 'addHost' && request.sessions) {
+      const activityCache = this.getActivityCache();
+      for (const { sessionId } of request.sessions) {
+        const activity = activityCache[sessionId];
+        if (isActive(activity)) this.host.post({ type: 'setActivity', sessionId, activity });
+      }
+    }
+    return answer;
   }
 
   /** The live PTYs held on one SSH host, which its `addHost` carries after the pty host restarted. */
@@ -1891,6 +1940,30 @@ export class SessionManager extends EventEmitter {
       if (!session || (session.status !== 'queued' && !session.pty)) return false;
       if (signal?.aborted || Date.now() >= deadline) return false;
       await new Promise<void>((resolve) => setTimeout(resolve, ALT_SCREEN_POLL_MS));
+    }
+  }
+
+  /**
+   * Wait until an agent just launched has stopped drawing its startup screen.
+   * For a caller about to paste the first message into an agent whose input box
+   * `awaitInputReady` cannot tell apart: the paste engine reads the first output
+   * after its paste as that text showing, and startup frames would pass for it.
+   * Resolves at once for an agent that wait does know, and when `signal` fires.
+   */
+  async awaitStartupDrawn(sessionId: string, signal: AbortSignal): Promise<void> {
+    if (this.inputInAlternateScreen.has(sessionId)) return;
+    const stopped = new Error('stopped waiting for the startup screen');
+    try {
+      await waitForOutputSettle(this, sessionId, {
+        event: 'data-tap',
+        idleMs: STARTUP_DRAWN_IDLE_MS,
+        capMs: STARTUP_DRAWN_CAP_MS,
+        floorMs: 0,
+        signal,
+        abortError: () => stopped,
+      });
+    } catch (error) {
+      if (error !== stopped) throw error;
     }
   }
 
@@ -2101,6 +2174,25 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * A Design agent was gone before it reached its input box, asked before its row is
+   * removed. It is transient, so the exit listener that reports a task's agent skips it,
+   * and `noteLaunchEnded` says nothing once the agent showed it ran. Its shell may still
+   * be up (`hasAgentLeft` found it empty), which `exit_by` `agent` says. An end that was
+   * ours, a quit and a lost host are not its failure. `unwatched` is a start no message
+   * had asked for yet. It is the session's one launch report, whoever gets there first.
+   */
+  noteDesignAgentExitedAtStart(sessionId: string, unwatched: boolean): void {
+    const session = this.registry.get(sessionId);
+    if (!session || isShuttingDown()) return;
+    const shellExited = session.status === 'exited';
+    if (shellExited && (session.exitCode === PTY_HOST_LOST_EXIT_CODE || !endedOnItsOwn(session))) return;
+    this.reportLaunchOf(session, 'agent_exited', {
+      extraTags: shellExited ? exitFactTags(session) : { exit_by: 'agent' },
+      unwatched,
+    });
+  }
+
+  /**
    * The launches a quit is about to end that a person gave up on, by the same
    * test as `noteLaunchEnded`. Synchronous, for the quit path: no exit listener
    * runs there, so these go on disk for the next launch (`abandoned-launches.ts`).
@@ -2147,8 +2239,10 @@ export class SessionManager extends EventEmitter {
    * exit sequence reaches the agent: read at the exit, a live agent the hangup
    * already ended would read `absent`. On POSIX the host's kill waits for a
    * listing still out (`PtyHostCore`), so the read sees the shell's children
-   * before the hangup re-parents them. A WSL shell's agent lives in the distro,
-   * where no host listing reaches, so it reads `unknown`.
+   * before the hangup re-parents them. On Windows nothing holds the kill, so the
+   * host is told the shell's pid and vouches for the children it left
+   * (`markShellsChildren`). A WSL shell's agent lives in the distro, where no
+   * host listing reaches, so it reads `unknown`.
    *
    * The read of what the launch printed is posted here too, for the same
    * report. At the exit the row may already be gone (a kill, then a remove,
@@ -2170,7 +2264,7 @@ export class SessionManager extends EventEmitter {
       session.agentProcessAtEnd = Promise.resolve('unknown');
       return;
     }
-    session.agentProcessAtEnd = this.host.listProcesses().then(
+    session.agentProcessAtEnd = this.host.listProcesses(shellPid).then(
       (rows) => agentProcessPresenceOf(rows, shellPid),
       // report-ok: the host could not list processes (down or restarting). The
       // abandoned-launch report still goes, with agent_process as the fixed `unknown`.
@@ -2207,7 +2301,7 @@ export class SessionManager extends EventEmitter {
   private reportLaunchOf(
     session: ManagedSession,
     stage: LaunchStage,
-    options: Partial<Pick<SessionLaunchFailure, 'extraTags' | 'onlyWhenIdentified' | 'agentProcess' | 'readOutput'>> = {},
+    options: Partial<Pick<SessionLaunchFailure, 'extraTags' | 'onlyWhenIdentified' | 'agentProcess' | 'readOutput' | 'unwatched'>> = {},
   ): void {
     reportSessionLaunchFailure({
       session,
@@ -4599,6 +4693,10 @@ export class SessionManager extends EventEmitter {
       onIncomplete?: () => void;
       /** Distros the tasks' sessions ran a CLI in, from their `cli_target`. */
       wslDistros?: readonly string[];
+      /** Who reaps, sent as a `caller` tag on a failure report. */
+      caller: TaskReapCaller;
+      /** The caller reaps again later, and a failure report waits for that reap. */
+      reportHold?: TaskReapReportHold;
     },
   ): Promise<LeftoverProcessEntry[]> {
     const validTasks = tasks.filter((task) => isValidTaskTagValue(task.id));
@@ -4616,10 +4714,12 @@ export class SessionManager extends EventEmitter {
       worktreePath: task.worktreePath ? await fsPromises.realpath(task.worktreePath).catch(() => task.worktreePath) : null,
     })))).filter((task) => task.directories.length > 0);
     if (reapTasks.length === 0) return [];
+    const route: TaskReapReportRoute = { caller: options.caller, hold: options.reportHold ?? null };
     const hostReap = await this.requestHostReap(
       { tasks: reapTasks, mainPid: process.pid, stop: options.stop },
       true,
       options.onLateEntries,
+      route,
     );
     killedPids.push(...hostReap.killedPids);
     entries.push(...hostReap.entries);
@@ -4639,7 +4739,7 @@ export class SessionManager extends EventEmitter {
       // this only keeps the reap from throwing. No shell names no distro of its own.
       const shellSpec = parseWslShellSpec(await this.getShell().catch(() => ''));
       for (const wslSpec of wslReapSpecs(shellSpec, options.wslDistros ?? [])) {
-        killedPids.push(...await this.reapInDistro(wslSpec, reapTasks, noteIncomplete));
+        killedPids.push(...await this.reapInDistro(wslSpec, reapTasks, noteIncomplete, route));
       }
     }
     if (killedPids.length > 0) {
@@ -4668,6 +4768,7 @@ export class SessionManager extends EventEmitter {
     request: TaggedReapRequest,
     mayRetry: boolean,
     onLateEntries: ((entries: LeftoverProcessEntry[]) => void) | undefined,
+    route: TaskReapReportRoute,
   ): Promise<HostReapOutcome> {
     const retried = !mayRetry;
     const hostGapMark = hostSchedulingGap.mark();
@@ -4677,7 +4778,7 @@ export class SessionManager extends EventEmitter {
         request,
         TASK_REAP_TIMEOUT_MS,
         (lateResult) => {
-          this.settleLateHostReap(request, lateResult, hostGapMark, mayRetry, onLateEntries).catch((error: unknown) => {
+          this.settleLateHostReap(request, lateResult, hostGapMark, mayRetry, onLateEntries, route).catch((error: unknown) => {
             // The transport's own catch around this callback sees only a synchronous throw.
             sessionManagerReporter.report(error, { tags: { stage: 'late_reap_answer' } });
             console.warn('[TASK-REAP] a late reap answer could not be handled:', error);
@@ -4687,10 +4788,10 @@ export class SessionManager extends EventEmitter {
     } catch (error) {
       console.warn('[TASK-REAP] host reap failed (non-fatal):', error);
       // Never retried: a reap that timed out still runs in the host, and its late answer still comes.
-      void settleReapFailure({ stage: 'reap', code: hostFailureCodeOf(error), hostGapMark, mayRetry: false, retried });
+      void settleReapFailure({ stage: 'reap', code: hostFailureCodeOf(error), hostGapMark, mayRetry: false, retried, ...route });
       return UNANSWERED_HOST_REAP_OUTCOME;
     }
-    const failure = noteHostReapResult(result, hostGapMark, mayRetry);
+    const failure = noteHostReapResult(result, hostGapMark, mayRetry, route);
     const outcome: HostReapOutcome = { killedPids: result.killedPids, entries: result.entries, failed: failure !== null };
     if (!failure) return outcome;
     if (!mayAskForRetry(failure)) {
@@ -4698,7 +4799,7 @@ export class SessionManager extends EventEmitter {
       return outcome;
     }
     if (await settleReapFailure(failure) !== 'retry') return outcome;
-    const retry = await this.retryHostReapOnce(request, onLateEntries);
+    const retry = await this.retryHostReapOnce(request, onLateEntries, route);
     // The retry's own scan lists every process again, so its entries stand alone:
     // merged, a process the first answer listed would show twice in the toast.
     return { killedPids: [...result.killedPids, ...retry.killedPids], entries: retry.entries, failed: retry.failed };
@@ -4708,9 +4809,10 @@ export class SessionManager extends EventEmitter {
   private retryHostReapOnce(
     request: TaggedReapRequest,
     onLateEntries: ((entries: LeftoverProcessEntry[]) => void) | undefined,
+    route: TaskReapReportRoute,
   ): Promise<HostReapOutcome> {
     console.log('[TASK-REAP] a reap tool ran out of time before anything was signalled: reaping once more');
-    return this.requestHostReap(request, false, onLateEntries);
+    return this.requestHostReap(request, false, onLateEntries, route);
   }
 
   /**
@@ -4725,8 +4827,9 @@ export class SessionManager extends EventEmitter {
     hostGapMark: HostSchedulingGapMark,
     mayRetry: boolean,
     onLateEntries: ((entries: LeftoverProcessEntry[]) => void) | undefined,
+    route: TaskReapReportRoute,
   ): Promise<void> {
-    const failure = noteHostReapResult(lateResult, hostGapMark, mayRetry);
+    const failure = noteHostReapResult(lateResult, hostGapMark, mayRetry, route);
     const noteFinished = (outcome: Pick<HostReapOutcome, 'killedPids' | 'entries'>): void => {
       if (outcome.killedPids.length > 0) {
         console.log(`[TASK-REAP] a reap that timed out finished later: killed ${outcome.killedPids.length} leftover process(es) for ${request.tasks.length} task(s): ${outcome.killedPids.join(', ')}`);
@@ -4746,7 +4849,7 @@ export class SessionManager extends EventEmitter {
       await settleReapFailure({ ...failure, mayRetry: false });
       return;
     }
-    noteFinished(await this.retryHostReapOnce({ ...request, tasks: idleTasks }, onLateEntries));
+    noteFinished(await this.retryHostReapOnce({ ...request, tasks: idleTasks }, onLateEntries, route));
   }
 
   /**
@@ -4757,6 +4860,7 @@ export class SessionManager extends EventEmitter {
     wslSpec: WslShellSpec,
     reapTasks: ReadonlyArray<{ taskId: string; directories: readonly string[] }>,
     onFailed: () => void,
+    route: TaskReapReportRoute,
   ): Promise<number[]> {
     const killedPids: number[] = [];
     // The distro's script cannot tell which processes run under a PTY this
@@ -4791,7 +4895,7 @@ export class SessionManager extends EventEmitter {
       }, (error) => {
         // The error's text can name task directories: local log only.
         console.warn('[TASK-REAP] WSL reap failed (non-fatal):', error);
-        reportTaskReapFailure('reap', 'wsl_error');
+        reportOrHoldTaskReapFailure({ stage: 'reap', code: 'wsl_error', caller: route.caller }, route.hold);
         onFailed();
       }, reapableInDistro));
     }
@@ -4832,7 +4936,7 @@ export class SessionManager extends EventEmitter {
       );
     } catch (error) {
       console.warn('[TASK-REAP] stop failed (non-fatal):', error);
-      void settleReapFailure({ stage: 'stop', code: hostFailureCodeOf(error), hostGapMark, mayRetry: false });
+      void settleReapFailure({ stage: 'stop', code: hostFailureCodeOf(error), hostGapMark, mayRetry: false, caller: 'leftover_list' });
       return 'failed';
     }
     noteHostStopResult(result, hostGapMark);
@@ -5112,9 +5216,9 @@ export class SessionManager extends EventEmitter {
    * names a cause, then ask the sweep to look now: a missing CLI path, a
    * conversation the CLI could not find, or a line the shell refused is a
    * failed launch whatever the clock says, and the person should not wait two
-   * minutes for its notice. The same classifier as the launch report
-   * (`classifySessionOutput`), so the two cannot disagree. It only looks. The
-   * sweep reports once, when it judges.
+   * minutes for its notice. `classifiedOutputOf` reads it, as it does for the
+   * launch report, so a word a person mistyped does not end the launch here
+   * either. It only looks. The sweep reports once, when it judges.
    *
    * Called at the grace and on new output after it. One read at a time, then a
    * cooldown (`launchOutputCheckIntervalMs`); output that lands meanwhile is
@@ -5159,9 +5263,9 @@ export class SessionManager extends EventEmitter {
     this.getLaunchOutput(sessionId)
       .then((rawScrollback) => {
         if (this.registry.get(sessionId) !== session || !this.awaitsLaunchStart(session)) return;
-        const outputClass = classifySessionOutput(session, rawScrollback);
+        const { outputClass, readTags } = classifiedOutputOf(session, rawScrollback);
         // Kept for a quit, which cannot read the ring (`abandonedLaunchTags`, Sentry DESKTOP-2N).
-        session.launchOutputSeen = { outputClass, detailTags: launchOutputDetailTags(rawScrollback, outputClass, session.agentParser, session.typedLine) };
+        session.launchOutputSeen = { outputClass, detailTags: readTags };
         if (!isIdentifiedFailureClass(outputClass)) {
           if (this.isHostPromptBack(session, outputClass, rawScrollback)) {
             session.launchFailureIdentifiedAt = Date.now();
@@ -5213,6 +5317,12 @@ export class SessionManager extends EventEmitter {
    * to two minutes later. This is for a caller about to paste, whose text that
    * shell would run as commands. False where the tree cannot say: under WSL, on
    * an SSH host, and for a launch that has not shown its agent yet.
+   *
+   * Some agents (Codex) report nothing until their first message, so all that
+   * says one ran is the stand-in its first frame made, which the shell's output
+   * makes too. A listing then can be taken before the shell has started the agent,
+   * so for a launch still in its grace a missing process is looked for again
+   * before it counts as gone.
    */
   async hasAgentLeft(sessionId: string): Promise<boolean> {
     const session = this.registry.get(sessionId);
@@ -5220,7 +5330,16 @@ export class SessionManager extends EventEmitter {
     if (!session?.agentParser || session.status !== 'running' || !shellPid) return false;
     if (!this.canTreeJudgeAgent(session)) return false;
     if (!hasAgentRunEvidence(session) && !this.isAgentAbsenceCandidate(sessionId)) return false;
-    return agentProcessPresenceOf(await this.listProcesses(), shellPid) === 'absent';
+    const elapsedMs = launchElapsedMs(session);
+    const mayStillStart = !hasAgentOwnRunEvidence(session) && elapsedMs !== null && elapsedMs < AGENT_SPAWN_GRACE_MS;
+    const deadline = Date.now() + (mayStillStart ? AGENT_PROCESS_WAIT_MS : 0);
+    for (;;) {
+      if (agentProcessPresenceOf(await this.listProcesses(), shellPid) !== 'absent') return false;
+      if (Date.now() >= deadline) return true;
+      await new Promise<void>((resolve) => setTimeout(resolve, AGENT_PROCESS_POLL_MS));
+      // Its shell ended meanwhile: the caller reads that off the session's row.
+      if (this.registry.get(sessionId)?.pty?.pid !== shellPid) return false;
+    }
   }
 
   /**
@@ -5260,8 +5379,9 @@ export class SessionManager extends EventEmitter {
    * The one way a host session is a candidate: a launch past its grace whose
    * output named a cause, or showed the shell's prompt back after an
    * unclassified line (`launchFailureIdentifiedAt`), from an adapter that
-   * reports its start and showed none (`launchNeverStarted`), with its link up. Never silence and never the ceiling, since no process
-   * check backs it: a wrong read here would end a live agent on the host.
+   * reports its start and showed none (`launchNeverStarted`), with its link up.
+   * Never silence and never the ceiling, since no process check backs it: a
+   * wrong read here would end a live agent on the host.
    * Its running, evidence and grace guards mirror the tree arm of
    * `isAgentAbsenceCandidate` on purpose, so a change to one is owed the other.
    */
@@ -6613,6 +6733,21 @@ export class SessionManager extends EventEmitter {
     return this.registry.getSession(sessionId)?.designAgentFor ?? undefined;
   }
 
+  /**
+   * Whether a session that has exited lost its agent with nobody asking for it: no
+   * stop of ours, no SessionEnd from the agent (a typed `/exit` sends one), no quit
+   * and no lost pty host, which reports itself. Asked from an `exit` listener, where
+   * the row is still held. The exit's own `intentional` flag cannot answer it: an
+   * agent that died and left its shell open is ended by the absence sweep, through
+   * `kill()`.
+   */
+  agentDiedUnasked(sessionId: string): boolean {
+    const session = this.registry.get(sessionId);
+    if (!session || session.status !== 'exited' || isShuttingDown()) return false;
+    if (session.exitCode === PTY_HOST_LOST_EXIT_CODE || typeof session.agentAnnouncedEndAt === 'number') return false;
+    return endedOnItsOwn(session);
+  }
+
   /** The session's Command Terminal slot, or undefined when the session is
    *  unknown or not a Command Terminal (a task's agent, a workflow agent). */
   getCommandTerminalSlot(sessionId: string): string | undefined {
@@ -6670,6 +6805,12 @@ export class SessionManager extends EventEmitter {
    */
   pasteQueuesMidTurn(sessionId: string): boolean {
     return this.registry.get(sessionId)?.agentParser?.runtime?.pasteQueuesMidTurn === true;
+  }
+
+  /** The text the session's agent shows for a paste this long (`AdapterRuntimeStrategy.longPasteShownAs`), or undefined. */
+  pasteShownAs(sessionId: string, characters: number): RegExp | undefined {
+    const longPaste = this.registry.get(sessionId)?.agentParser?.runtime?.longPasteShownAs;
+    return longPaste && characters > longPaste.overCharacters ? longPaste.pattern : undefined;
   }
 
   /**

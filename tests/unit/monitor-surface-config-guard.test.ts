@@ -68,11 +68,12 @@ const localArtifactsOnChangedMock = vi.fn();
 const localArtifactsListMock = vi.fn();
 // A Publish's end reaches this window's store the same way (#1370).
 const localArtifactsOnPublishEndedMock = vi.fn();
+const localArtifactsOnBuildEndedMock = vi.fn(() => () => {});
 const localArtifactsPublishingMock = vi.fn();
 
 (globalThis as Record<string, unknown>).window = {
   electronAPI: {
-    localArtifacts: { onChanged: localArtifactsOnChangedMock, list: localArtifactsListMock, onPublishEnded: localArtifactsOnPublishEndedMock, publishing: localArtifactsPublishingMock },
+    localArtifacts: { onChanged: localArtifactsOnChangedMock, list: localArtifactsListMock, onPublishEnded: localArtifactsOnPublishEndedMock, onBuildEnded: localArtifactsOnBuildEndedMock, publishing: localArtifactsPublishingMock },
     agents: { list: agentsListMock, onListChanged: agentsOnListChangedMock },
     config: { get: configGetMock, getGlobal: configGetGlobalMock, set: configSetMock },
     monitor: {
@@ -551,6 +552,24 @@ describe('monitorSurface bootstrap: local artifacts wiring', () => {
     monitorSurface.bootstrap({}, { signal: controller.signal });
     pushedCallback?.({ projectId: 'project-a', taskId: 'task-a', artifactId: 'art-1', version: 2, outcome: 'failed', failure: 'no-link' });
     expect(useLocalArtifactsStore.getState().publishing).toEqual({});
+
+    controller.abort();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a build in this window\'s store on the push, and unsubscribes on abort', () => {
+    expect(POP_OUT_SURFACES.monitor.channels).toContain(IPC.ARTIFACTS_BUILD_ENDED);
+    useLocalArtifactsStore.setState({ building: { 'project-a:task-a': { sessionId: 'session-a', artifactId: 'art-1', latestAtSend: 2, startedAt: 0 } } });
+    let pushedCallback: ((ended: { projectId: string; taskId: string; artifactId: string; sessionId: string }) => void) | undefined;
+    const unsubscribe = vi.fn();
+    localArtifactsOnBuildEndedMock.mockImplementation((callback: typeof pushedCallback) => {
+      pushedCallback = callback;
+      return unsubscribe;
+    });
+
+    monitorSurface.bootstrap({}, { signal: controller.signal });
+    pushedCallback?.({ projectId: 'project-a', taskId: 'task-a', artifactId: 'art-1', sessionId: 'session-a' });
+    expect(useLocalArtifactsStore.getState().building).toEqual({});
 
     controller.abort();
     expect(unsubscribe).toHaveBeenCalledTimes(1);

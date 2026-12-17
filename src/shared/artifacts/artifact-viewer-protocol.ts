@@ -14,13 +14,20 @@ export type ViewerVersionRef = number | 'original';
 export type ViewerArtifactKind = LocalArtifactKind;
 export type ViewerTheme = 'dark' | 'light';
 
+/** A fit that is on: the boards as wide as the view, or every board at once. */
+export type ViewerFit = 'width' | 'view';
+
+export function isViewerFit(value: unknown): value is ViewerFit {
+  return value === 'width' || value === 'view';
+}
+
 export interface ViewerViewState {
   /** The layer's offset from the viewport's top left, in screen pixels. */
   x: number;
   y: number;
   zoom: number;
-  /** Fit view is on: the boards are fitted again whenever they or the view change size. */
-  fitted?: boolean;
+  /** This fit is on: the boards are fitted again whenever they or the view change size. */
+  fit?: ViewerFit;
 }
 
 /** Text the viewer draws, translated by the renderer. */
@@ -52,7 +59,7 @@ export interface ViewerShowRequest {
   /** Where to put the canvas, when the view remembers one. */
   view?: ViewerViewState;
   labels?: Partial<ViewerLabels>;
-  /** A PDF Original's file in `original/`, shown by Chromium's PDF viewer instead of the page. */
+  /** The PDF the version is, by its file in the version's folder, shown by Chromium's PDF viewer instead of the page. */
   pdf?: string;
   /** The version's revision (`versionRevision`), so a version its build replaced loads fresh. */
   revision?: string;
@@ -72,7 +79,10 @@ export function isViewerPdfFile(value: unknown): value is string {
     && value.length <= 200;
 }
 
-export type ViewerShowFailure = 'no_token' | 'not_found' | 'bad_manifest' | 'load_failed';
+/** Why the viewer could not show a version. A list, so main can check the word a still page gives against it. */
+export const VIEWER_SHOW_FAILURES = ['no_token', 'not_found', 'bad_manifest', 'load_failed'] as const;
+
+export type ViewerShowFailure = (typeof VIEWER_SHOW_FAILURES)[number];
 
 export type ViewerShowResult =
   | { ok: true; kind: ViewerArtifactKind; boards: number }
@@ -140,7 +150,7 @@ export type ViewerEvent =
   /** Enter, or Ctrl+Enter (Cmd on a Mac), was pressed with the canvas focused: send every note. */
   | { type: 'send' }
   | { type: 'failed'; version: ViewerVersionRef | null; reason: ViewerShowFailure; detail: string | null }
-  | { type: 'view'; x: number; y: number; zoom: number; fitted?: boolean }
+  | { type: 'view'; x: number; y: number; zoom: number; fit?: ViewerFit }
   /** A pan, a zoom or a glide began. A `view` follows once it rests. */
   | { type: 'moving' }
   /** A note's mark was clicked. */
@@ -220,7 +230,9 @@ export interface ViewerCommands {
    * Fit view: glide to every board at once, and fit again whenever they or the view change size,
    * until a drag or a zoom. Answers with the view it ends at.
    */
-  fit(reduceMotion: boolean): ViewerViewState;
+  fitView(reduceMotion: boolean): ViewerViewState;
+  /** Fit width: the same, with the boards as wide as the view, at the same place down the canvas. */
+  fitWidth(reduceMotion: boolean): ViewerViewState;
   /** The floating controls took more or less room. */
   setInsets(insets: ViewerInsets): void;
   zoomBy(factor: number): void;
@@ -247,6 +259,12 @@ export interface ViewerCommands {
    * has painted, true when it moved.
    */
   showMarks(): Promise<boolean>;
+  /**
+   * Put the view back where it was before `showMarks` moved it, fit included, once the picture is
+   * taken. Answers with that view, or null when nothing is to go back: the marks were already on
+   * screen, or the user moved the view or another version showed in between.
+   */
+  returnFromMarks(): ViewerViewState | null;
 }
 
 /** What main found under a click on a board (`ARTIFACTS_PICK_ELEMENT`). */

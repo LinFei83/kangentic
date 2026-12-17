@@ -37,7 +37,7 @@ interface ArtifactViewerFrameProps {
   version: ViewerVersionRef;
   /** The shown version's revision: a new one (its build saved again) loads it again in place. */
   revision?: string | null;
-  /** A PDF Original's file, shown by Chromium's PDF viewer while the Original is open. */
+  /** The file of the PDF on screen, shown by Chromium's PDF viewer. */
   pdf?: string | null;
   theme: ViewerTheme;
   /** The app theme's name: the canvas takes that theme's own colors. */
@@ -111,8 +111,9 @@ export interface ArtifactViewerHandle {
   capture: () => Promise<string | null>;
   /** Glide back to 100%. */
   reset: () => void;
-  /** Glide to the canvas fitted to the view, and keep it fitted until a drag or a zoom. */
-  fit: () => void;
+  /** Glide to the boards as wide as the view, or to every board at once, and keep them fitted until a drag or a zoom. */
+  fitWidth: () => void;
+  fitView: () => void;
   /** Hand the canvas the keyboard, so its zoom keys work once a note is written. */
   focus: () => void;
 }
@@ -124,6 +125,57 @@ function themeColors(): ViewerThemeColors {
 }
 
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
+
+/**
+ * The operation each failure the viewer page shows is reported under, or null for one that is no
+ * defect: a version whose files are gone was deleted or replaced under the open view.
+ */
+const VIEWER_FAILURE_OPERATIONS = {
+  bad_manifest: 'viewer_bad_manifest',
+  load_failed: 'viewer_load_failed',
+  no_token: 'viewer_no_token',
+  not_found: null,
+} as const satisfies Record<ViewerShowFailure, `viewer_${ViewerShowFailure}` | null>;
+
+/**
+ * Report a failure the viewer page showed. The page cannot report, so this does, with the reason
+ * alone: its detail can quote the artifact.
+ */
+function reportViewerFailure(reason: ViewerShowFailure): void {
+  const operation = VIEWER_FAILURE_OPERATIONS[reason];
+  if (operation) reportRendererFailure('artifacts', operation, new Error('The artifact viewer showed a failure'));
+}
+
+/** What the page in the webview turned out to be. */
+type ViewerPresence = 'present' | 'missing' | 'other_page';
+
+/**
+ * Whether the page in the webview has its viewer, asked once the page is done loading, or null
+ * when nothing answers because the page is going away. `other_page` is the browser's own error
+ * page, which `did-fail-load` reports.
+ */
+async function viewerPresence(webview: WebviewElement): Promise<ViewerPresence | null> {
+  const question = `new Promise((resolve) => {
+    const answer = () => resolve(window.${VIEWER_GLOBAL} ? 'present' : location.protocol === 'http:' ? 'missing' : 'other_page');
+    if (document.readyState === 'complete') answer();
+    else window.addEventListener('load', answer, { once: true });
+  })`;
+  try {
+    return await webview.executeJavaScript<ViewerPresence>(question);
+  } catch {
+    // report-ok: the page went away under the question, which is what null says.
+    return null;
+  }
+}
+
+/** Chromium's code for a load something newer replaced. */
+const ERR_ABORTED = -3;
+
+/** What a webview's `did-fail-load` carries. Its URL holds the artifact's token, so it is never read. */
+type ViewerLoadFailedEvent = Event & { errorCode?: number; isMainFrame?: boolean };
+
+/** How many event polls in a row may fail while the viewer is there, before its events count as lost. */
+const MAX_FAILED_POLLS = 3;
 
 /**
  * One local artifact in the canvas viewer page (`src/artifact-viewer/`), served
@@ -138,8 +190,10 @@ export function ArtifactViewerFrame({
 }: ArtifactViewerFrameProps) {
   const { t } = useLingui();
   const webviewRef = useRef<WebviewElement | null>(null);
-  // The saved place applies to the first show only; a later version opens where
-  // the canvas already is, since the page keeps its view across shows of one artifact.
+  // The saved place goes with the first show and with a show after a reload of the page. Every other
+  // show (a new version, a revision, the end of a build) sends none: the page keeps the place the
+  // canvas is at, which only the user moves. The place sent here is the last one the canvas came to
+  // rest at, so sending it then would put back a pan still in motion.
   const pendingViewRef = useRef<ViewerViewState | null>(initialView ?? null);
   // The newest handlers, read when the viewer's events arrive: the poll outlives a render.
   const handlers = {
@@ -150,13 +204,14 @@ export function ArtifactViewerFrame({
   useEffect(() => { handlersRef.current = handlers; });
   // The newest place the canvas came to rest at, so a reload of the page restores it.
   const lastViewRef = useRef<ViewerViewState | null>(initialView ?? null);
-  // What the page last showed: a new revision of it keeps the place the canvas is at.
-  const shownKeyRef = useRef<string | null>(null);
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ reason: string; detail: string | null } | null>(null);
   // Bumped on every dom-ready, so a reload of the viewer shows the version again
   // and starts a fresh poll.
   const [readyGeneration, setReadyGeneration] = useState(0);
+  // The same count, moved at the event itself: an answer that lands before the render that a new
+  // page's dom-ready asks for is told apart by it.
+  const pageLoadsRef = useRef(0);
   // The theme the page loads with. A later change is a command, not a reload.
   const themeRef = useRef(theme);
   useEffect(() => { themeRef.current = theme; }, [theme]);
@@ -179,7 +234,7 @@ export function ArtifactViewerFrame({
   }, []);
   // The canvas says where it is once it rests. A command's own answer is heard at once, so its
   // control does not change a moment after the click.
-  const command = useCallback((name: 'reset' | 'fit') => {
+  const command = useCallback((name: 'reset' | 'fitWidth' | 'fitView') => {
     webviewRef.current?.executeJavaScript<ViewerViewState | undefined>(`window.${VIEWER_GLOBAL}.${name}(${motionReduced()})`).then((view) => {
       if (view) keepView(view);
     }).catch(() => {
@@ -190,7 +245,8 @@ export function ArtifactViewerFrame({
   useImperativeHandle(handleRef, () => ({
     focus: () => webviewRef.current?.focus(),
     reset: () => command('reset'),
-    fit: () => command('fit'),
+    fitWidth: () => command('fitWidth'),
+    fitView: () => command('fitView'),
     glideTo: (number, reduceMotion) => {
       webviewRef.current?.executeJavaScript(`window.${VIEWER_GLOBAL}.glideTo(${JSON.stringify(number)}, ${reduceMotion ? 'true' : 'false'})`).catch(() => {
         // report-ok: the viewer reloaded or detached; a glide is a convenience with nothing to redo
@@ -200,8 +256,9 @@ export function ArtifactViewerFrame({
       const webview = webviewRef.current;
       if (!webview) return null;
       // Every mark on screen first, so the picture holds all of each, a line past a board's edge included.
+      let moved = false;
       try {
-        await webview.executeJavaScript(`window.${VIEWER_GLOBAL}.showMarks()`);
+        moved = await webview.executeJavaScript<boolean>(`window.${VIEWER_GLOBAL}.showMarks()`) === true;
       } catch {
         // report-ok: the viewer reloaded or detached; the picture is taken as the canvas shows it
       }
@@ -212,9 +269,18 @@ export function ArtifactViewerFrame({
         // The notes still go without the picture; the agent reads the marks from the text.
         reportRendererFailure('artifacts', 'capture', error);
         return null;
+      } finally {
+        // The picture is taken: the canvas goes back to where the user left it.
+        if (moved) {
+          webview.executeJavaScript<ViewerViewState | null>(`window.${VIEWER_GLOBAL}.returnFromMarks()`).then((view) => {
+            if (view) keepView(view);
+          }).catch(() => {
+            // report-ok: the viewer reloaded or detached, and the put-back went with the page; a new page opens at the last place the renderer kept
+          });
+        }
       }
     },
-  }), [command]);
+  }), [command, keepView]);
   // The copy of the Original the canvas draws. A new copy that lands while a
   // board is live waits for the person to leave: drawing it remounts the boards,
   // which would end the live board they just opened. Adjusted while rendering.
@@ -261,11 +327,23 @@ export function ArtifactViewerFrame({
     const onReady = () => {
       // A reload of the page (a crash, a dev reload) opens where the user was.
       pendingViewRef.current = lastViewRef.current;
+      pageLoadsRef.current += 1;
       setReadyGeneration((generation) => generation + 1);
     };
+    // The page itself did not load: the loopback server is down, or refused it.
+    const onLoadFailed = (event: Event) => {
+      const { errorCode, isMainFrame } = event as ViewerLoadFailedEvent;
+      if (isMainFrame !== true || errorCode === ERR_ABORTED) return;
+      setFailure({ reason: t`Couldn't load this artifact.`, detail: null });
+      reportRendererFailure('artifacts', 'viewer_page_load', new Error('The artifact viewer page did not load'), { viewer_page: { error_code: errorCode ?? 0 } });
+    };
     webview.addEventListener('dom-ready', onReady);
-    return () => webview.removeEventListener('dom-ready', onReady);
-  }, [viewerUrl]);
+    webview.addEventListener('did-fail-load', onLoadFailed);
+    return () => {
+      webview.removeEventListener('dom-ready', onReady);
+      webview.removeEventListener('did-fail-load', onLoadFailed);
+    };
+  }, [viewerUrl, t]);
 
   // Each show starts with the insets of the moment; a change while it shows is a command, not a reload.
   const insetsRef = useRef(insets);
@@ -277,23 +355,14 @@ export function ArtifactViewerFrame({
     });
   }, [insets]);
 
-  // Before the show below, so a version the Timeline picks keeps the place it is looked at from.
-  const viewOnlyRef = useRef(viewOnly);
-  const shownViewOnlyRef = useRef(false);
-  useEffect(() => { viewOnlyRef.current = viewOnly; }, [viewOnly]);
-
   // Show the version, each time it changes and after each load of the page.
   useEffect(() => {
     const webview = webviewRef.current;
     if (!webview || readyGeneration === 0) return;
     let cancelled = false;
-    const shownKey = `${version}:${besideOriginal ? 'beside' : ''}`;
-    // The version the Timeline goes back to as it closes keeps the place too.
-    const holdsView = shownKeyRef.current === shownKey || viewOnlyRef.current || shownViewOnlyRef.current;
-    const view = pendingViewRef.current ?? (holdsView ? lastViewRef.current : null);
-    shownViewOnlyRef.current = viewOnlyRef.current;
+    const pageLoad = pageLoadsRef.current;
+    const view = pendingViewRef.current;
     pendingViewRef.current = null;
-    shownKeyRef.current = shownKey;
     const request: ViewerShowRequest = {
       version,
       ...(revision ? { revision } : {}),
@@ -302,14 +371,24 @@ export function ArtifactViewerFrame({
       reduceMotion: motionReduced(),
       ...(besideOriginal ? { beside: 'original' as const } : {}),
       ...(view ? { view } : {}),
-      ...(version === 'original' && pdf ? { pdf } : {}),
+      ...(pdf ? { pdf } : {}),
     };
     webview.executeJavaScript<ViewerShowResult>(`window.${VIEWER_GLOBAL}.show(${JSON.stringify(request)})`).then((result) => {
-      if (cancelled) return;
+      // Overtaken by a newer show or a newer load of the page, or closed: whatever it found is not
+      // what the view shows. A new load cancels this show only once React renders it, so an answer
+      // can land first.
+      if (cancelled || pageLoadsRef.current !== pageLoad) return;
       setFailure(result.ok ? null : { reason: failureText(result.reason), detail: result.detail });
-    }).catch((error: unknown) => {
-      // report-ok: the webview detached or reloaded under the call; the next dom-ready shows it again.
-      if (!cancelled) setFailure({ reason: t`Couldn't load this artifact.`, detail: describeIpcError(error) });
+      if (!result.ok) reportViewerFailure(result.reason);
+    }).catch(async (error: unknown) => {
+      if (cancelled) return;
+      setFailure({ reason: t`Couldn't load this artifact.`, detail: describeIpcError(error) });
+      // Three things reject the call. The page went away under it (a reload, whose dom-ready shows
+      // the version again), the viewer's script never loaded, or the viewer threw. Only the page knows.
+      const presence = await viewerPresence(webview);
+      if (cancelled || pageLoadsRef.current !== pageLoad) return;
+      if (presence === 'missing') reportRendererFailure('artifacts', 'viewer_script_missing', error);
+      else if (presence === 'present') reportRendererFailure('artifacts', 'viewer_show', error);
     });
     return () => { cancelled = true; };
     // failureText reads only `t`, which is listed. `drawnOriginalSavedAt` is not
@@ -392,12 +471,15 @@ export function ArtifactViewerFrame({
     const webview = webviewRef.current;
     if (!webview || readyGeneration === 0) return;
     let stopped = false;
+    const pageLoad = pageLoadsRef.current;
     /** The newest pick, and the element main found for it once it answers. */
     let lastPick: { pickId: number; board: number; selector: string | null } | null = null;
     let withdrawnPickId: number | null = null;
     const handle = (event: ViewerEvent) => {
-      if (event.type === 'failed') setFailure({ reason: failureText(event.reason), detail: event.detail });
-      else if (event.type === 'loaded') {
+      if (event.type === 'failed') {
+        setFailure({ reason: failureText(event.reason), detail: event.detail });
+        reportViewerFailure(event.reason);
+      } else if (event.type === 'loaded') {
         setFailure(null);
         setLiveBoard(null);
         setLoadedGeneration((generation) => generation + 1);
@@ -456,21 +538,39 @@ export function ArtifactViewerFrame({
         });
       }
       else if (event.type === 'view') {
-        keepView({ x: event.x, y: event.y, zoom: event.zoom, ...(event.fitted ? { fitted: true } : {}) });
+        keepView({ x: event.x, y: event.y, zoom: event.zoom, ...(event.fit ? { fit: event.fit } : {}) });
         refreshPlaces();
       }
     };
     const poll = async () => {
+      let failedPolls = 0;
       while (!stopped) {
         let events: ViewerEvent[];
         try {
           events = await webview.executeJavaScript<ViewerEvent[]>(`window.${VIEWER_GLOBAL}.next()`);
-        } catch {
-          // report-ok: the page reloaded or the webview detached; a new dom-ready starts another loop.
+        } catch (error) {
+          // A page that reloaded or went away ends the loop, and a new dom-ready starts another. One
+          // that never got its viewer is the show's to report. With the viewer there, a loop that
+          // ended would leave the canvas on screen and deaf, so it asks again.
+          const presence = stopped ? null : await viewerPresence(webview);
+          if (stopped || presence !== 'present' || pageLoadsRef.current !== pageLoad) return;
+          failedPolls += 1;
+          if (failedPolls < MAX_FAILED_POLLS) continue;
+          reportRendererFailure('artifacts', 'viewer_events_lost', error);
           return;
         }
-        if (stopped) return;
-        for (const event of events) handle(event);
+        // Events from a page that has loaded again since are not this canvas's. The loop stops only
+        // once React renders the new load, so they can arrive first.
+        if (stopped || pageLoadsRef.current !== pageLoad) return;
+        failedPolls = 0;
+        for (const event of events) {
+          try {
+            handle(event);
+          } catch (error) {
+            // One event that failed must not cost the ones after it.
+            reportRendererFailure('artifacts', 'viewer_event', error);
+          }
+        }
       }
     };
     void poll();
@@ -485,7 +585,7 @@ export function ArtifactViewerFrame({
           ref={webviewRef as unknown as Ref<HTMLElement>}
           src={viewerUrl}
           partition={ARTIFACT_VIEWER_PARTITION}
-          // Chromium's PDF viewer is a plugin: a PDF Original shows only with this on.
+          // Chromium's PDF viewer is a plugin: a PDF shows only with this on.
           {...PLUGINS_ATTRIBUTE}
           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
           data-testid="artifact-viewer-webview"
@@ -496,6 +596,7 @@ export function ArtifactViewerFrame({
           projectId={projectId}
           taskId={taskId}
           url={liveLinkUrl}
+          leaveTip={t`Back to the saved copy`}
           onLeave={leaveLive}
           onClosed={onLiveLinkPageClosed}
         />

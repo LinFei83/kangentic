@@ -16,6 +16,7 @@ import { KebabMenu, KebabMenuItem, KebabMenuDivider } from '../../KebabMenu';
 import { CommandSearchList } from './CommandSearchList';
 import { useHeaderPillOverflow, type HeaderPillSpec } from './useHeaderPillOverflow';
 import { MaximizeToggleButton } from '../dialog-maximize';
+import { OS_DRAWS_WINDOW_CONTROLS, PopOutWindowControls } from '../../../pop-out/PopOutWindowControls';
 import { useToastStore } from '../../../stores/toast-store';
 import { useTaskDetailHost } from './task-detail-host';
 import { shortRefLabel, useBaseRefKind } from '../../../hooks/useBaseRefKind';
@@ -177,6 +178,10 @@ interface TaskDetailHeaderProps {
   /** When provided (the window is tiled), render a "pop out" control that floats
    *  this pane out of the tiling - the only reliable undock in a full layout. */
   onUndock?: () => void;
+  /** The task window's own "Open in new window" button, the same one its edit form's bar draws. */
+  popOutButton?: ReactNode;
+  /** The window is an OS window of its own, so the header ends in that window's controls. */
+  ownsOsWindow?: boolean;
 }
 
 export function TaskDetailHeader({
@@ -226,6 +231,8 @@ export function TaskDetailHeader({
   isMaximized,
   onToggleMaximized,
   onUndock,
+  popOutButton,
+  ownsOsWindow = false,
 }: TaskDetailHeaderProps) {
   const { t } = useLingui();
   const headerRef = useRef<HTMLDivElement>(null);
@@ -418,12 +425,12 @@ export function TaskDetailHeader({
           <span ref={titleSpanRef} className="truncate" data-testid="task-title-text">{task.title}</span>
           {isArchived && (
             <Tooltip label={t`This task is archived. It does not appear on the board.`}>
-              <span className="flex-shrink-0 inline-flex items-center gap-1 text-[11px] text-fg-disabled bg-surface-hover/60 border border-edge/40 rounded px-1.5 py-0.5">
+              <span data-no-drag className="flex-shrink-0 inline-flex items-center gap-1 text-[11px] text-fg-disabled bg-surface-hover/60 border border-edge/40 rounded px-1.5 py-0.5">
                 {t({ message: 'Archived', context: 'task status' })}
               </span>
             </Tooltip>
           )}
-          {isIsolated && <IsolatedBadge data-testid="task-detail-isolated-badge" />}
+          {isIsolated && <IsolatedBadge data-no-drag data-testid="task-detail-isolated-badge" />}
         </h2>
       </Tooltip>
 
@@ -640,7 +647,7 @@ export function TaskDetailHeader({
         </div>
       )}
 
-      {/* Trailing controls: overflow menu + divider + pop-out (tiled) + maximize +
+      {/* Trailing controls: overflow menu + divider + undock (tiled) + pop-out + maximize +
           close. flex-shrink-0 and measured as one unit so it is always reserved. */}
       <div ref={trailingRef} className="flex items-center gap-3 flex-shrink-0">
         {/* Actions */}
@@ -694,8 +701,8 @@ export function TaskDetailHeader({
           )}
         </KebabMenu>
 
-        {/* Divider + Pop out (tiled only) + Maximize + Close */}
-        <div className="w-px h-5 bg-surface-hover flex-shrink-0" />
+        {/* Divider + Pop out of tiling (tiled only) + Open in new window + Maximize + Close */}
+        {!(ownsOsWindow && OS_DRAWS_WINDOW_CONTROLS) && <div className="w-px h-5 bg-surface-hover flex-shrink-0" data-testid="task-detail-controls-divider" />}
         {onUndock && (
           <Tooltip label={t`Pop out of tiling`}>
             <button
@@ -708,21 +715,26 @@ export function TaskDetailHeader({
             </button>
           </Tooltip>
         )}
-        <MaximizeToggleButton
-          isMaximized={isMaximized}
-          onToggle={onToggleMaximized}
-          testId="task-detail-maximize"
-        />
-        <Tooltip label={t({ message: 'Close', context: 'button' })} keys="panel.close">
-          <button
-            onClick={onClose}
-            data-testid="task-detail-close"
-            aria-label={t({ message: 'Close', context: 'button' })}
-            className="p-1.5 text-fg-faint hover:text-fg-tertiary hover:bg-surface-hover rounded transition-colors flex-shrink-0"
-          >
-            <X size={16} />
-          </button>
-        </Tooltip>
+        {ownsOsWindow ? <PopOutWindowControls onClose={onClose} /> : (
+          <>
+            {popOutButton}
+            <MaximizeToggleButton
+              isMaximized={isMaximized}
+              onToggle={onToggleMaximized}
+              testId="task-detail-maximize"
+            />
+            <Tooltip label={t({ message: 'Close', context: 'button' })} keys="panel.close">
+              <button
+                onClick={onClose}
+                data-testid="task-detail-close"
+                aria-label={t({ message: 'Close', context: 'button' })}
+                className="p-1.5 text-fg-faint hover:text-fg-tertiary hover:bg-surface-hover rounded transition-colors flex-shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </Tooltip>
+          </>
+        )}
       </div>
       {git.dialogs}
     </div>

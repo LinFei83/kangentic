@@ -1,4 +1,5 @@
 import type { AnswerStreamEvent } from './shared/cli-answer';
+import type { ArtifactPublishing } from './shared/artifact-publishing';
 import type { CliPlace, CliTarget, SshCliPlace } from './shared/cli-target';
 import type { RemoteFileDeclaration } from './shared/remote-files';
 import type { BackgroundCommandSupport } from '../../shared/agent/background-command-spec';
@@ -6,6 +7,7 @@ import type { AgentAccountSupport } from '../accounts/account-support';
 import type { ResolvedAccount } from '../accounts/account-service';
 import type {
   AgentCallUsage,
+  ConversationGoneAnswer,
   ResumeTranscriptFacts,
   SessionRecord,
   AgentPermissionEntry,
@@ -35,6 +37,7 @@ import type {
   StoredCliTarget,
   SessionIdCreation,
   AgentStartupScreen,
+  SpawnFolderTrust,
   SpawnHookTrust,
 } from '../../shared/types';
 import type { UserSetupMatch } from '../../shared/error-reporting/user-configuration-error';
@@ -790,12 +793,12 @@ export interface AgentAdapter {
   readonly supportsPlanAutoApproval?: boolean;
 
   /**
-   * The name of the CLI's tool that publishes a page and answers with its link, which the
-   * adapter's hooks report as `SessionEvent.urls` (`extractToolUrls`). As the Design agent it
-   * can then publish a local artifact (#1370), and the request names this tool. Absent: the
-   * Artifacts view shows no Publish for this agent.
+   * How the CLI's own tool publishes a local artifact (#1370) as the Design agent: the tool,
+   * whose link the adapter's hooks report as `SessionEvent.urls` (`extractToolUrls`), the calls
+   * that upload the files Kangentic wrote, and the host's canvas format when it has one. Absent:
+   * the Artifacts view shows no Publish for this agent.
    */
-  readonly artifactPublishTool?: string;
+  readonly artifactPublishing?: ArtifactPublishing;
 
   /**
    * True when the CLI, resumed with no permission-mode flag, starts in the mode
@@ -953,11 +956,23 @@ export interface AgentAdapter {
   readonly reportsCompaction?: boolean;
 
   /**
+   * True when the agent runs the tool calls of one response in the order it sent them, each after
+   * the one before it. A message to it may then ask for an edit, the save and the check in one
+   * response, where an agent without this would save files still being written.
+   */
+  readonly runsCallsInOrder?: boolean;
+
+  /**
    * The model a Design agent runs when Settings names none: a floating alias the CLI
-   * resolves, so it follows each release. Absent, the CLI's own default runs. Effort is
-   * left to the CLI, which picks the model's own default.
+   * resolves, so it follows each release. Absent, the CLI's own default runs.
    */
   readonly designModel?: string;
+
+  /**
+   * The effort a Design agent runs at when Settings names none: a level every model of the
+   * CLI takes, since it is passed whatever model is chosen. Absent, the CLI's own level runs.
+   */
+  readonly designEffort?: string;
 
   /** Build the shell command string to spawn the agent. */
   buildCommand(options: SpawnCommandOptions): string;
@@ -1008,6 +1023,19 @@ export interface AgentAdapter {
    * Default (if not implemented): no value, and no report tag.
    */
   takeSpawnHookTrust?(sessionId: string): SpawnHookTrust | null;
+
+  /**
+   * Optional: what came of the folder trust `ensureTrust` recorded for the
+   * command `buildCommand` built for this session
+   * (`SpawnCommandOptions.ptySessionId`). For an agent whose CLI stops at a
+   * question about a folder it has no answer for (Codex), so a launch report
+   * that names that screen can say whether the entry was written.
+   * `performSpawn` takes it once onto the session row, and the adapter forgets
+   * it there or at `removeHooks`.
+   *
+   * Default (if not implemented): no value, and no report tag.
+   */
+  takeSpawnFolderTrust?(sessionId: string): SpawnFolderTrust | null;
 
   /**
    * Detect whether the agent has produced its first meaningful output.
@@ -1288,13 +1316,16 @@ export interface AgentAdapter {
    *
    * For a lineage with turns, the guard asks only when the agent reported a
    * path, unless `provesConversationGoneWithoutReportedPath` is set.
+   *
+   * An adapter whose proof has several steps can answer with the one that
+   * refused (`ConversationGoneAnswer`), which a failed resume's report carries.
    */
   proveConversationGone?(params: {
     agentSessionId: string;
     reportedPaths: ReadonlyArray<string>;
     cwd: string;
     place?: CliPlace | null;
-  }): Promise<boolean>;
+  }): Promise<boolean | ConversationGoneAnswer>;
 
   /**
    * Optional: true when `proveConversationGone` needs no reported path, because
@@ -2143,8 +2174,8 @@ export interface AgentAdapter {
    * finishes, so an adapter that writes a per-directory entry to a global
    * config file would otherwise accumulate one dead entry per task forever.
    * Codex is the case that forced this: its directory trust lives in
-   * `~/.codex/config.toml` keyed by path, is not inherited by subdirectories,
-   * and therefore has to be written per worktree.
+   * `~/.codex/config.toml` keyed by path, and `ensureTrust` writes one entry
+   * per worktree.
    *
    * Best-effort and never fatal: the worktree is already gone by the time this
    * runs, and a failure only leaves a stale entry behind.

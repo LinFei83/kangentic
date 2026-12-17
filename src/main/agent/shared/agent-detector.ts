@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import which from 'which';
 import { execVersion, type VersionLaunch } from './exec-version';
-import { isNpmShimCandidate, missingNpmShimTarget, npmShimTargetPath } from './npm-shim-target';
+import { isNpmShimCandidate, isWindowsCliProgramWhole, missingNpmShimTarget, npmShimTargetPath } from './npm-shim-target';
 import {
   isAgentProbeStoreEnabled,
   readProbeFileIdentity,
@@ -48,6 +48,16 @@ let firstLiveDetectionListener: (() => void) | null = null;
 export function setFirstLiveDetectionListener(listener: (() => void) | null): void {
   firstLiveDetectionListener = listener;
 }
+
+/**
+ * How long a start waits for a CLI an update is replacing. Claude Code's own update took
+ * 4.1 to 4.3 s from the program moved aside to the new one in place, on a fast disk with
+ * the download included, so this leaves a slow one about three times that.
+ */
+const PROGRAM_WAIT_MS = 15_000;
+
+/** How often that wait looks: one or two file reads each time. */
+const PROGRAM_POLL_MS = 100;
 
 /** Long enough for a probe that boots the WSL VM after a reboot. */
 const WSL_PROBE_TIMEOUT_MS = 30_000;
@@ -187,6 +197,8 @@ export interface AgentDetectorDependencies {
   platform?: NodeJS.Platform;
   resolveFacts?: (distro: string) => Promise<WslDistroFacts>;
   runWsl?: (file: string, args: readonly string[], options: OffMainExecOptions) => Promise<ExecOutput>;
+  programWaitMs?: number;
+  programPollMs?: number;
 }
 
 /**
@@ -238,6 +250,13 @@ export class AgentDetector {
    * (see `detect`).
    */
   private readonly remembered = new Map<string, AgentInfo>();
+  /**
+   * Keys whose CLI was replaced on disk and has not been found since. Every NOT FOUND
+   * they reach stays uncached, so an install repaired later is seen by the next start.
+   */
+  private readonly lostToReplacement = new Set<string>();
+  /** Starts waiting for an update to finish, keyed like `cached`, each with the answer from before it. */
+  private readonly updateWaits = new Map<string, { found: AgentInfo; wait: Promise<AgentInfo> }>();
   /** Remembered detections still running. A live detection never joins one. */
   private readonly rememberedInflight = new Map<string, Promise<AgentInfo>>();
   /** Told the path of a cached CLI that changed on disk, before it is detected again. */
@@ -253,11 +272,15 @@ export class AgentDetector {
   private readonly platform: NodeJS.Platform;
   private readonly resolveFacts: (distro: string) => Promise<WslDistroFacts>;
   private readonly runWsl: (file: string, args: readonly string[], options: OffMainExecOptions) => Promise<ExecOutput>;
+  private readonly programWaitMs: number;
+  private readonly programPollMs: number;
 
   constructor(private readonly config: AgentDetectorConfig, dependencies: AgentDetectorDependencies = {}) {
     this.platform = dependencies.platform ?? process.platform;
     this.resolveFacts = dependencies.resolveFacts ?? ((distro) => resolveWslDistroFacts(distro));
     this.runWsl = dependencies.runWsl ?? execFileAsync;
+    this.programWaitMs = dependencies.programWaitMs ?? PROGRAM_WAIT_MS;
+    this.programPollMs = dependencies.programPollMs ?? PROGRAM_POLL_MS;
   }
 
   /**
@@ -272,9 +295,9 @@ export class AgentDetector {
    * Before this, a CLI path saved while startup detection ran was overwritten
    * by the old path, and every spawn after it started the old CLI.
    *
-   * Two tiers. With no options every probe runs, and the result is what a
-   * spawn uses. With `allowRemembered` a probe whose file is unchanged since an
-   * earlier launch is answered from the probe store with no process started,
+   * Two tiers. With no options every probe behind the answer is a live one, and
+   * the result is what a spawn uses. With `allowRemembered` a probe whose file
+   * is unchanged since an earlier launch is answered from the probe store with no process started,
    * and that result is kept apart, marked `remembered`: it is shown, never
    * spawned from. A live result, cached or still running, always answers
    * first, so a remembered one is used only until something probes for real.
@@ -285,16 +308,67 @@ export class AgentDetector {
    * was gone, and so did its retry (Sentry DESKTOP-3Q). Once the file changed, that
    * one key is dropped and detected again live, and a NOT FOUND it reaches is not
    * kept. Other keys, running detections and the remembered map are left alone.
+   *
+   * On Windows a start waits, bounded, for a cached CLI whose program an update is
+   * replacing (`detectThroughUpdate`). The shim is unchanged for the first part of one,
+   * so the cache answered it and the shell refused the program (Sentry DESKTOP-76, 3Q
+   * and 2J). Every start for that key shares the one wait: once the cached answer is
+   * dropped, a second start would read nothing on PATH and keep that NOT FOUND. A list
+   * (`allowRemembered`) is never held by it, and shows the answer from before the update.
    */
   async detect(overridePath?: string | null, options?: DetectOptions): Promise<AgentInfo> {
     const key = overridePath || '';
+    const updating = this.updateWaits.get(key);
+    if (updating) return options?.allowRemembered ? updating.found : updating.wait;
+    const found = this.cached.get(key);
+    if (!found || options?.allowRemembered || !this.isBeingReplaced(found)) return this.detectNow(overridePath, options);
+
+    const wait = this.detectThroughUpdate(overridePath, found);
+    this.updateWaits.set(key, { found, wait });
+    try {
+      return await wait;
+    } finally {
+      if (this.updateWaits.get(key)?.wait === wait) this.updateWaits.delete(key);
+    }
+  }
+
+  /**
+   * Detect a CLI whose program is missing or a placeholder now. A path that is gone may
+   * have moved, so it is looked for elsewhere first. Otherwise, and when nothing else is
+   * found, wait for the program to be whole. One that never is, as after an update that
+   * was cut short, is detected again as replaced, so the start is refused as NOT FOUND or
+   * runs another install on PATH, and neither is typed at a shell that cannot run it.
+   *
+   * A refresh (`invalidateCache`) during the wait does not end it: the update finishes
+   * either way, and the start would be refused seconds before it could run. The NOT FOUND
+   * such a refresh read from the half-done install is looked at again here.
+   */
+  private async detectThroughUpdate(overridePath: string | null | undefined, found: AgentInfo): Promise<AgentInfo> {
+    if (found.path && !fs.existsSync(found.path)) {
+      const moved = await this.detectNow(overridePath);
+      if (moved.found) return moved;
+    }
+    const whole = await this.waitForWholeProgram(found);
+    const key = overridePath || '';
+    const current = this.cached.get(key);
+    if (current && !current.found) this.cached.delete(key);
+    const neverCameBack = current === found && !whole;
+    return this.detectNow(overridePath, { replaced: !current?.found || neverCameBack });
+  }
+
+  /** `detect` without the wait. `replaced` says the caller saw the cached CLI's program go. */
+  private async detectNow(overridePath: string | null | undefined, options: DetectOptions & { replaced?: boolean } = {}): Promise<AgentInfo> {
+    const replaced = options.replaced === true;
+    const key = overridePath || '';
     const cachedResult = this.cached.get(key);
-    const afterReplacement = cachedResult !== undefined && this.dropIfReplacedOnDisk(key, cachedResult);
+    const afterReplacement = cachedResult === undefined
+      ? replaced || this.lostToReplacement.has(key)
+      : this.dropIfReplacedOnDisk(key, cachedResult, replaced);
     if (cachedResult && !afterReplacement) return cachedResult;
     const running = this.inflight.get(key);
     if (running) return running;
     // A replaced file has no remembered answer worth reading: it is probed live.
-    if (!afterReplacement && options?.allowRemembered && isAgentProbeStoreEnabled()) return this.detectRemembered(key, overridePath);
+    if (!afterReplacement && options.allowRemembered && isAgentProbeStoreEnabled()) return this.detectRemembered(key, overridePath);
 
     const generation = this.generation;
     const walk: DetectionWalk = { allowRemembered: false, usedMemory: false, afterReplacement };
@@ -302,6 +376,10 @@ export class AgentDetector {
     this.inflight.set(key, detection);
     try {
       const result = await detection;
+      if (generation === this.generation && afterReplacement) {
+        if (result.found) this.lostToReplacement.delete(key);
+        else this.lostToReplacement.add(key);
+      }
       if (generation === this.generation && !this.uncacheable.has(result)) {
         this.cached.set(key, result);
         this.latest = result;
@@ -401,13 +479,37 @@ export class AgentDetector {
   }
 
   /**
-   * Drop `key`'s cached answer when the file it found no longer is the file
-   * detection recorded, and say whether it did. A NOT FOUND, and a path with no
-   * record (WSL, a failed read), read as unchanged.
+   * Whether the program a found answer starts is missing or a placeholder now. Windows
+   * only: elsewhere an installer swaps a link. A path with no recorded file (WSL, a
+   * failed read) says nothing, so it reads false.
    */
-  private dropIfReplacedOnDisk(key: string, result: AgentInfo): boolean {
+  private isBeingReplaced(result: AgentInfo): boolean {
+    if (this.platform !== 'win32' || !result.found || !result.path || !this.foundIdentities.has(result)) return false;
+    return !isWindowsCliProgramWhole(result.path);
+  }
+
+  /** Wait until the program `result` starts is whole again. False when the wait ran out first. */
+  private async waitForWholeProgram(result: AgentInfo): Promise<boolean> {
+    const startedAt = Date.now();
+    console.warn(`[agent-detect] ${this.config.binaryName}: ${result.path} is being replaced on disk; waiting for it.`);
+    while (Date.now() - startedAt < this.programWaitMs) {
+      await new Promise((resolve) => { setTimeout(resolve, this.programPollMs); });
+      if (this.isBeingReplaced(result)) continue;
+      console.log(`[agent-detect] ${this.config.binaryName}: ${result.path} is whole again after ${Date.now() - startedAt} ms`);
+      return true;
+    }
+    console.warn(`[agent-detect] ${this.config.binaryName}: ${result.path} was still not a whole program after ${this.programWaitMs} ms`);
+    return false;
+  }
+
+  /**
+   * Drop `key`'s cached answer when the file it found no longer is the file
+   * detection recorded, or its program never came back (`replaced`), and say whether
+   * it did. A NOT FOUND, and a path with no record (WSL, a failed read), read as unchanged.
+   */
+  private dropIfReplacedOnDisk(key: string, result: AgentInfo, replaced: boolean): boolean {
     if (!result.found || !result.path) return false;
-    if (compareCliIdentity(result.path, this.foundIdentities.get(result)) !== 'changed') return false;
+    if (!replaced && compareCliIdentity(result.path, this.foundIdentities.get(result)) !== 'changed') return false;
     this.cached.delete(key);
     if (this.latest === result) this.latest = null;
     console.warn(
@@ -431,6 +533,8 @@ export class AgentDetector {
     this.generation += 1;
     this.cached.clear();
     this.inflight.clear();
+    this.updateWaits.clear();
+    this.lostToReplacement.clear();
     this.remembered.clear();
     this.rememberedInflight.clear();
     this.latest = null;

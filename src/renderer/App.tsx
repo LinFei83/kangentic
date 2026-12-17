@@ -18,7 +18,7 @@ import { useToastStore } from './stores/toast-store';
 import { useLeftoverProcessesStore } from './stores/leftover-processes-store';
 import { useLocalArtifactsStore } from './stores/local-artifacts-store';
 import { toastPublishEnded } from './components/artifacts/publish-toasts';
-import { openArtifactsForAgent } from './components/artifacts/artifacts-first-save';
+import { handleArtifactsChanged } from './components/artifacts/artifacts-first-save';
 import { describeLeftoverReport } from './lib/leftover-processes';
 import { showConversationExpiredNotices } from './lib/conversation-expired-toast';
 import { useUpdaterStore } from './stores/updater-store';
@@ -39,6 +39,7 @@ import { landsOnUpdates } from './lib/update-notices';
 import { invalidateProject } from './stores/project-cache';
 import { resolveAutoFocusTarget } from './utils/auto-focus';
 import { endsOwnCallTurn, resolveIdleToast } from './utils/idle-toast';
+import { idleToastSubject } from './stores/session-store/design-agent-session';
 import { openTaskFromNotification } from './utils/open-task-from-notification';
 import { asSentence, ipcFailureToastFields } from './lib/ipc-error';
 import { stopScriptFailureBody } from './lib/stop-script-toast';
@@ -54,6 +55,7 @@ import { hmrResyncScheduler } from './utils/hmr-resync-scheduler';
 import { clearSnapPreviewDom } from './window-manager';
 import { clearDropGapDom } from './utils/board-drop-preview';
 import { setRebindCaptureActive } from './utils/rebind-state';
+import { markWindowClosing } from './utils/window-closing';
 import { useWindowStore, commandWindowManager, knowledgeGraphWindowManager, monitorWindowManager, workflowsWindowManager } from './window-manager/store/window-store';
 import { useWorkflowsPageStore } from './stores/workflows-page-store';
 // Whole modules, for the dev-only test handle at the bottom of this file. Each is already in the
@@ -116,6 +118,13 @@ export function App() {
   // The "A new update" toast, once per pending version, and what leaving the
   // Updates page records when this launch opened on it.
   useUpdateToasts();
+
+  // However the main window closes (the title bar, Alt+F4, the OS), it unloads
+  // before its guests are destroyed, so no pane reacts to the close.
+  useEffect(() => {
+    window.addEventListener('beforeunload', markWindowClosing);
+    return () => window.removeEventListener('beforeunload', markWindowClosing);
+  }, []);
 
   useEffect(() => {
     if (process.env.NODE_ENV !== 'production') {
@@ -814,7 +823,6 @@ export function App() {
             dialogSessionIds: sessionStore.dialogSessionIds,
             remoteDetailTaskIds: sessionStore.remoteDetailTaskIds,
             mobileTerminalStreamedSessionIds: sessionStore.mobileTerminalStreamedSessionIds,
-            terminalsElsewhere: sessionStore.terminalsElsewhere,
           }).owned;
 
           // Auto-focus: switch the bottom panel to the most recently idle session
@@ -848,11 +856,13 @@ export function App() {
           // fires on the opposite condition - when the user is AWAY. This covers
           // the case that one skips: the user is here, on this project, but is not
           // looking at this particular agent.
-          const toastSession = sessionStore.sessions.find((s) => s.id === sessionId);
-          if (toastSession) {
+          // A task's finished turn waits while its Design agent works, as main's half does.
+          const toastSubject = idleToastSubject(sessionStore, sessionId, state, reason);
+          if (toastSubject) {
+            const toastSession = toastSubject.session;
             const toastTask = useBoardStore.getState().tasks.find((t) => t.id === toastSession.taskId);
             const idleToast = resolveIdleToast({
-              state,
+              state: toastSubject.state,
               previousState,
               enabled: notificationConfigNow().toasts.onAgentIdle,
               // Strict, unlike `isCurrentProject` above, which is permissive when
@@ -860,11 +870,11 @@ export function App() {
               // a toast has to name a task on the board the user is looking at.
               isCurrentProject: Boolean(activeProjectId) && toastSession.projectId === activeProjectId,
               transient: Boolean(toastSession.transient),
-              ownedByDetailSurface: ownedSessionIds.has(sessionId),
+              ownedByDetailSurface: ownedSessionIds.has(toastSession.id),
               taskTitle: toastTask?.title,
-              sessionIdShort: sessionId.slice(0, 8),
+              sessionIdShort: toastSession.id.slice(0, 8),
               endsOwnCall,
-              reason,
+              reason: toastSubject.reason,
               inRunningWorkflow: toastTask !== undefined && boardWorkflowNow(toastTask)?.state === 'running',
             });
             if (idleToast) {
@@ -978,7 +988,9 @@ export function App() {
       }));
     }
 
-    // Board config changed (kangentic.json file watch -- active project only)
+    // Board config changed. Main sends it only for the active project (the
+    // kangentic.json watch, or a remote project's host poll), so the apply below
+    // never switches the user to another project.
     const boardConfig = window.electronAPI?.boardConfig;
     if (boardConfig?.onChanged) {
       cleanups.push(boardConfig.onChanged((changedProjectId) => {
@@ -1172,10 +1184,7 @@ export function App() {
     // Filtered by project and task inside the store: only a task some view holds
     // is listed again, under the project the push names.
     if (window.electronAPI?.localArtifacts?.onChanged) {
-      cleanups.push(window.electronAPI.localArtifacts.onChanged((changed) => {
-        useLocalArtifactsStore.getState().applyChanged(changed);
-        openArtifactsForAgent(changed);
-      }));
+      cleanups.push(window.electronAPI.localArtifacts.onChanged(handleArtifactsChanged));
     }
     if (window.electronAPI?.localArtifacts?.onPublishEnded) {
       cleanups.push(window.electronAPI.localArtifacts.onPublishEnded((ended) => {
@@ -1183,6 +1192,9 @@ export function App() {
         // Only this window toasts, so a Publish that ends shows one toast however many windows are open.
         toastPublishEnded(ended);
       }));
+    }
+    if (window.electronAPI?.localArtifacts?.onBuildEnded) {
+      cleanups.push(window.electronAPI.localArtifacts.onBuildEnded((ended) => useLocalArtifactsStore.getState().applyBuildEnded(ended)));
     }
     // The list shows an agent nothing has started as its CLI last answered. Main reads an agent
     // in use from its CLI once the launch settles, and says when that differs.

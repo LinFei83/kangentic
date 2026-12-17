@@ -15,9 +15,11 @@ import { translatePasteSubmitError } from '../ipc/helpers/paste-error-message';
 import { PasteSubmitError } from '../pty/terminal-submit';
 import { agentRegistry } from '../agent/agent-registry';
 import { holdTaskMessage } from '../held-messages/held-messages';
+import { taskSendTarget } from '../held-messages/send-target';
 import { MOVE_MESSAGE_MAX_CHARS } from '../agent/commands/move-message-limit';
 import { listPRChecks, fetchPRCheckLog, PRSignInRequiredError } from './pr-registry';
 import { RefusalError } from '../../shared/error-reporting/refusal';
+import { escapeHtml } from '../shared/escape-html';
 
 /** The most one check's log may take, however few checks failed. */
 export const PER_CHECK_LOG_MAX_CHARS = 6_000;
@@ -42,9 +44,6 @@ export interface FailedChecksMessageInput {
   failed: FailedCheckReport[];
 }
 
-const escapeAttribute = (value: string): string =>
-  value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
 /**
  * The message the agent gets: one lead line naming what to fix, then one
  * `<failed_check>` block per check with its link and log tail. Nothing about
@@ -63,9 +62,9 @@ export function buildFailedChecksMessage(input: FailedChecksMessageInput): strin
     lead = `PR #${input.prNumber} has ${checks}. Find the cause in the logs below and fix it.`;
   }
   const blocks = input.failed.map(({ check, log, noLogReason }) => {
-    const attributes = [`name="${escapeAttribute(check.name)}"`];
-    if (check.group) attributes.push(`workflow="${escapeAttribute(check.group)}"`);
-    if (check.url) attributes.push(`url="${escapeAttribute(check.url)}"`);
+    const attributes = [`name="${escapeHtml(check.name)}"`];
+    if (check.group) attributes.push(`workflow="${escapeHtml(check.group)}"`);
+    if (check.url) attributes.push(`url="${escapeHtml(check.url)}"`);
     const body = log ?? `No log: ${noLogReason ?? 'this check has no log'}.`;
     return `<failed_check ${attributes.join(' ')}>\n${body}\n</failed_check>`;
   });
@@ -167,14 +166,13 @@ export async function sendFailedPrChecks(
   const message = buildFailedChecksMessage({ prNumber, baseBranch, conflicting, failed });
   const count = failed.length + (conflicting ? 1 : 0);
 
-  // Liveness, not `task.session_id`: a paused agent's id can outlive its PTY.
-  const liveSession = context.sessionManager.findLiveSessionByTaskId(taskId);
-  const sessionId = liveSession && context.sessionManager.isWritable(liveSession.id) ? liveSession.id : null;
-  if (!sessionId) {
-    const outcome = holdTaskMessage(context, { projectId: resolvedProjectId, taskId, message });
+  const target = taskSendTarget(context, taskId);
+  if (target.kind === 'hold') {
+    const outcome = holdTaskMessage(context, { projectId: resolvedProjectId, taskId, message, sentToSession: target.sessionId });
     if (outcome.status === 'refused') throw new RefusalError(outcome.error);
-    return { outcome: 'held', count };
+    return { outcome: target.outcome, count };
   }
+  const { sessionId } = target;
 
   const agentName = context.sessionManager.getSessionAgentName(sessionId);
   const adapter = agentName ? agentRegistry.get(agentName) : undefined;

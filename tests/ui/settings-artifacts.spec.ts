@@ -19,7 +19,11 @@ const PROJECT_ID = 'settings-artifacts-proj';
 
 // Claude offers Plan (Read-Only). Codex is found here too, and its list has no such label.
 const seedScript = `
-  window.__mockAgentListOverrides = { codex: { found: true, path: '/usr/bin/codex', version: '1.0.0' } };
+  // Claude's adapter declares a design effort of medium, which main sends on the agent list.
+  window.__mockAgentListOverrides = {
+    claude: { designEffort: 'medium' },
+    codex: { found: true, path: '/usr/bin/codex', version: '1.0.0', capabilities: { supportsModelOverride: true } },
+  };
   window.__mockPreConfigure(function (state) {
     var ts = new Date().toISOString();
     state.config.artifacts = { designAgent: { agent: 'claude', model: null, effort: null, permissionMode: 'plan' } };
@@ -60,6 +64,23 @@ test('the Design agent card: Permission follows the chosen agent, resets when th
       expect(await storedPermission()).toBe('plan');
     });
 
+    await test.step('an unset Effort shows the adapter\'s design effort as its default, and a pick replaces it', async () => {
+      const effort = page.getByTestId('design-agent-setting-effort');
+      const storedEffort = () => page.evaluate(async () => (await window.electronAPI.config.getGlobal()).artifacts?.designAgent?.effort ?? null);
+      await expect(effort).toHaveValue('');
+      await expect(effort).toHaveAttribute('placeholder', 'medium');
+      expect(await storedEffort()).toBeNull();
+      await effort.click();
+      await page.getByTestId('design-agent-setting-effort-option-low').click();
+      await expect(effort).toHaveValue('low');
+      await expect.poll(storedEffort).toBe('low');
+      // Clearing the pick returns to the default rather than to a stored level.
+      await card.getByRole('button', { name: 'Clear' }).nth(1).click();
+      await expect(effort).toHaveValue('');
+      await expect(effort).toHaveAttribute('placeholder', 'medium');
+      await expect.poll(storedEffort).toBeNull();
+    });
+
     await test.step('picking Permission stores it', async () => {
       await permission.click();
       await page.getByTestId('design-agent-setting-permission-option-acceptEdits').click();
@@ -74,6 +95,8 @@ test('the Design agent card: Permission follows the chosen agent, resets when th
       await expect.poll(storedPermission).toBeNull();
       // Bypass is what the Design agent defaults to, and Codex offers it as Full Access.
       await expect(permission).toHaveValue('Full Access');
+      // Codex has no model of its own for designs, and the row is optional, so it asks for nothing.
+      await expect(model).toHaveAttribute('placeholder', 'Agent default');
     });
 
     await test.step('clearing the agent hands the design to the task\'s agent and hides the rows', async () => {
@@ -82,6 +105,39 @@ test('the Design agent card: Permission follows the chosen agent, resets when th
       await expect(permission).toHaveCount(0);
       await expect(model).toHaveCount(0);
     });
+  } finally {
+    await browser.close();
+  }
+});
+
+// Detecting the installed agents takes seconds after a launch. "Task's agent" is what an unset
+// Design agent means, so showing it for a stored one tells the user the wrong agent draws.
+test('the Design agent card: a stored agent never reads as the task\'s agent while agents are detected', async () => {
+  test.setTimeout(45_000);
+  await waitForViteReady(VITE_URL);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1700, height: 950 } })).newPage();
+    await page.addInitScript({ path: MOCK_SCRIPT });
+    await page.addInitScript(seedScript);
+    await page.addInitScript(`
+      const listAgents = window.electronAPI.agents.list;
+      const detected = new Promise((resolve) => { window.__finishAgentDetection = resolve; });
+      window.electronAPI.agents.list = async (...listArguments) => { await detected; return listAgents(...listArguments); };
+    `);
+    await gotoVite(page, VITE_URL);
+    await page.locator('[data-swimlane-name="To Do"]').waitFor({ state: 'visible', timeout: 15000 });
+    const agent = page.getByTestId('design-agent-setting-agent');
+    await expect(async () => {
+      if (!(await page.getByTestId('settings-panel').isVisible())) await page.getByTestId('settings-button').click();
+      await page.getByTestId('settings-tab-artifacts').click({ timeout: 2000 });
+      await expect(agent).toBeVisible({ timeout: 2000 });
+    }).toPass({ timeout: 12_000 });
+
+    await expect(agent).toHaveAttribute('placeholder', 'Checking...');
+    await page.evaluate(() => (window as unknown as { __finishAgentDetection: () => void }).__finishAgentDetection());
+    await expect(agent).toHaveValue('Claude Code');
+    await expect(agent).toHaveAttribute('placeholder', "Task's agent");
   } finally {
     await browser.close();
   }

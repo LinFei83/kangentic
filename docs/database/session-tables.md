@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Session tables
-description: Schema and invariants for sessions (status, suspended_by, PTY grid, tool_breakdown), usage_history per-leg cost deltas, transcript chunks, handoffs, session_messages_sent, session_typed_messages, design_guide_deliveries, the conversation_turn_usage and turn_spawn_links token ledger, session_activity_intervals, and command_terminal_history.
+description: Schema and invariants for sessions (status, suspended_by, PTY grid, tool_breakdown), usage_history per-leg cost deltas, transcript chunks, handoffs, session_messages_sent, session_typed_messages, design_guide_deliveries, design_agent_usage, the conversation_turn_usage and turn_spawn_links token ledger, session_activity_intervals, and command_terminal_history.
 tags: [database, schema, sessions, usage]
 sources:
   - resource: src/main/db/migrations/project-schema.ts
@@ -10,6 +10,8 @@ sources:
   - resource: src/main/db/repositories/session-typed-message-repository.ts
   - resource: src/main/db/repositories/design-guide-delivery-repository.ts
   - resource: src/main/artifacts/design-guide-delivery.ts
+  - resource: src/main/db/repositories/design-agent-usage-repository.ts
+  - resource: src/main/artifacts/design-agent-usage.ts
     title: when the design guide goes to an agent
   - resource: src/main/held-messages/held-messages.ts
     title: held messages, the log's held rows
@@ -96,6 +98,7 @@ confirms that its PTY is gone, or when the app can never take it back (see
 | open_turn | TEXT | | NULL |
 | carried_owner_turn | TEXT | | NULL |
 | agent_never_ran_at | TEXT | | NULL |
+| conversation_missing_at | TEXT | | NULL |
 | prompt_owed_swimlane_id | TEXT | | NULL |
 | owed_messages | TEXT | | NULL |
 | queued_at | TEXT | | NULL |
@@ -137,6 +140,8 @@ The resume check (`assessResumeConversationWithEvidence`, see `docs/architecture
 `launch_failed_at`: when a FRESH launch was found never to have started, UTC ISO, written by `SessionRepository.markLaunchFailed` under the task lock as its pause lands. The agent wrote no conversation, so the resume check reads the record as `never-started` when it has no turns, and a Resume replays the lineage's `prompt`, read from its oldest record, with no template over it ([A failed fresh launch keeps its prompt](../architecture/sessions/agent-absence-sweep.md)). NULL on every other record. A resume whose CLI named a missing conversation, with no turns in its lineage, is marked too (`markResumeMiss`, once its pause lands), except on an SSH host, where it answers `host_retry` and its retry asks the host, and so is a fresh launch refused at promotion (`agent-start-refused`).
 
 `agent_never_ran_at`: when the fresh launch that minted this record's `agent_session_id` ended, or waits queued, with its CLI never run, UTC ISO (Sentry DESKTOP-2M). No conversation exists under that id, so the resume check reads a lineage whose minting record carries it, and has no turns, as `never-started` and owes its prompt. `SessionRepository.markAgentNeverRan` writes it only when the caller says the launch minted the id (`SpawnSessionInput.mintedAgentSessionId`) and the row agrees, holding an id no other row of its task holds, so a resume is never marked. Three writers: the session manager's `'launch-ended-before-agent-ran'`, when a launch ends with no sign its agent started and either no output at all or, for an adapter that reports its start, no typed line run (`SessionManager.agentNeverRan`); the quit's `markSessionsSuspended`, by the same test; and the insert of a spawn that queued or whose terminal failed to start, on both spawn chokepoints. A queued record's promotion takes it off (`promoteRecord`). On a `queued` record it is also what tells a fresh start from a resume: `settleQueuedRecord` reads it off the row (`queuedRecordKind`), keeps a marked record `suspended` with its prompt through a quit or a pause, and exits it on a move. Unlike `launch_failed_at` it is no failure: it blocks no idle-pause lift and leaves held messages alone. NULL on every row from before the column (migration 115).
+
+`conversation_missing_at`: when this RESUME's CLI said its conversation does not exist, for a conversation that had turns and whose every recorded transcript path failed with ENOENT, UTC ISO (Sentry DESKTOP-7D). `markResumeMiss` writes it (`SessionRepository.markConversationMissing`) once the pause lands. The resume check reads a lineage with turns whose retiring record carries it, under the same `agent_session_id`, as `expired` while those paths are still missing, so the next start is fresh with a recap instead of the same `--resume`. Not `launch_failed_at`, which replays the lineage's prompt: this conversation already answered it. Never written for a record on an SSH host. NULL on every other record and on every row from before the column (migration 132).
 
 `prompt_owed_swimlane_id`: the column a queued RESUME was written for, while its command has not run (#1235). A task that arrives in a column at its agent limit suspends its agent and queues a resume whose command carries the column's message, and that message lives nowhere else, since the record's `prompt` is the opening as launched. `TransitionEngine.commitSessionRecord` writes it (`SessionRepository.markPromptOwed`) when it writes a resume `queued` with a prompt on its command line, and startup recovery writes it again on a replay that queues. The promotion takes it off (`promoteRecord`), because the command then runs. A quit, a Pause or a move that settles the record suspended keeps it, and so does a crash that leaves it orphaned. While the task is still in that column (`owedQueuedPromptOf`), startup recovery resumes the conversation on the record's `prompt`, or keeps the record for Resume when its resume command cannot carry it, and the Resume button opens on it. Opening the task declines rather than resume quietly. A task in another column owes nothing. NULL on every other record and on every row from before the column (migration 116).
 
@@ -196,7 +201,7 @@ The other summed columns were audited against the same ledger and are safe: `too
 
 `effort` records the session's last-applied `--effort` value, stamped at capture time from `sessions.applied_effort` (the spawn/resume ground truth); a one-shot migration backfills it from surviving session rows. NULL means agent default (no flag) - a real bucket rendered as "(default)", not missing data. A session that switches effort mid-run attributes all of its usage to the final value (the same snapshot semantics as `model_id`).
 
-`session_record_id` is the `sessions.id` of the row this entry mirrors. The UNIQUE constraint plus an `ON CONFLICT(session_record_id) DO UPDATE` clause in `recordSessionUsage` makes capture idempotent: re-capturing the same record at suspend AND again at app shutdown updates the existing row instead of producing duplicates. Git stat columns (`lines_added`, `lines_removed`, `files_changed`) are intentionally excluded from the UPSERT's `DO UPDATE SET` clause because they are owned by `setTaskGitStats`, which runs separately after `captureGitChurn` finishes its `git diff` against the base branch (fired on every session finalization, not just move-to-Done).
+`session_record_id` is the `sessions.id` of the row this entry mirrors. A workflow agent and a Design agent have no `sessions` row, so their rows hold the PTY session id instead; a Design agent's also has a [`design_agent_usage`](#design_agent_usage-table) row under the same id. The UNIQUE constraint plus an `ON CONFLICT(session_record_id) DO UPDATE` clause in `recordSessionUsage` makes capture idempotent: re-capturing the same record at suspend AND again at app shutdown updates the existing row instead of producing duplicates. Git stat columns (`lines_added`, `lines_removed`, `files_changed`) are intentionally excluded from the UPSERT's `DO UPDATE SET` clause because they are owned by `setTaskGitStats`, which runs separately after `captureGitChurn` finishes its `git diff` against the base branch (fired on every session finalization, not just move-to-Done).
 
 `session_started_at` is used for period bucketing (`WHERE session_started_at >= ?`) so "Today" means "session started today", not "metrics flushed today" - the difference matters for sessions that finalize across midnight. Written by `captureSessionMetrics` whenever `usage` is defined (i.e. metrics were actually captured). Cost = 0 with non-zero tokens is the Claude subscription-user case (Plus/Max) and IS recorded; the gate is `if (usage)`, not `cost > 0`. The migration backfills existing `sessions` rows with `total_cost_usd IS NOT NULL` so installs upgrading to this version do not lose their lifetime totals.
 
@@ -264,6 +269,9 @@ Provenance for messages sent into a session via `kangentic_send_session_message`
 | error | TEXT | | NULL |
 | created_at | TEXT | NOT NULL | |
 | template | INTEGER | NOT NULL | 0 |
+| agent | TEXT | NOT NULL | 'task' |
+
+`agent` says which of the task's agents the message was for: `task`, its own agent, or `design`, its Design agent (`SentSessionMessageAgent`). A Design agent's session is transient and has no `sessions` row, so a `design` row always has a NULL `session_id` and is keyed on the task. `agent` is what tells it from a held message, which is the only other row with no session: `listHeldForTask` reads `status = 'held'`, and a `design` row is never `held`, so the task's next agent is never handed a design brief.
 
 `template` is 1 on a held saved prompt only. Its `message` is stored as written, and its task template variables are filled in when the hold is claimed. Every other row is 0 and is delivered exactly as written, so a person's own `{{` text is never rewritten.
 
@@ -292,7 +300,7 @@ What Kangentic itself typed into a session, so a Text match on the user's messag
 
 Index: `idx_session_typed_messages_session` on (session_id, created_at).
 
-`text_hash` is a SHA-256 of the whole text after `normalizeForMatch`, with no length cap, so a line break turned into a space on delivery, a Windows shim's flattened prompt, or a changed case still matches, and a long forwarded reply still matches. `TerminalSubmit` records each Kangentic-origin text before it types it, and a spawn or resume records the prompt it put on the command line once the session row exists (`recordKangenticTypedInProject`). On a fresh spawn that prompt is the whole opening, the column's first message, a blank line and any column message that followed it, so one hash covers them all. A message handed back instead is recorded when it is typed. A text sent with origin `person` (the phone, dictation, a Browser pane Send) is not recorded. A session keeps its newest 50 rows (`TYPED_MESSAGES_KEPT_PER_SESSION`), which is more than one turn types. A write that fails, or one for a session with no row, marks the session unreliable for the rest of the run, and its user messages then read as unreadable. A Command Terminal has no row, so its hashes are kept in memory until its session goes. Rows go with their session through the cascade.
+`text_hash` is a SHA-256 of the whole text after `normalizeForMatch`, with no length cap, so a line break turned into a space on delivery, a Windows shim's flattened prompt, or a changed case still matches, and a long forwarded reply still matches. `TerminalSubmit` records each Kangentic-origin text before it types it, and a spawn or resume records the prompt it put on the command line once the session row exists (`recordKangenticTypedInProject`). On a fresh spawn that prompt is the whole opening, the column's first message, a blank line and any column message that followed it, so one hash covers them all. A message handed back instead is recorded when it is typed. A text sent with origin `person` (the phone, dictation, a Browser pane Send) is not recorded. A session keeps its newest 50 rows (`TYPED_MESSAGES_KEPT_PER_SESSION`), which is more than one turn types. A write that fails, or one for a session with no row or no open project database, marks the session unreliable for the rest of the run, and its user messages then read as unreadable. A Command Terminal has no row, so its hashes are kept in memory until its session goes. A Design agent session runs no automations, so its typed texts are not stored. It is marked unreliable, so nothing reads it as the owner's word, and the design guide still sees each text. Rows go with their session through the cascade.
 
 Repository: `SessionTypedMessageRepository` in `src/main/db/repositories/session-typed-message-repository.ts`; the read and the unreliable mark are in `src/main/automations/turn-end/typed-message-ledger.ts`.
 
@@ -310,9 +318,41 @@ Which agent conversations have the design guide, the Settings > Artifacts text e
 
 Repository: `DesignGuideDeliveryRepository` in `src/main/db/repositories/design-guide-delivery-repository.ts`; the decision is in `src/main/artifacts/design-guide-delivery.ts`.
 
+## design_agent_usage table
+
+What each Design agent session spent (#1449), one row per session. A task's Design agent is a session with no `sessions` row, so the task's own session readers never see its cost. One measured canvas run spent $10.04 of its $11.16 there. Since #1453 the same capture also writes a `usage_history` row for the session (keyed on the PTY session id, with the conversation as its lineage, as the workflow agent's are), so the Usage page counts it like any session. This table is what tells a Design agent's spend apart: the task summary's `totalCostUsd` includes its per-conversation cost, carried apart as `designAgentCostUsd`, the task report's Agents rows read it through `listForTask`, and the Usage page's Design agents card joins it to `usage_history` (`listDesignAgentGroups`).
+
+| Column | Type | Constraints | Default |
+|--------|------|-------------|---------|
+| session_id | TEXT | PRIMARY KEY | |
+| task_id | TEXT | NOT NULL | |
+| conversation_id | TEXT | | NULL |
+| agent | TEXT | | NULL |
+| model_id | TEXT | | NULL |
+| model_display_name | TEXT | | NULL |
+| effort | TEXT | | NULL |
+| session_started_at | TEXT | NOT NULL | |
+| recorded_at | TEXT | NOT NULL | |
+| cumulative_cost_usd | REAL | NOT NULL | |
+| cumulative_duration_ms | INTEGER | | NULL |
+| context_input_tokens | INTEGER | NOT NULL | |
+| context_output_tokens | INTEGER | NOT NULL | |
+| tool_call_count | INTEGER | NOT NULL | |
+| compaction_count | INTEGER | NOT NULL | |
+
+Index: `idx_design_agent_usage_task` on (task_id, session_started_at).
+
+`session_id` is the PTY session id, and `task_id` is the task the agent draws for (`Session.designAgentFor`), with no foreign key: spend outlives a deleted task, as `usage_history`'s does. `conversation_id` is the agent's own conversation id, which a resumed Design agent shares with the session before it.
+
+`cumulative_cost_usd` and `cumulative_duration_ms` are the CLI's running readings for the whole conversation, stored as reported. A resumed session starts from where the last one ended, so a sum of the column counts a conversation once per session. A reader takes the highest reading per conversation, or the difference from the session before it, which is what `usage_history` stores. The two token columns are the context window at the last capture, not tokens consumed, as in `usage_history`. `tool_call_count` and `compaction_count` are this session's own, so those two do sum. `effort` is the status line's level, else the one the session was started with (the Settings choice, else the adapter's `designEffort`). NULL is the CLI's own level.
+
+`captureDesignAgentUsage` (`src/main/artifacts/design-agent-usage.ts`) upserts the row at three points: the 45 s metrics snapshot, the synchronous quit path, and each Design agent end, before the session leaves the session manager and its readings with it. A session whose agent reported no usage writes no row. Each capture then records the session in `usage_history` through `recordSessionUsage`, skipped when the agent has reported no conversation id yet, by the same no-lineage rule as the workflow agent. Rows captured before #1453 reach `usage_history` through the backfill migration. The Design agent's turns are indexed into `conversation_turn_usage` with no task id (`index.offTaskAgentTurns`), so the Usage page has their tokens while the task's own ledger stays the task agent's.
+
+Repository: `DesignAgentUsageRepository` in `src/main/db/repositories/design-agent-usage-repository.ts`.
+
 ## conversation_turn_usage table
 
-Durable per-turn token-usage ledger. One row per assistant turn that reported usage, written by `ConversationIndexer` from the parsed transcript at index time so it persists after the agent prunes its native JSONL (unlike the in-transcript `usage` field, which is re-derived on each parse). Counts are kept as raw components so cost analysis can weight fresh input against the cheaper cache reads. Read via `ConversationUsageStore` (`getForTask` / `getForSession` / `getForTurns`, plus `getGroupedUsageSince`, the UTC-bucketed project-wide read behind the usage dashboard's burn-rate and token-trend charts and the Tokens view's by-model bars - 5-minute buckets for the Live period, 15-minute otherwise; each row carries a SQL-computed `allocatedCostUsd` (per-turn shares of each owning session's `usage_history` cost), windowed by the same `session_started_at` bounds the dashboard's other reads use). `getGroupedUsageSince` returns one row per bucket and turn model, so its payload is O(active bucket and model pairs) rather than O(sessions x buckets). The by-model bars fold from those same rows, so they sum to the token series with no second scan. All four are main-thread only (`subagent_id IS NULL`); `getSubagentTotalsByType` and `getTaskFanOuts` read the subagent rows. A seventh, `getEarliestTurnMs`, is filtered by NEITHER session nor subagent (`SELECT MIN(ts) ... WHERE ts IS NOT NULL`): it answers how far back per-turn capture reaches at all, which the dashboard and `kangentic_get_usage_stats` surface as `earliestTurnMs` so a range starting before that can say its token coverage is shorter than its cost coverage. See "Main-thread and subagent rows" below. Of the main-thread four, only `getGroupedUsageSince` has a production caller today (the dashboard); `getForTask` / `getForSession` / `getForTurns` are the read API a conversation view would use and are currently exercised by tests only.
+Durable per-turn token-usage ledger. One row per assistant turn that reported usage, written by `ConversationIndexer` from the parsed transcript at index time so it persists after the agent prunes its native JSONL (unlike the in-transcript `usage` field, which is re-derived on each parse). Counts are kept as raw components so cost analysis can weight fresh input against the cheaper cache reads. Read via `ConversationUsageStore` (`getForTask` / `getForSession` / `getForTurns`, plus `getGroupedUsageSince`, the UTC-bucketed project-wide read behind the usage dashboard's burn-rate and token-trend charts and the Tokens view's by-model bars - 5-minute buckets for the Live period, 15-minute otherwise; each row carries a SQL-computed `allocatedCostUsd` (per-turn shares of each owning session's `usage_history` cost), windowed by the same `session_started_at` bounds the dashboard's other reads use). `getGroupedUsageSince` returns one row per bucket and turn model, so its payload is O(active bucket and model pairs) rather than O(sessions x buckets). The by-model bars fold from those same rows, so they sum to the token series with no second scan. All four are main-thread only (`subagent_id IS NULL`); `getSubagentTotalsByType` and `getTaskFanOuts` read the subagent rows. A seventh, `getEarliestTurnMs`, is filtered by NEITHER session nor subagent (`SELECT MIN(ts) ... WHERE ts IS NOT NULL`): it answers how far back per-turn capture reaches at all, which the dashboard and `kangentic_get_usage_stats` surface as `earliestTurnMs` so a range starting before that can say its token coverage is shorter than its cost coverage. See "Main-thread and subagent rows" below. Of the main-thread four, only `getGroupedUsageSince` has a production caller today (the dashboard); `getForTask` / `getForSession` / `getForTurns` are the read API a conversation view would use and are currently exercised by tests only. `getTaskConversationUsage` is the completed task view's read behind its Agents card and `kangentic_get_task_report`'s `agents`: one row per conversation of the task, grouped by `agent_session_id` and never by `session_id`, because a resume re-points a turn's session while the conversation id stays. It has no `subagent_id` filter, so a subagent's turns count in the conversation that spawned them.
 
 | Column | Type | Constraints | Default |
 |--------|------|-------------|---------|

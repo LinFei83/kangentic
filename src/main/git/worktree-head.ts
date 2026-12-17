@@ -1,6 +1,8 @@
 import { gitAt, type GitClient } from './git-client';
+import { isGitRepo } from './git-checks';
+import { isNotARepositoryError } from './git-command-error';
 import { gitWorktreeReporter } from './git-worktree-report';
-import { RemoteGitUnavailableError } from './remote-git';
+import { RemoteGitUnavailableError, remoteGitRunnerFor } from './remote-git';
 import { viaGitRead } from './git-read-queue';
 import { isSafeBranchName } from './push-command';
 import { isOptionShapedRef, TAG_REF_PREFIX } from './base-ref';
@@ -15,6 +17,16 @@ const MISSING_DIRECTORY = /directory that does not exist/;
 
 function isMissingDirectory(error: unknown): boolean {
   return error instanceof Error && MISSING_DIRECTORY.test(error.message);
+}
+
+/**
+ * Whether git found no repository because the folder is a plain one. git says the same of
+ * a `.git` that is damaged (an empty HEAD, no objects folder, a worktree's file that names
+ * a folder that is gone), and that one is a failure. A host's folder cannot be looked at
+ * from here, so git's answer stands for it, as it does for the branch list.
+ */
+function isPlainFolder(error: unknown, repoCwd: string): boolean {
+  return isNotARepositoryError(error) && (remoteGitRunnerFor(repoCwd) !== null || !isGitRepo(repoCwd));
 }
 
 /**
@@ -571,10 +583,12 @@ export async function readRefsPointingAtSha(
 
       return { remoteBranches, pointsAtBaseTip };
     } catch (error) {
-      // A repoCwd that is gone (a relocated project, a reclaimed worktree) is expected.
+      // A repoCwd that is gone (a relocated project, a reclaimed worktree) is expected,
+      // and so is one that is a plain folder, which has no refs (Sentry DESKTOP-6B).
       // Any other failure skips the PR ladder's last tier, so a branch pushed under
       // another name never gets its PR linked, and nothing says the refs went unread.
-      if (!isMissingDirectory(error)) gitWorktreeReporter.report(error, { tags: { stage: 'refs_read' } });
+      const nothingToRead = isMissingDirectory(error) || isPlainFolder(error, repoCwd);
+      if (!nothingToRead) gitWorktreeReporter.report(error, { tags: { stage: 'refs_read' } });
       return empty;
     }
   });

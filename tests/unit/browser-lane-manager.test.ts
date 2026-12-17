@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { browserPartitionForTask } from '../../src/shared/browser/browser-partition';
 import {
+  ARTIFACT_VIEWER_RENDERER_NAME,
   BROWSER_GUEST_RENDERER_NAME,
   rendererNameForReporting,
   resetRendererClassificationForTests,
@@ -587,6 +588,12 @@ describe('one-shot snapshot and still pages', () => {
     expect(created).toHaveLength(0);
   });
 
+  it('names a still page the Artifacts viewer for crash reporting, not a Browser pane page', async () => {
+    await withArtifactStillPage(stillInput, async () => 'picture');
+    const webContentsId = created[0].window.webContents.id;
+    expect(rendererNameForReporting({ id: webContentsId, getType: () => 'window' })).toBe(ARTIFACT_VIEWER_RENDERER_NAME);
+  });
+
   it('a still page is destroyed after its work, also when the work throws', async () => {
     const work = vi.fn(async () => 'picture');
     await expect(withArtifactStillPage(stillInput, work)).resolves.toBe('picture');
@@ -608,6 +615,18 @@ describe('one-shot snapshot and still pages', () => {
     vi.mocked(window.setContentSize).mockClear();
     resizeLater!(100, 100);
     expect(window.setContentSize).not.toHaveBeenCalled();
+  });
+
+  it('a still page tells its work which frames on it did not load, each once, and never a replaced load', async () => {
+    const failed = await withArtifactStillPage(stillInput, async (_guest, _resize, failedFrames) => {
+      const listener = vi.mocked(created[0].window.webContents.on).mock.calls.find(([event]) => event === 'did-fail-load')?.[1] as (...values: unknown[]) => void;
+      listener({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'http://127.0.0.1/frames/x.html', false);
+      listener({}, -27, 'ERR_BLOCKED_BY_RESPONSE', 'http://127.0.0.1/frames/x.html', false);
+      listener({}, -3, 'ERR_ABORTED', 'http://127.0.0.1/frames/moved.html', false);
+      listener({}, -2, 'ERR_FAILED', 'http://127.0.0.1/viewer', true);
+      return failedFrames();
+    });
+    expect(failed).toEqual(['http://127.0.0.1/frames/x.html']);
   });
 
   it('a sweep of the lanes destroys a still in flight, and the call then fails cleanly', async () => {

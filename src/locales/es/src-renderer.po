@@ -474,6 +474,11 @@ msgstr "Una comprobación o compilación falló según la última actualización
 msgid "A new update to Kangentic is available"
 msgstr "Hay una nueva actualización de Kangentic disponible"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "Se abrirá una ventana nueva sin las modificaciones no guardadas de esta tarea."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "A project"
@@ -675,7 +680,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "Clic"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Close"
 msgstr "Cerrar"
@@ -1038,6 +1043,11 @@ msgstr "No se pudo guardar el diseño"
 msgid "Couldn't save the task"
 msgstr "No se pudo guardar la tarea"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "No se pudo enviar el archivo al host"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -1099,8 +1109,9 @@ msgid "Describe the task for the agent..."
 msgstr "Describe la tarea para el agente..."
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Agente de diseño"
 
 #: src/renderer/hooks/useDictation.ts
 #, fuzzy
@@ -1454,7 +1465,7 @@ msgstr "Cambió el proceso principal"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "Haz un primer commit para que cada tarea tenga su propio árbol de trabajo."
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Maximize"
 msgstr "Maximizar"
@@ -1490,7 +1501,7 @@ msgstr "Se denegó el acceso al micrófono. Habilítalo en la configuración del
 msgid "Middle Click"
 msgstr "Clic central"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 #, fuzzy
 msgid "Minimize"
 msgstr "Minimizar"
@@ -1982,6 +1993,11 @@ msgstr "Guardar"
 msgid "Save changes before closing?"
 msgstr "¿Guardar los cambios antes de cerrar?"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "¿Guardar los cambios primero?"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 #, fuzzy
 msgid "Searching files and folders..."
@@ -2097,6 +2113,11 @@ msgstr "Cuenta cambiada"
 msgid "Switching account"
 msgstr "Cambiando de cuenta"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "Tarea"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 #, fuzzy
 msgid "Task completed"
@@ -2166,6 +2187,11 @@ msgstr "El agente sigue rechazando esta cuenta."
 #, fuzzy
 msgid "The automation did not start."
 msgstr "La automatización no se inició."
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "No se ha establecido la conexión."
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 #, fuzzy
@@ -2272,6 +2298,11 @@ msgstr "Estas sesiones de agente activas se detendrán y se reanudarán automát
 msgid "This action cannot be undone."
 msgstr "Esta acción no se puede deshacer."
 
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "Otra instalación de Kangentic está usando este host ({ownerName})."
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 #, fuzzy
 msgid "This project is no longer in Kangentic."
@@ -2282,9 +2313,10 @@ msgstr "Este proyecto ya no está en Kangentic."
 msgid "This task is no longer available."
 msgstr "Esta tarea ya no está disponible."
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "Esta tarea ya no está en el tablero"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy

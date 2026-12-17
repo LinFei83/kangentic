@@ -160,17 +160,17 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
      macOS is unmeasured.
   2. `captureScreenshot` races the command against `SCREENSHOT_TIMEOUT_MS` (`cdp/cdp.ts`). This is
      the backstop for whatever the hold does not reach. Do not remove it on the strength of the hold.
-     A timeout on a visible host while the OS holds the CPU below half speed tells the agent so, and
-     `withGuest` counts it (`browser_capture_unavailable`) instead of reporting it. Efficiency mode
-     on Kangentic's own processes did not reproduce it on NVIDIA and AMD graphics (every capture
-     under 120 ms), and Chromium lifts the guest out of efficiency mode itself once the hold shows
-     it. The Intel graphics every event ran on is untested (decision 44). Any armed capture, or
-     any lane capture, that times out in a background app whose main holds its App Nap activity
-     (macOS) is counted too (`not_scheduled`), whatever its hold sides read. A lane never arms, since
-     its offscreen window is never minimized, and it needs no hold: an idle lane captured on
-     Electron 45.6.1 in a minimized app. Also counted is a timeout inside which the pty host's
-     watchdog says the OS did not run it, read once the host runs again, since it writes that line
-     only then. A focused app still reports (decision 44, macOS).
+     A timeout on a visible host or a lane while the OS holds the CPU below half speed tells the
+     agent so, and `withGuest` counts it (`browser_capture_unavailable`) instead of reporting it.
+     Efficiency mode on Kangentic's own processes did not reproduce it on NVIDIA and AMD graphics
+     (every capture under 120 ms), and Chromium lifts the guest out of efficiency mode itself once
+     the hold shows it. The Intel graphics the visible-host events ran on is untested (decision 44).
+     Any armed capture, or any lane capture, that times out in a background app whose main holds its
+     App Nap activity (macOS) is counted too (`not_scheduled`), whatever its hold sides read. A lane
+     never arms, since its offscreen window is never minimized, and it needs no hold: an idle lane
+     captured on Electron 45.6.1 in a minimized app. Also counted is a timeout inside which the pty
+     host's watchdog says the OS did not run it, read once the host runs again, since it writes that
+     line only then. A focused app still reports (decision 44, macOS).
      A capture in flight when the page commits a new document (a reload, a cross-site load, a
      redirect) never answers, on a lane or a pane, and no hold cures it: the page paints on. So
      `captureScreenshot` sends the capture again at each `did-navigate`, up to
@@ -218,7 +218,15 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   ruled out, so that request is refused too. Key the return on the plan's own `clip === null`
   and `captureBeyondViewport`, and on the CDP session's own record of an override, never on the
   planner's inputs, which are missing when the page cannot describe itself. The refusal is the
-  backstop if Chromium's sizing ever changes under the planner. Do not "restore resolution" by
+  backstop if Chromium's sizing ever changes under the planner.
+  The page's state is read with `readSettledPageState`, never `readPageCaptureState` alone. A clip
+  multiplies the page's CSS size by MAIN's zoom, and the page can trail it: after a pane resize
+  Chromium holds a zoom change back until a frame is drawn, so a pane nobody can see keeps the old
+  one. Main ahead tiled the image (Sentry DESKTOP-48 on 0.72.0). Main behind cropped it inside the
+  bound, which nothing refuses, so only the wait covers that direction. The wait holds the guest
+  drawing until `pageHasZoom`, for at most 800 ms. A CLIPPED capture still past the pane is read,
+  planned and taken once more, once per call, an element's box included, and every number in the
+  response comes from that second reading. Do not "restore resolution" by
   raising the emulated scale factor: that is exactly what shipped the tiling.
 - **`eval` is gated off by default.** `kangentic_browser_eval` uses the `eval` capability, which the
   driver blocks unless `AppConfig.browserAutomation.allowEval` is on. Do not ship an ungated
@@ -364,13 +372,14 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   returned (`host_hold`, `guest_hold`), the time since the last wake, the display server
   (`display_server`, from `--ozone-platform`, never an env value), and the latest CPU speed limit
   (`cpu_speed_limit`, bucketed, `unknown` with none recorded), and whether a document committed
-  while it waited (`document_commits`). It also pins that a visible host
-  under a limit below half is counted once per surface per run and not reported, and that a
-  minimized host under the same limit still reports, that an armed timeout in a background app
-  with App Nap activity held counts as `not_scheduled` whichever hold sides settled while the same
-  timeout in a focused app reports, that a lane timeout there counts the same way and reports in
-  a focused app or with no activity held, and that a host hidden outright in the background counts
-  when a pty host gap line lands after the timeout and reports with `host_gap` when none does.
+  while it waited (`document_commits`). It also pins that a visible host or a lane under a limit
+  below half is counted once per surface per run and not reported, that a minimized host and one
+  whose window cannot be read still report under the same limit, that an armed timeout in a
+  background app with App Nap activity held counts as `not_scheduled` whichever hold sides settled
+  while the same timeout in a focused app reports, that a lane timeout there counts the same way
+  and reports in a focused app or with no activity held, and that a host hidden outright in the
+  background counts when a pty host gap line lands after the timeout and reports with `host_gap`
+  when none does.
   `tests/e2e/browser-parked-capture.spec.ts` opens a pane through `open_pane` as the task's own
   agent, so its window is born parked, asserts `list_panes` reads `parked`, and captures it, then
   captures again once the user's click un-parks it. On CI that is the X11 measurement under xvfb,
@@ -388,8 +397,13 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   `tests/unit/devtools-screenshot-budget.test.ts` pins both directions of the refusal: a clip-free
   viewport capture with no override is returned past a stale bound, and a clipped one, a full
   page with no clip, one under an override, and one whose override cannot be read are refused.
+  Its "a page still at the zoom before the last change" block pins the wait in both directions, the
+  second plan and the numbers that come from it, a refusal after exactly two captures, and one
+  capture for a clip-free refusal. `browser-viewport-override.test.ts` pins that `set_viewport` and
+  its reset draw a hidden pane before they describe it.
   `tests/unit/error-reporting-mcp-browser-behavior.test.ts` runs a refused capture through the
-  driver and pins the tags its report carries. The required `surface` field makes a new call site
+  driver and pins the tags its report carries, and that `capture_overshoot` and `capture_replan`
+  stay out of the latch key. The required `surface` field makes a new call site
   decide at typecheck.
 - **Test (visible in the UI):** `tests/ui/browser-offscreen-surface.spec.ts` drives the real board
   and task detail: the card globe and the pill's alive dot light for an offscreen surface and go

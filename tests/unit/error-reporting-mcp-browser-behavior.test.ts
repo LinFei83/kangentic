@@ -612,6 +612,52 @@ describe('withGuest reports a driver failure', () => {
         expect(result.ok ? '' : result.error.detail).toContain('not being composited');
       });
 
+      // DESKTOP-46 on 0.65.0 and 0.72.0: a lane under a limit below half. A lane has no host, so
+      // its host state reads `none` and a check on a visible host alone reported both.
+      it('counts a lane under a limit below half once per run, sends nothing, and tells the agent why', async () => {
+        noteCpuSpeedLimit(30);
+
+        const result = await timeOutLaneCapture();
+        await timeOutLaneCapture();
+
+        expect(reportHandledError).not.toHaveBeenCalled();
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'cpu_limited', surface: 'lane' }]);
+        expect(result.ok ? '' : result.error.detail).toContain('limiting the processor to under half its speed');
+      });
+
+      it('still reports a lane at full speed with the app in front', async () => {
+        noteCpuSpeedLimit(100);
+        setRunStateSource({ mainWindow: () => null, appFocused: () => true });
+        try {
+          const result = await timeOutLaneCapture();
+
+          expect(unavailableCaptureEvents()).toEqual([]);
+          expect(reportHandledError).toHaveBeenCalledTimes(1);
+          expect(reportedTags()).toMatchObject({
+            error_name: 'ScreenshotNotComposited', surface: 'lane', hold: 'no_host', cpu_speed_limit: '100',
+          });
+          expect(result.ok ? '' : result.error.detail).not.toContain('processor');
+        } finally {
+          setRunStateSource(null);
+        }
+      });
+
+      // `host_window: none` is not only a lane: a host whose window cannot be read says it too.
+      it('still reports a host whose window cannot be read under the same limit, since it is no lane', async () => {
+        noteCpuSpeedLimit(30);
+        vi.mocked(webContents.fromId).mockReturnValue(uncompositedGuest(true) as never);
+        vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(null);
+
+        const result = await captureUntilTimeout();
+
+        expect(unavailableCaptureEvents()).toEqual([]);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportedTags()).toMatchObject({
+          error_name: 'ScreenshotNotComposited', hold: 'skipped_hidden', host_window: 'none', cpu_speed_limit: '<50',
+        });
+        expect(result.ok ? '' : result.error.detail).not.toContain('processor');
+      });
+
       it('tags a throttled CPU with the bucket of its latest limit', async () => {
         noteCpuSpeedLimit(40);
         noteCpuSpeedLimit(62);
@@ -868,6 +914,15 @@ describe('withGuest reports a driver failure', () => {
 
         expect(reportHandledError).not.toHaveBeenCalled();
         expect(unavailableCaptureEvents()).toEqual([{ shape: 'cpu_limited', surface: 'parked' }]);
+      });
+
+      it('counts a lane as cpu_limited, not not_scheduled, under a limit below half', async () => {
+        noteCpuSpeedLimit(30);
+
+        await timeOutLaneCapture();
+
+        expect(reportHandledError).not.toHaveBeenCalled();
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'cpu_limited', surface: 'lane' }]);
       });
 
       it.each(SIDE_SHAPES)('still reports with the app in front when $label', async ({ sides, hostHold, guestHold }) => {
@@ -1305,6 +1360,43 @@ describe('withGuest reports a driver failure', () => {
       }
       expect(JSON.stringify(tags)).not.toContain('example.test');
       expect(JSON.stringify(tags)).not.toContain('user text');
+    });
+
+    it('sends how far past the pane the image was and what a second plan did', async () => {
+      vi.mocked(webContents.fromId).mockReturnValue(oversizedGuest(TALL_PAGE) as never);
+
+      await capture({ fullPage: true });
+
+      // 1600 over 740 is the worse axis. The page read the same twice.
+      expect(reportedTags()).toMatchObject({ capture_overshoot: '1.6-3', capture_replan: 'same' });
+    });
+
+    it('reports one shape of refusal once, however far past the pane each image was', async () => {
+      for (const details of [{ overshoot: '<1.1', replan: 'same' }, { overshoot: '>3', replan: 'changed' }]) {
+        const refusal = Object.assign(new Error('refused'), { name: 'CaptureExceedsSurface' }, WELL_FORMED, details);
+        await withGuest(options, async () => {
+          throw refusal;
+        });
+      }
+
+      expect(reportHandledError).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops a detail outside its fixed words and keeps the five tags', async () => {
+      const refusal = Object.assign(new Error('refused'), { name: 'CaptureExceedsSurface' }, WELL_FORMED, {
+        overshoot: '1600x1001',
+        replan: 'https://example.test/checkout',
+      });
+
+      await withGuest(options, async () => {
+        throw refusal;
+      });
+
+      expect(reportedTags()).toMatchObject({ target: 'viewport', widget_size: 'reported' });
+      const sent = JSON.stringify(vi.mocked(reportHandledError).mock.calls[0].slice(1));
+      expect(sent).not.toContain('capture_');
+      expect(sent).not.toContain('1600x1001');
+      expect(sent).not.toContain('example.test');
     });
 
     it('does tag a well-formed CaptureExceedsSurface built the same way, so the cases above fail for their fields', async () => {

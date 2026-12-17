@@ -321,7 +321,8 @@ export function registerBacklogHandlers(context: IpcContext): void {
           const linked = await linkPromotedPullRequest(tasks, candidate.taskId, candidate.externalUrl, projectPath);
           if (!linked) return;
           sendToRenderer(context.mainWindow, IPC.TASK_PR_LINK_CHANGED, projectId);
-          await linkPR(context, { projectId, taskId: candidate.taskId, force: true, preserveLinkOnNotFound: true });
+          // A link pass: a read that fails leaves the bare pill, and nobody sees it fail.
+          await linkPR(context, { projectId, taskId: candidate.taskId, force: true, preserveLinkOnNotFound: true, caller: 'link_pass' });
         })().catch((error: unknown) => {
           // The card keeps its bare PR pill, or no pill, until the background sweep.
           handlerStepReporter.report(error, { tags: { area: 'backlog', step: 'promote_link_pr' } });
@@ -751,7 +752,7 @@ export function registerBacklogHandlers(context: IpcContext): void {
     // what the user saw; a source that has not reached disk still stamps it.
     const fromDialog = typeof input.taskLabel === 'string' ? input.taskLabel.trim() : '';
     const fromStore = input.sourceId
-      ? new ImportSourceStore(context.currentProjectPath).list().find((saved) => saved.id === input.sourceId)?.taskLabel
+      ? new ImportSourceStore(context.currentProjectPath, context.configManager).list().find((saved) => saved.id === input.sourceId)?.taskLabel
       : undefined;
     const sourceTaskLabel = fromDialog || fromStore;
     // Each item is linked to the issue its URL names, so a self-managed server must be known first.
@@ -823,12 +824,12 @@ export function registerBacklogHandlers(context: IpcContext): void {
 
   ipcMain.handle(IPC.BACKLOG_IMPORT_SOURCES_LIST, () => {
     if (!context.currentProjectPath) throw new RefusalError('No project is currently open');
-    return new ImportSourceStore(context.currentProjectPath).list();
+    return new ImportSourceStore(context.currentProjectPath, context.configManager).list();
   });
 
   ipcMain.handle(IPC.BACKLOG_IMPORT_SOURCES_ADD, async (_, input: { source: ExternalSource; url: string; taskLabel?: string; name?: string }) => {
     if (!context.currentProjectPath) throw new RefusalError('No project is currently open');
-    const store = new ImportSourceStore(context.currentProjectPath);
+    const store = new ImportSourceStore(context.currentProjectPath, context.configManager);
     const adapter = boardRegistry.get(input.source);
     const taskLabel = typeof input.taskLabel === 'string' ? input.taskLabel : undefined;
     // A source the form names (a Script source) keeps that name; nothing below renames it.
@@ -871,12 +872,12 @@ export function registerBacklogHandlers(context: IpcContext): void {
 
   ipcMain.handle(IPC.BACKLOG_IMPORT_SOURCES_REMOVE, (_, id: string) => {
     if (!context.currentProjectPath) throw new RefusalError('No project is currently open');
-    new ImportSourceStore(context.currentProjectPath).remove(id);
+    new ImportSourceStore(context.currentProjectPath, context.configManager).remove(id);
   });
 
   ipcMain.handle(IPC.BACKLOG_IMPORT_SOURCES_UPDATE, (_, input: { id: string; taskLabel: string; name?: string }) => {
     if (!context.currentProjectPath) throw new RefusalError('No project is currently open');
-    const updated = new ImportSourceStore(context.currentProjectPath).update(input.id, {
+    const updated = new ImportSourceStore(context.currentProjectPath, context.configManager).update(input.id, {
       taskLabel: typeof input.taskLabel === 'string' ? input.taskLabel : '',
       ...(typeof input.name === 'string' ? { name: input.name.trim().slice(0, 100) } : {}),
     });

@@ -29,7 +29,7 @@ import type {
 import type { GuestBrowserShortcut } from './browser/browser-pane-guest-shortcuts';
 import type { BrowserCrashKind } from './browser/browser-crash';
 import type { IssueTracker } from './issue-links/issue-reference';
-import type { ArtifactPickedElement } from './artifacts/artifact-viewer-protocol';
+import type { ArtifactPickedElement, ViewerFit } from './artifacts/artifact-viewer-protocol';
 import { PREVIOUS_TERMINAL_DEFAULTS } from './terminal/terminal-native-defaults';
 import {
   DEFAULT_AGENT_ACCOUNTS_CONFIG,
@@ -510,6 +510,9 @@ export interface AgentDetectionInfo {
   /** The model a Design agent runs when Settings names none (`AgentAdapter.designModel`).
    *  Absent = the CLI's own default. */
   designModel?: string;
+  /** The effort a Design agent runs at when Settings names none (`AgentAdapter.designEffort`).
+   *  Absent = the CLI's own level. */
+  designEffort?: string;
   /** True if Kangentic can run the agent as a workflow's agent: it reaches Kangentic's MCP
    *  server with a URL of its own, and its conversation can be resumed. The Workflow agent
    *  setting offers only these. */
@@ -517,7 +520,7 @@ export interface AgentDetectionInfo {
   /** True if Kangentic can approve the agent's plans for it (`AgentAdapter.supportsPlanAutoApproval`).
    *  A plan column's Plan approval offers Automatic only for these. */
   supportsPlanAutoApproval?: boolean;
-  /** True if, as the Design agent, it can publish a local artifact (`AgentAdapter.artifactPublishTool`).
+  /** True if, as the Design agent, it can publish a local artifact (`AgentAdapter.artifactPublishing`).
    *  The Artifacts view shows Publish only for these. */
   publishesArtifacts?: boolean;
   /** Discovered at detection time; absent for adapters that do not implement discovery. */
@@ -965,10 +968,23 @@ export interface LocalArtifactOriginal {
   readable?: string;
   /** An agent captured it as it stood (`kangentic_artifact_original`), so nothing loads the link over it. */
   captured?: true;
+  /** The page opened but may not be the one the link means (it asks for a password, or gave no picture). Any later copy replaces it. */
+  provisional?: true;
+  /**
+   * A sign-in or an error page saved in place of what the link names, by a build before #1470.
+   * Nothing writes it now. With no version it counts as never copied (`neverCopied`).
+   */
+  standIn?: true;
   /** Bytes in `original/`. */
   bytes: number;
   savedAt: string;
 }
+
+/**
+ * What copying a link came to. `unopened` saved nothing: this person can't open it (an error
+ * answer, a sign-in elsewhere, a claude.ai page with no artifact), so the view shows the live page.
+ */
+export type ArtifactLinkCopy = { outcome: 'saved'; artifact: LocalArtifact } | { outcome: 'unopened' };
 
 /** One saved version. Never changes once written; its number is never reused. */
 export interface LocalArtifactVersion {
@@ -977,6 +993,8 @@ export interface LocalArtifactVersion {
   savedAt: string;
   /** Bytes in the version folder. */
   bytes: number;
+  /** The one PDF this version is, by its file beside the page: the view opens it in Chromium's PDF viewer. */
+  pdf?: string;
   /** What the owner asked for, one entry per note. Absent when nothing was recorded. */
   prompt?: string[];
 }
@@ -1009,13 +1027,20 @@ export interface LocalArtifact {
   updatedAt: string;
 }
 
+/** What a publish made: one web page, or a canvas in the host's own format. A link of one kind never becomes the other. */
+export type LocalArtifactPublishedForm = 'page' | 'canvas';
+
 /**
  * A local artifact's page on the web (#1370 [85]). One link per artifact: a republish or a
- * rollback updates that page in place. The account the publish ran on, by id, never an email.
+ * rollback updates that page in place, unless a canvas gains a board only a page can show, which makes a new link. The account the publish ran on, by id, never an email.
  */
 export interface LocalArtifactPublished {
   url: string;
   version: number;
+  /** What the link opens. Absent on a page published before the form was recorded, which a publish never updates. */
+  form?: LocalArtifactPublishedForm;
+  /** The files it was last given, by path, so an update can take away what it no longer holds. Only the record has them. */
+  files?: string[];
   accountId?: string;
   /** UTC ISO 8601. */
   publishedAt: string;
@@ -1081,6 +1106,20 @@ export interface ArtifactNoteInput {
   version?: number | 'original';
 }
 
+/** An image the owner put in the Design agent's message box: the saved PNG, numbered among the message's images. */
+export interface ArtifactImageInput {
+  number: number;
+  /** Where `clipboard.saveImage` put it on this computer. */
+  path: string;
+}
+
+/** A file copied to the host a terminal's session runs on. */
+export interface HostFile {
+  path: string;
+  /** The host's shell, whose quoting the pasted path takes. */
+  shellName: string;
+}
+
 /**
  * What the Artifacts view sends an agent. The text an agent reads is built in
  * main, in English: `notes` asks for the next version, and `edit` for v1 from
@@ -1093,15 +1132,25 @@ export interface ArtifactSendInput {
   /** The version the notes were written on. */
   version: number | 'original' | null;
   notes: ArtifactNoteInput[];
+  /** Images pasted or dropped into the message box. A `notes` send may carry images and no notes. */
+  images?: ArtifactImageInput[];
   /** The view with the marks drawn on it, as PNG base64, when it showed a canvas or page. */
   capturePngBase64?: string;
 }
 
 export interface ArtifactSendResult {
-  /** Pasted into a running agent, or held for the task's next agent. */
+  /** Pasted into a running agent, or on its way to one that is still starting; or held for the task's next agent. */
   outcome: 'sent' | 'held';
-  /** The session that took it, whose turn end ends the view's building state. */
+  /**
+   * The session that takes it, whose turn end ends the view's building state. Null when held, and
+   * when a delivery already under way carries the same held message, so no build of its own starts.
+   */
   sessionId: string | null;
+  /**
+   * Images that did not go: their saved file is gone, or the project's host did not take them. A message held for the
+   * next agent, or for one still starting, carries none.
+   */
+  imagesNotSent?: number[];
 }
 
 /**
@@ -1128,8 +1177,8 @@ export interface ArtifactsPlace {
   x: number;
   y: number;
   zoom: number;
-  /** Fit view was on, so the canvas reopens fitted. */
-  fitted?: boolean;
+  /** This fit was on, so the canvas reopens in it. */
+  fit?: ViewerFit;
 }
 
 /** A local artifact was saved or deleted. `version` is the one saved, or null for a change that saved none. */
@@ -1150,6 +1199,11 @@ export interface LocalArtifactsChangedEvent {
    * No window opens or comes forward. Never sent for a task in To Do or Done: the tool refuses.
    */
   shows?: { version: number | 'original' | null };
+  /**
+   * The task moved from one column that runs an agent to another (#1458), so every window showing
+   * it puts its Artifacts view away and shows the task's own agent. No artifact changed.
+   */
+  closes?: true;
 }
 
 /** A Publish the Design agent is working on (#1370 [85]): main holds it, so a reopened view still shows it. */
@@ -1180,6 +1234,18 @@ export interface ArtifactPublishEndedEvent {
   /** The page, when published. */
   url?: string;
   failure?: ArtifactPublishFailure;
+}
+
+/**
+ * The turn that read a send's notes ended (`artifact-answer-turns.ts`), so the Artifacts view stops
+ * showing the version being built. Pushed to every window.
+ */
+export interface ArtifactBuildEndedEvent {
+  projectId: string;
+  taskId: string;
+  artifactId: string;
+  /** The session the send went to, so a later send's build is never ended by this one. */
+  sessionId: string;
 }
 
 /** One artifact to add: its link, and optionally a name. */
@@ -1534,6 +1600,8 @@ export interface TaskDetailViewState {
    * shape is the renderer's notes model, which checks it field by field on read.
    */
   artifactsNotes?: Record<string, unknown>;
+  /** What is typed in an artifact's fields and not sent, per artifact id. Checked on read, as the notes are. */
+  artifactsTyped?: Record<string, unknown>;
   /** Changes panel split-vs-expanded mode. */
   changesViewMode?: 'split' | 'expanded';
   /** Selected diff file path in the Changes panel. */
@@ -2379,6 +2447,16 @@ export interface SessionRecord {
    */
   agent_never_ran_at: string | null;
   /**
+   * When this RESUME's CLI said its conversation does not exist, for a
+   * conversation that had turns and whose recorded transcript is confirmed
+   * missing (UTC ISO, Sentry DESKTOP-7D). The next resume of it starts fresh
+   * with a recap while every recorded path is still missing. Its own column,
+   * not `launch_failed_at`: that one replays the lineage's prompt, which this
+   * conversation already answered. Written by
+   * `SessionRepository.markConversationMissing`. Null on every other record.
+   */
+  conversation_missing_at: string | null;
+  /**
    * The column a queued RESUME was written for, while its command has not run.
    * Its `prompt` is that column's message, which lives nowhere else, so a quit, a
    * crash or a pause before the promotion leaves it owed. Startup recovery and the
@@ -2569,6 +2647,13 @@ export type SentSessionMessageStatus =
   | 'held' | 'delivered_from_hold' | 'cleared';
 
 /**
+ * Which of a task's agents a sent message was for: its own agent, which writes
+ * its code, or its Design agent, which draws its designs (#1449). The same two
+ * words `kangentic_send_session_message` takes as `agent`.
+ */
+export type SentSessionMessageAgent = 'task' | 'design';
+
+/**
  * What main answers a `sessions.resize`. `refused` is set only when main
  * deliberately held the PTY's grid against the requested one (the mobile
  * sub-floor guard, or a replay whose bytes address a fixed grid), and `held`
@@ -2604,9 +2689,12 @@ export interface SentSessionMessage {
   /**
    * The session that RECEIVED the message. Null while a held message waits for
    * the task's next agent, which has no session yet, and for one that was
-   * cleared before an agent started.
+   * cleared before an agent started. Always null for a message to the task's
+   * Design agent, whose session has no `sessions` row to point at.
    */
   session_id: string | null;
+  /** Which of the task's agents it was for. */
+  agent: SentSessionMessageAgent;
   /** The task the message was for: the receiving session's, or the one it was held against. */
   task_id: string;
   caller_session_id: string | null;
@@ -2632,7 +2720,13 @@ export interface SentSessionMessage {
 
 export interface SessionSummary {
   sessionId: string;
+  /** Every agent's spend on the task: its own conversations plus its Design agent's. */
   totalCostUsd: number;
+  /**
+   * The Design agent's share of `totalCostUsd` (#1453). Its tokens and tool
+   * calls stay out of the other fields, which are the task agent's own.
+   */
+  designAgentCostUsd: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   modelDisplayName: string;
@@ -2767,23 +2861,39 @@ export interface TaskReportConversation {
   runs: TaskReportRun[];
 }
 
-/** Turns and tokens one model spent on the task, from the turn ledger. */
-export interface TaskReportModelUsage {
-  model: string;
-  /** The subagent type the turns ran under, or null for the main thread. */
-  subagent: string | null;
-  turns: number;
-  freshInputTokens: number;
-  cacheWriteTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-}
+/**
+ * Which agent spent it: the task's main conversation, its isolated columns'
+ * own conversations, or its Design agent (#1453).
+ */
+export type TaskReportAgentKind = 'main' | 'isolated' | 'design';
 
-/** A model's tokens read from the session rows, when the turn ledger cannot be read. */
-export interface TaskReportModelFallback {
-  model: string;
-  inputWithCacheTokens: number;
-  outputTokens: number;
+/**
+ * Where the Agents card's tokens came from: the turn ledger (subagents
+ * included), where Input is fresh input and cache writes and Cache read is
+ * apart from it, or each conversation's latest session row when the ledger
+ * cannot be read, where Input includes the cache and there is no Cache read.
+ */
+export type TaskReportAgentTokenSource = 'ledger' | 'sessions';
+
+/** One row of the Agents card: what one kind of agent spent on the task. */
+export interface TaskReportAgentUsage {
+  kind: TaskReportAgentKind;
+  /** The base model labels its runs reported, joined with ", "; null when none did. */
+  model: string | null;
+  /** The efforts its runs applied, joined with ", "; null for the agent's default. */
+  effort: string | null;
+  conversationCount: number;
+  /**
+   * Null, never zero, when nothing was read: always for the Design agent,
+   * whose turns are not the task's. See `TaskReportAgentTokenSource` for what
+   * input counts.
+   */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  toolCallCount: number;
+  /** Null, never zero, when no run reported a cost. */
+  costUsd: number | null;
 }
 
 /**
@@ -2841,13 +2951,13 @@ export interface TaskReportRunsTotal {
   compactionCount: number;
 }
 
-/** The Models and tokens card's Total row: the ledger's rows added up. */
-export interface TaskReportModelsTotal {
-  turns: number;
-  freshInputTokens: number;
-  cacheWriteTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
+/** The Agents card's Total row: its rows added up. A figure no row read is null. */
+export interface TaskReportAgentsTotal {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  toolCallCount: number;
+  costUsd: number | null;
 }
 
 /**
@@ -2864,8 +2974,7 @@ export interface TaskReportBackgroundCallsTotal {
 /** The Total rows of the Usage tab's cards. */
 export interface TaskReportTotals {
   runs: TaskReportRunsTotal;
-  /** Null when the turn ledger cannot be read, as `TaskReport.models` is. */
-  models: TaskReportModelsTotal | null;
+  agents: TaskReportAgentsTotal;
   backgroundCalls: TaskReportBackgroundCallsTotal;
 }
 
@@ -2902,9 +3011,13 @@ export interface TaskReport {
   /** Null when the task has no closed activity interval (the ledger starts 2026-07-23). */
   activity: TaskReportActivity | null;
   conversations: TaskReportConversation[];
-  /** Null when the turn ledger cannot be read (indexing off, or the index restarting). */
-  models: TaskReportModelUsage[] | null;
-  modelFallback: TaskReportModelFallback[];
+  /**
+   * Main, Isolated and Design, in that order, each only when it ran. Their
+   * costs add up to `summary.totalCostUsd`.
+   */
+  agents: TaskReportAgentUsage[];
+  /** `sessions` when the turn ledger cannot be read (indexing off, or the index restarting). */
+  agentTokenSource: TaskReportAgentTokenSource;
   backgroundCalls: TaskReportBackgroundCall[];
   totals: TaskReportTotals;
   /** Null when the index cannot be read. */
@@ -4103,6 +4216,40 @@ export interface UsageDashboardStats {
    * never added to `kpis`. Optional: a payload from an older build has none.
    */
   background?: BackgroundUsage;
+  /**
+   * What the tasks' Design agents spent in the range (#1453). Unlike
+   * `background`, this is already inside `kpis` and every breakdown: it says
+   * how much of them was Design agents. Optional: a payload from an older build
+   * has none.
+   */
+  designAgents?: DesignAgentUsage;
+}
+
+/** The sums the Design agents card shows. */
+export interface DesignAgentUsageTotals {
+  costUsd: number;
+  toolCallCount: number;
+  /** From the turn ledger, main thread only, as the Tokens tile counts them. */
+  inputTokens: number;
+  outputTokens: number;
+  /** Design agent sessions in the range; a resumed conversation is one per session. */
+  sessionCount: number;
+}
+
+/** Design agent sessions on one agent, base model and effort (a lane segment and legend entry). */
+export interface DesignAgentModelEffortUsage extends DesignAgentUsageTotals {
+  agent: string | null;
+  /** The base model id (a context-window suffix dropped), or null when none was reported. */
+  modelId: string | null;
+  modelDisplayName: string | null;
+  /** Null is the CLI's own level. */
+  effort: string | null;
+}
+
+export interface DesignAgentUsage {
+  totals: DesignAgentUsageTotals;
+  /** Most cost first. */
+  byModelEffort: DesignAgentModelEffortUsage[];
 }
 
 /** One agent and model a set of background calls ran on, with how many. */
@@ -5306,8 +5453,8 @@ export interface MonitorSnapshot {
  * Where main decided a task detail should open. Mirrors `DetailDestination` in
  * src/main/task-detail/detail-owner-registry.ts, which owns the rules.
  */
-/** Which surface hosts a task detail. All three can live in the main window. */
-export type TaskDetailHost = 'board' | 'monitor' | 'workflows';
+/** Which surface hosts a task detail. All but `task-pop-out` can live in the main window. */
+export type TaskDetailHost = 'board' | 'monitor' | 'workflows' | 'task-pop-out';
 
 export interface TaskDetailOwner {
   webContentsId: number;
@@ -8710,6 +8857,12 @@ export interface AgentParser {
    */
   takeSpawnHookTrust?(sessionId: string): SpawnHookTrust | null;
   /**
+   * Optional: what came of recording trust for this session's folder before the
+   * spawn. Taken once at spawn onto the session row; the adapter forgets it there,
+   * or at `removeHooks` for a command never spawned. See `AgentAdapter.takeSpawnFolderTrust`.
+   */
+  takeSpawnFolderTrust?(sessionId: string): SpawnFolderTrust | null;
+  /**
    * Optional: whether closing the agent's console on this platform is itself a
    * graceful exit for it (it runs its own shutdown: hooks, transcript, state),
    * measured, not assumed. When true, ending the session closes the console
@@ -8931,14 +9084,24 @@ export interface AdapterRuntimeStrategy {
   readonly idlePromptEndsOpenTurn?: boolean;
 
   /**
-   * A message pasted while a turn runs is queued by the CLI and taken in that
-   * turn, not dropped or mixed into its output. Set, a column's `immediate`
+   * A message pasted while a turn runs is queued by the CLI and taken at that
+   * turn's next tool result, or as the next turn when none follows, never
+   * dropped or mixed into its output. The Artifacts view's build reads that rule
+   * to tell which turn end answers a send (`artifact-answer-turns.ts`). Set, a column's `immediate`
    * multi-line message on a live session is pasted as soon as nothing else is
    * typing for the task, instead of after the turn ends
    * (`pasteAgentMessageInBackground`). Set it only for an agent whose queued
    * input is measured or documented. Unset keeps the turn-end wait.
    */
   readonly pasteQueuesMidTurn?: boolean;
+
+  /**
+   * What the CLI draws in its prompt for a paste longer than `overCharacters`,
+   * read with escapes and spaces removed. Set it for a CLI that can take long to
+   * read a paste in: the paste engine then presses Enter only once this shows,
+   * since an Enter that arrives while it still reads joins the text as a newline.
+   */
+  readonly longPasteShownAs?: { readonly pattern: RegExp; readonly overCharacters: number };
 
   /**
    * How the agent's real CLI session ID is captured for resume support.
@@ -8984,18 +9147,40 @@ export interface AdapterRuntimeStrategy {
        * and Codex read it.
        */
       claimedSessionIds?: () => ReadonlySet<string>;
+      /**
+       * When the shell ran the typed line (the session's `agentOutputAt`), or
+       * null while it has not, read afresh on each poll. An agent whose session
+       * file is stamped with its launch time measures its window's upper bound
+       * from this instead of the spawn, since a slow shell can run the line a
+       * minute in (Sentry DESKTOP-36 on 0.72.0, GitHub #1261). The lower bound
+       * stays at `spawnedAt`. Codex reads it.
+       */
+      typedLineRanAt?: () => Date | null;
+      /**
+       * Whether a file this scan would take may be another session's, judged by
+       * when that file says its conversation started (`startedAt`). On yes the
+       * scan leaves the file, goes on polling, and asks again on each pass: the
+       * answer turns to no once the other session has its own id. A scan whose
+       * files carry the launch time asks it for every match before it returns
+       * one. The manager then does not judge that match by the launches again,
+       * and drops it only if another session came to hold the id meanwhile.
+       * Absent for a CLI in a WSL distro, whose clock can drift from this
+       * computer's. Codex asks it (GitHub #1291).
+       */
+      mayBeAnotherSessions?: (candidate: FolderScanCandidate) => boolean;
     }): Promise<string | null>;
     /**
      * True when `fromFilesystem` only matches a session made within a minute of
-     * its own spawn (`SessionIdManager.FOLDER_SCAN_AMBIGUITY_MS`), however long
-     * it polls. The manager drops a folder match while another session of the
-     * same agent in the folder is still scanning, because a scan with no such
-     * bound (Kimi's) can see a session started any time later. A sibling whose
-     * scan declares this cannot take a session started more than a minute after
-     * it, so it does not make a later sibling's match ambiguous. Codex declares
-     * it: its match is bounded by `session_meta`'s launch time, and without it two
-     * hook-less Command Terminals in one folder dropped each other's match for
-     * as long as the untouched one waited for its first message.
+     * its own launch: the shell's run of the typed line (`typedLineRanAt`), or the
+     * spawn when that is not known (`SessionIdManager.FOLDER_SCAN_AMBIGUITY_MS`),
+     * however long it polls. The manager drops a folder match while another
+     * session of the same agent in the folder is still scanning, because a scan
+     * with no such bound (Kimi's) can see a session started any time later. A
+     * sibling whose scan declares this cannot take a session launched more than
+     * a minute after it, so it does not make a later sibling's match ambiguous.
+     * Codex declares it: its match is bounded by `session_meta`'s launch time,
+     * and without it two hook-less Command Terminals in one folder dropped each
+     * other's match for as long as the untouched one waited for its first message.
      */
     readonly filesystemMatchWithinSpawnWindow?: boolean;
     /**
@@ -9063,8 +9248,10 @@ export interface AdapterRuntimeStrategy {
      * prompt rather than at launch. A Command Terminal of such an agent that
      * nobody typed into has no conversation to capture, whatever its store
      * says: the store check can find another process's conversation in the same
-     * folder (Sentry DESKTOP-36 on 0.65.0). Read only by the session-id capture
-     * report, never by the capture itself. Codex, OpenCode, Antigravity and Kimi declare it.
+     * folder (Sentry DESKTOP-36 on 0.65.0). Read by the session-id capture
+     * report, and by the folder scan's `mayBeAnotherSessions`, where a file is
+     * never an unprompted session's. Codex, OpenCode, Kilo, Antigravity and Kimi
+     * declare it.
      */
     readonly conversationStartsAtFirstPrompt?: boolean;
   };
@@ -9819,6 +10006,12 @@ export type SessionIdCreation =
   | { agentSessionId: string; outcome: 'ok' }
   | { agentSessionId: null; outcome: 'failed' | 'timeout' | 'no_id' | 'not_asked' };
 
+/** A session file a folder scan found (`sessionId.fromFilesystem`): its id, and when it says its conversation started. */
+export interface FolderScanCandidate {
+  agentSessionId: string;
+  startedAt: Date;
+}
+
 /** Whether an agent's session store exists (`sessionId.storeEvidence`). */
 export type SessionIdStoreEvidence = 'present' | 'absent' | 'unknown';
 
@@ -9851,6 +10044,18 @@ export type SessionIdHookLoadEvidence = 'events' | 'setup' | 'none' | 'replaced'
  */
 export type SpawnHookTrust = 'confirmed' | 'not_confirmed' | 'read_failed' | 'unread' | 'stale' | 'setup_failed' | 'no_hooks';
 
+/**
+ * What came of recording folder trust ahead of a spawn (`AgentParser.takeSpawnFolderTrust`), for an agent
+ * whose CLI asks about a folder it has no answer for (Codex). `written`: Kangentic added the folder's entry
+ * just before the spawn. `already_trusted`: the folder's entry was there. `already_untrusted`: the folder was
+ * recorded at another level, which is left alone, and the CLI may stop to say so. `untrusted_root`: the user
+ * marked the project untrusted, so its worktree got no entry. `quote_in_path`: the path holds a single quote,
+ * which the entry cannot hold. `write_failed`: the entry could not be written. `unknown`: no outcome was kept
+ * for the folder. None of them says the CLI still read the entry: another program can rewrite the file in
+ * between.
+ */
+export type SpawnFolderTrust = 'written' | 'already_trusted' | 'already_untrusted' | 'untrusted_root' | 'quote_in_path' | 'write_failed' | 'unknown';
+
 /** Which read of `sessionId.hookLoadEvidence` this is: at the capture window, or when the outcome settles. */
 export type SessionIdHookLoadPhase = 'window' | 'outcome';
 
@@ -9881,7 +10086,10 @@ export interface SessionIdHookLoadEvidenceOptions {
  *   reads for the spawn's cwd (`ResumeTranscriptFacts`).
  * - `transcriptMessages`: for a transcript on disk, whether it holds any message.
  *
- * The last two are absent for a transcript that is not on disk or is on an SSH host, and for an
+ * - `goneCheck`: which step of the adapter's proof that the conversation is gone refused, for an
+ *   adapter that says. Absent when no proof was asked for, or when it held.
+ *
+ * The two `transcript*` facts are absent for a transcript that is not on disk or is on an SSH host, and for an
  * agent whose adapter reads neither. Sentry DESKTOP-7D was a resume refused with its transcript on
  * disk, which nothing else here could explain. They are for the report and decide nothing.
  */
@@ -9893,7 +10101,26 @@ export interface ResumeEvidenceSummary {
   account?: ResumeAccountMatch;
   transcriptFolder?: ResumeTranscriptFacts['folder'];
   transcriptMessages?: ResumeTranscriptFacts['messages'];
+  goneCheck?: ConversationGoneRefusal;
 }
+
+/**
+ * Which step of an adapter's proof that a conversation is gone found no proof
+ * (`AgentAdapter.proveConversationGone`), as a fixed word.
+ *
+ * - `no_path`: no recorded path names this conversation on this computer.
+ * - `recorded_path`: the recorded file is there, or could not be proven missing.
+ * - `running_home`: the home the resume runs in may hold the conversation.
+ * - `other_home`: another home may hold it, where the resume does not look.
+ * - `root_unreadable`: a projects folder failed to open for something other than being missing.
+ * - `no_root`: no projects folder could be searched at all.
+ * - `error`: the proof threw.
+ */
+export type ConversationGoneRefusal =
+  | 'no_path' | 'recorded_path' | 'running_home' | 'other_home' | 'root_unreadable' | 'no_root' | 'error';
+
+/** An adapter's proof that a conversation is gone, with the step that refused when it is not proven. */
+export type ConversationGoneAnswer = { gone: true } | { gone: false; refusedBy: ConversationGoneRefusal };
 
 /** What an adapter says of a transcript on disk, for a resume's report (`AgentAdapter.describeResumeTranscript`). */
 export interface ResumeTranscriptFacts {
@@ -11018,15 +11245,17 @@ export interface ElectronAPI {
     showPublishButtons: (keys: string[]) => Promise<void>;
     /** A Publish ended, published or failed. */
     onPublishEnded: (callback: (event: ArtifactPublishEndedEvent) => void) => () => void;
+    /** The turn that read a send's notes ended: the version being built is settled, saved or not. */
+    onBuildEnded: (callback: (event: ArtifactBuildEndedEvent) => void) => () => void;
     /** A dropped image, PDF or HTML page becomes a new artifact's Original. */
     importFile: (taskId: string, input: ArtifactImportFileInput, projectId: string) => Promise<LocalArtifact>;
     /** Stop a dropped file's copy; its `importFile` rejects and nothing is kept. */
     cancelImport: (importId: string, projectId: string) => Promise<void>;
     /** A dropped file's copy to a host moved on. Sent only to the window that dropped it. */
     onImportProgress: (callback: (progress: ArtifactImportProgress) => void) => () => void;
-    /** A web page or claude.ai link saved as a page, or a Figma link kept, as a new artifact's Original. */
-    snapshotOriginal: (taskId: string, url: string, projectId: string) => Promise<LocalArtifact>;
-    /** Copy a link's Original again while it has no version; returns the artifact either way. */
+    /** A web page or claude.ai link saved as a page, or a Figma link kept, as a new artifact's Original. A link that can't be opened saves nothing. */
+    snapshotOriginal: (taskId: string, url: string, projectId: string) => Promise<ArtifactLinkCopy>;
+    /** Copy a link's Original again while it has no version; returns the artifact either way. A link that can't be opened keeps the copy it has. */
     retakeOriginal: (taskId: string, artifactId: string, projectId: string) => Promise<LocalArtifact>;
     /** The webview showing a live link board: main forwards an Escape typed into it. */
     markLiveLinkGuest: (webContentsId: number) => Promise<void>;
@@ -11040,11 +11269,6 @@ export interface ElectronAPI {
     onLiveLinkEscape: (callback: (webContentsId: number) => void) => () => void;
     /** A version was saved or something was deleted, by an agent or by the user. */
     onChanged: (callback: (event: LocalArtifactsChangedEvent) => void) => () => void;
-    /** The sessions whose terminals this window's drawer shows: the whole set, each time. */
-    holdTerminals: (sessionIds: string[]) => Promise<void>;
-    /** The sessions whose terminals the other windows' drawers show. */
-    terminalsElsewhere: () => Promise<string[]>;
-    onTerminalsElsewhere: (callback: (sessionIds: string[]) => void) => () => void;
     /** Opens Settings > Artifacts in the main window, for a popped-out view. */
     openSettings: () => Promise<void>;
     onSettingsRequested: (callback: () => void) => () => void;
@@ -11157,6 +11381,11 @@ export interface ElectronAPI {
      * computer cannot reach, or on a network share, answers false without being read.
      */
     resolveLinkPaths: (sessionId: string, printedPaths: string[]) => Promise<boolean[]>;
+    /**
+     * A file on this computer, copied to the SSH host the session runs on, with the path to paste
+     * there. Null for a session on this computer. Rejects when the copy did not land.
+     */
+    copyFileToHost: (sessionId: string, localPath: string) => Promise<HostFile | null>;
     /** Shows a path the session printed in the file manager. False when nothing is there. */
     revealLinkPath: (sessionId: string, printedPath: string) => Promise<boolean>;
     getScrollback: (sessionId: string) => Promise<string>;
@@ -12161,8 +12390,9 @@ export interface ElectronAPI {
     /** The warnings of the project's last apply, for a renderer that missed the `onWarnings` push. */
     getLastWarnings: (projectId: string) => Promise<string[]>;
     /**
-     * A change to the open project's kangentic.local.json was applied to its
-     * board (no banner: the file is personal), so the board and its shortcuts
+     * The open project's board was changed with no banner to confirm: its
+     * kangentic.local.json changed (the file is personal), or a remote project's
+     * open-time apply ran after the host answered. The board and its shortcuts
      * need reloading.
      */
     onLocalApplied: (callback: (projectId: string) => void) => () => void;
@@ -12206,6 +12436,8 @@ export interface ElectronAPI {
      *  a decodable image (or the write failed). The drop path uses it for a
      *  format the agent CLI cannot take from a path. */
     saveImage: (pngBytes: Uint8Array) => Promise<string | null>;
+    /** A PNG `saveImage` or `readImage` wrote, as a data URL. Null for any other path, or once the file was cleaned up. */
+    readSavedImage: (filePath: string) => Promise<string | null>;
     writeText: (text: string) => Promise<void>;
   };
 

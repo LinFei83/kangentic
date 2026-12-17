@@ -291,6 +291,8 @@ interface BackgroundPasteInput {
    * `automation` when unset.
    */
   source?: 'automation' | 'held-message';
+  /** The paste's Enter went in (`PasteOptions.onEntered`). */
+  onEntered?: () => void;
 }
 
 async function runBackgroundPaste(
@@ -417,13 +419,15 @@ async function runBackgroundPaste(
       source: `${input.source ?? 'automation'}:${input.taskId.slice(0, 8)}`,
       signal,
       automated: true,
+      ...(input.onEntered ? { onEntered: input.onEntered } : {}),
     });
     report('unconfirmed');
   } catch (error) {
+    // The paste engine says when it stopped before writing a byte: a newer
+    // message superseded this one, or the session exited, while the automated
+    // keys guard still held the paste back. Nothing reached the agent then.
+    if (error instanceof PasteSubmitError && (error.beforeWrite || error.heldStage === 'writing')) pasteStarted = false;
     if (signal.aborted) {
-      // The paste engine says when it stopped before writing a byte (held
-      // behind a tool call, say): then nothing of the message reached the agent.
-      if (error instanceof PasteSubmitError && error.beforeWrite) pasteStarted = false;
       report('cancelled', SUPERSEDED_REASON);
       return;
     }

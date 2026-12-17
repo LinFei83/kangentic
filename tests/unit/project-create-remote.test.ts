@@ -61,6 +61,7 @@ vi.mock('../../src/main/ipc/helpers/project-entry-search', () => ({
   searchProjectEntries: vi.fn(async () => ({ entries: [], truncated: false })),
 }));
 vi.mock('../../src/main/analytics/analytics', () => ({ trackEvent: vi.fn() }));
+vi.mock('../../src/main/artifacts/first-design-agent', () => ({ chooseFirstDesignAgent: vi.fn(async () => {}) }));
 vi.mock('../../src/main/shutdown-state', () => ({ isShuttingDown: vi.fn(() => false) }));
 vi.mock('../../src/main/git/original-fs', () => ({
   default: {
@@ -76,6 +77,7 @@ vi.mock('../../src/main/git/original-fs', () => ({
 }));
 
 import { registerProjectHandlers } from '../../src/main/ipc/handlers/projects';
+import { chooseFirstDesignAgent } from '../../src/main/artifacts/first-design-agent';
 import { IPC } from '../../src/shared/ipc-channels';
 
 const SHELL_FOLDER = '/mock/shells/remote-app';
@@ -118,12 +120,19 @@ describe('PROJECT_CREATE with a remote', () => {
     const requested = { name: 'App', path: '/home/dev/app', remote };
     const prepared = { name: 'App', path: SHELL_FOLDER, remote };
     const prepareRemoteProject = vi.fn(async (_input: unknown) => prepared);
-    const context = makeContext({ admin: { prepareRemoteProject } });
+    const probeAgent = vi.fn(async (_hostId: string, cliName: string) => ({ status: cliName === 'there' ? 'found' : 'unknown' }));
+    const context = makeContext({ admin: { prepareRemoteProject }, probeAgent });
 
     await invokeProjectCreate(context, requested);
 
     expect(prepareRemoteProject).toHaveBeenCalledTimes(1);
     expect(prepareRemoteProject.mock.calls[0][0]).toBe(requested);
+    // A new install whose first project is on a host gets a Design agent that host has.
+    expect(chooseFirstDesignAgent).toHaveBeenCalledWith(context, expect.any(Function));
+    const installedOnHost = vi.mocked(chooseFirstDesignAgent).mock.calls[0][1];
+    expect(await installedOnHost?.('there')).toBe(true);
+    expect(await installedOnHost?.('unreachable')).toBe(false);
+    expect(probeAgent).toHaveBeenCalledWith('host-1', 'there');
     expect(context.projectRepo.create).toHaveBeenCalledTimes(1);
     expect(context.projectRepo.create.mock.calls[0][0]).toMatchObject({ path: SHELL_FOLDER, remote });
     expect(context.projectRepo.create.mock.calls[0][0]).not.toMatchObject({ path: '/home/dev/app' });
@@ -145,5 +154,7 @@ describe('PROJECT_CREATE with a remote', () => {
 
     expect(prepareRemoteProject).not.toHaveBeenCalled();
     expect(context.projectRepo.create.mock.calls[0][0]).toMatchObject({ path: '/mock/projects/local' });
+    // A new install whose first project is made in New Project gets a Design agent this computer has.
+    expect(chooseFirstDesignAgent).toHaveBeenCalledWith(context);
   });
 });

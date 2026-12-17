@@ -28,12 +28,13 @@ import { Tooltip } from '../../components/Tooltip';
 import { TaskWorkflowPanel } from '../../components/workflows/TaskWorkflowPanel';
 import { ArtifactsView } from '../../components/artifacts/view/ArtifactsView';
 import { ArtifactsHeaderButton } from '../../components/dialogs/task-detail/ArtifactsHeaderButton';
+import { openTaskPopOut } from '../../components/dialogs/task-detail/open-task-pop-out';
+import { PopOutButton } from '../../pop-out/PopOutButton';
 import { scheduleWindowTerminalResize } from '../terminal/resize-coalescer';
 import { runTerminalLayoutChange, terminalLayoutScopeOf } from '../../utils/terminal-layout-transition';
 import { useSessionStore } from '../../stores/session-store';
 import { selectShellPaneOpen } from '../../stores/session-store/shell-pane-slice';
 import { usePopOutStore } from '../../stores/pop-out-store';
-import { usePopOut } from '../../pop-out/usePopOut';
 import { popOutInstanceKey } from '../../../shared/pop-out/pop-out';
 import type { TerminalLinkBrowser } from '../../utils/terminal-links/link-targets';
 import { registerTaskLinkBrowser } from '../../utils/task-link-browser';
@@ -64,7 +65,8 @@ import {
   adjacentSwimlane,
 } from '../../components/dialogs/task-detail';
 import type { ColumnStepDirection } from '../../components/dialogs/task-detail';
-import { useLayerStore } from '../context';
+import { useLayerStore, useWindowManager } from '../context';
+import { OS_DRAWS_WINDOW_CONTROLS, OS_TITLE_BAR_CLASS, PopOutWindowControls } from '../../pop-out/PopOutWindowControls';
 import { opensOnEditForm, taskDetailSurfaceFor, useTaskDisplayKind } from '../../utils/task-progress';
 import { isAnyOverlayOpen } from '../../utils/overlay-gate';
 import { registerWindowCloser, unregisterWindowCloser } from '../store/window-close-registry';
@@ -189,6 +191,8 @@ export function TaskDetailWindow({
   const updateConfig = useConfigStore((s) => s.updateConfig);
 
   const layerStore = useLayerStore();
+  // This window is the whole OS window (the task popped out), so its title bar, its maximize and its close are that window's.
+  const ownsOsWindow = useWindowManager().layer.ownsOsWindow === true;
   const toggleMaximizeWindow = layerStore((s) => s.toggleMaximizeWindow);
   const dockWindow = layerStore((s) => s.dockWindow);
   const maximizeWindow = layerStore((s) => s.maximizeWindow);
@@ -284,7 +288,8 @@ export function TaskDetailWindow({
   // edit), and opening it never moves the split row's children.
   const [workflowPanelOpen, setWorkflowPanelOpen] = useState(false);
   const canShowWorkflow = !!task.workflow_id;
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // What the unsaved-edits prompt is asking about, and so what its Save and Discard go on to do.
+  const [confirmDiscard, setConfirmDiscard] = useState<'close' | 'pop-out' | null>(null);
   const changesOpen = useSessionStore((s) => s.changesOpenTasks.has(task.id));
   const toggleChangesOpen = useSessionStore((s) => s.toggleChangesOpen);
   const browserOpen = useSessionStore((s) => s.browserOpenTasks.has(task.id));
@@ -325,15 +330,12 @@ export function TaskDetailWindow({
   // The Artifacts view covers the body, or the edit form: a To Do task opens on
   // its form, and its artifacts are a click away there too.
   // With no project the view cannot render, so the body is not made inert under nothing.
-  // In a window of its own the view is not also mounted here (pop-out-surface-registry.md).
-  // The open flag survives, so the view comes back here when that window closes.
-  const artifactsPopOut = usePopOut('artifacts', { taskId: task.id, projectId: artifactsProjectId ?? '' });
   // The form, or a To Do task's body once it leaves the form, stays in front of a
   // view whose flag is set until the user's own navigation shows the view. So the
   // view shows when its flag is set and nothing covers it: no form in front, and
   // outside To Do no edit either.
   const formCoversArtifacts = formOverArtifacts && (isEditing || isInTodo);
-  const artifactsShown = artifactsOpen && !formCoversArtifacts && artifactsProjectId !== null && !artifactsPopOut.isOpen;
+  const artifactsShown = artifactsOpen && !formCoversArtifacts && artifactsProjectId !== null;
   const handleCloseBrowser = useCallback(() => {
     void closeBrowserForTask(task.id, browserProjectId);
   }, [task.id, browserProjectId]);
@@ -576,29 +578,40 @@ export function TaskDetailWindow({
   const closeWithGuard = useCallback(() => {
     if (confirmDiscard) return;
     if (isEditing && isEditDirty) {
-      setConfirmDiscard(true);
+      setConfirmDiscard('close');
       return;
     }
     requestCloseFrozen();
   }, [confirmDiscard, isEditing, isEditDirty, requestCloseFrozen]);
+  // Open in new window. The new window claims the task and main closes this one without asking,
+  // so unsaved edits are asked about first, as for a close.
+  const popOutTask = (savedTitle = task.title) => {
+    if (artifactsProjectId !== null) void openTaskPopOut({ ...task, title: savedTitle }, artifactsProjectId, artifactsShown);
+  };
+  const popOutWithGuard = () => {
+    if (confirmDiscard) return;
+    if (isEditing && isEditDirty) setConfirmDiscard('pop-out');
+    else popOutTask();
+  };
   // Named rather than inline in the confirm's JSX: an inline arrow that calls
   // the same setter `closeWithGuard` calls makes the compiler rules read the
   // setter as a reactive dependency of `closeWithGuard` and reject its memo.
-  const cancelDiscard = useCallback(() => setConfirmDiscard(false), []);
-  const confirmDiscardAndClose = useCallback(() => {
-    setConfirmDiscard(false);
-    requestCloseFrozen();
-  }, [requestCloseFrozen]);
+  const cancelDiscard = useCallback(() => setConfirmDiscard(null), []);
+  const confirmDiscardAndLeave = () => {
+    setConfirmDiscard(null);
+    if (confirmDiscard === 'pop-out') popOutTask();
+    else requestCloseFrozen();
+  };
   // The unsaved-edits prompt's Save. The user asked to close, so it closes even
   // when a running session would keep the window open after a plain Save. A
-  // failed save leaves the form open with the edits intact. While an earlier
-  // save is in flight the prompt stays up, because executeSave would drop this
-  // one and the close with it. Once that save lands, Save works again.
-  const saveAndClose = useCallback(() => {
+  // failed save leaves the form open with the edits intact, and opens no window.
+  // While an earlier save is in flight the prompt stays up, because executeSave
+  // would drop this one and the close with it. Once that save lands, Save works again.
+  const saveAndLeave = () => {
     if (actions.saving) return;
-    setConfirmDiscard(false);
-    void handleSave({ closeAfterSave: true });
-  }, [actions.saving, handleSave]);
+    setConfirmDiscard(null);
+    void handleSave(confirmDiscard === 'pop-out' ? { afterSave: () => popOutTask(title) } : { closeAfterSave: true });
+  };
   // The Save button is disabled on a branch-name error or a description over the
   // limit, so neither Ctrl+S nor the prompt may save then.
   const descriptionOverage = taskDescriptionOverage(description, task.description);
@@ -612,8 +625,11 @@ export function TaskDetailWindow({
   }, [windowId]);
 
   const handleToggleMaximized = useCallback(
-    () => changeLayout(() => toggleMaximizeWindow(windowId)),
-    [changeLayout, toggleMaximizeWindow, windowId],
+    () => {
+      if (ownsOsWindow) window.electronAPI.window.maximize();
+      else changeLayout(() => toggleMaximizeWindow(windowId));
+    },
+    [changeLayout, ownsOsWindow, toggleMaximizeWindow, windowId],
   );
   const handleUndock = useCallback(() => untileWindow(windowId), [untileWindow, windowId]);
   // Pop the window back to floating from whatever docked state it is in
@@ -722,12 +738,6 @@ export function TaskDetailWindow({
   // split, so opening it puts every other view away. A showing Browser pane is
   // HELD through the toggle, never discarded, so its page and any drive survive.
   const handleToggleArtifacts = useCallback(() => changeLayout(() => {
-    // Detached, the button brings that window forward rather than opening a second view.
-    if (artifactsPopOut.isOpen) {
-      // arrival-focus-ok: the user's click on the Artifacts button raises its own pop-out window
-      artifactsPopOut.focus();
-      return;
-    }
     // Open, but under the form: the button shows it.
     if (formCoversArtifacts) {
       setFormOverArtifacts(false);
@@ -741,7 +751,7 @@ export function TaskDetailWindow({
       setWorkflowPanelOpen(false);
     }
     toggleArtifactsOpen(task.id);
-  }), [formCoversArtifacts, artifactsPopOut, changeLayout, artifactsOpen, browserOpen, changesOpen, descriptionPeekOpen, shellOpen, toggleBrowserOpen, toggleChangesOpen, setShellOpen, toggleArtifactsOpen, setWorkflowPanelOpen, task.id]);
+  }), [formCoversArtifacts, changeLayout, artifactsOpen, browserOpen, changesOpen, descriptionPeekOpen, shellOpen, toggleBrowserOpen, toggleChangesOpen, setShellOpen, toggleArtifactsOpen, setWorkflowPanelOpen, task.id]);
 
   // It also opens by itself, on an agent's first save outside To Do, so the views this window alone holds go here.
   const [artifactsWereOpen, setArtifactsWereOpen] = useState(artifactsOpen);
@@ -991,10 +1001,11 @@ export function TaskDetailWindow({
   const columnStepAllowed = (event: KeyboardEvent | PointerEvent) => !isTextFieldTarget(event.target);
   useKeybinding('taskDetail.moveColumnLeft', (event) => void stepColumn(event, 'left'), { capture: true, enabled: columnStepEnabled, when: columnStepAllowed });
   useKeybinding('taskDetail.moveColumnRight', (event) => void stepColumn(event, 'right'), { capture: true, enabled: columnStepEnabled, when: columnStepAllowed });
-  useKeybinding('window.snapLeft', () => handleSnapDirection('left'), { capture: true, enabled: windowOwnsKeys });
-  useKeybinding('window.snapRight', () => handleSnapDirection('right'), { capture: true, enabled: windowOwnsKeys });
-  useKeybinding('window.snapUp', () => handleSnapDirection('up'), { capture: true, enabled: windowOwnsKeys });
-  useKeybinding('window.snapDown', () => handleSnapDirection('down'), { capture: true, enabled: windowOwnsKeys });
+  const snapEnabled = windowOwnsKeys && !ownsOsWindow;
+  useKeybinding('window.snapLeft', () => handleSnapDirection('left'), { capture: true, enabled: snapEnabled });
+  useKeybinding('window.snapRight', () => handleSnapDirection('right'), { capture: true, enabled: snapEnabled });
+  useKeybinding('window.snapUp', () => handleSnapDirection('up'), { capture: true, enabled: snapEnabled });
+  useKeybinding('window.snapDown', () => handleSnapDirection('down'), { capture: true, enabled: snapEnabled });
 
   // Escape closes the focused window through the discard guard. Structural
   // dialog Escape (keybindings-registry exception, like BaseDialog): a
@@ -1002,7 +1013,8 @@ export function TaskDetailWindow({
   // PTY, consumes Escape itself (reaching the agent's TUI) and this never sees
   // it; with the pointer elsewhere Escape bubbles here and closes.
   useEffect(() => {
-    if (!isFocused || shortcutsSuppressed) return;
+    // An OS window has one Escape handler, its frame's (PopOutWindowFrame), which closes through this same guard.
+    if (!isFocused || shortcutsSuppressed || ownsOsWindow) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       // A dialog over this window takes the key alone.
@@ -1014,7 +1026,7 @@ export function TaskDetailWindow({
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isFocused, shortcutsSuppressed, closeWithGuard, artifactsShown]);
+  }, [isFocused, shortcutsSuppressed, ownsOsWindow, closeWithGuard, artifactsShown]);
 
   // Expose this window's guarded close to the central click-outside dismiss hook
   // (`useClickOutsideToClose`), so a board-background click routes through the
@@ -1052,16 +1064,26 @@ export function TaskDetailWindow({
     // Only the primary button starts a window drag. Non-primary buttons (e.g. the
     // middle-click close, bound via `panel.closeViaHeaderClick`) are handled by
     // their keybinding's capture-phase listener, not here.
-    if (event.button !== 0 || isInteractiveTarget(event)) return;
+    if (ownsOsWindow || event.button !== 0 || isInteractiveTarget(event)) return;
     titleBarPointerDown(event);
-  }, [titleBarPointerDown]);
+  }, [ownsOsWindow, titleBarPointerDown]);
 
   const onTitleBarDoubleClick = useCallback((event: React.MouseEvent) => {
-    if (isInteractiveTarget(event)) return;
+    if (ownsOsWindow || isInteractiveTarget(event)) return;
     handleToggleMaximized();
-  }, [handleToggleMaximized]);
+  }, [ownsOsWindow, handleToggleMaximized]);
 
   // Title bar (view header, or the edit-mode bar)
+
+  // One button for both bars. A task in a window of its own has nothing left to pop out.
+  const popOutButton = ownsOsWindow || artifactsProjectId === null ? null : (
+    <PopOutButton
+      kind="task-detail"
+      params={{ taskId: task.id, projectId: artifactsProjectId, taskDisplayId: task.display_id, taskTitle: task.title }}
+      subtle
+      onOpen={popOutWithGuard}
+    />
+  );
 
   const viewTitleBar = (
     <TaskDetailHeader
@@ -1111,6 +1133,8 @@ export function TaskDetailWindow({
       isMaximized={isMaximized}
       onToggleMaximized={handleToggleMaximized}
       onUndock={isTiled ? handleUndock : undefined}
+      popOutButton={popOutButton}
+      ownsOsWindow={ownsOsWindow}
     />
   );
 
@@ -1150,23 +1174,28 @@ export function TaskDetailWindow({
           testId="workflow-toggle"
         />
       )}
-      <div className="w-px h-5 bg-surface-hover flex-shrink-0" data-testid="edit-titlebar-divider" />
-      <MaximizeToggleButton
-        isMaximized={isMaximized}
-        onToggle={handleToggleMaximized}
-        testId="task-detail-maximize"
-      />
-      <Tooltip label={t`Close window`} keys="panel.close">
-        <button
-          type="button"
-          onClick={closeWithGuard}
-          data-testid="task-detail-close"
-          aria-label={t`Close window`}
-          className="p-1.5 text-fg-faint hover:text-fg-tertiary hover:bg-surface-hover rounded transition-colors flex-shrink-0"
-        >
-          <X size={16} />
-        </button>
-      </Tooltip>
+      {!(ownsOsWindow && OS_DRAWS_WINDOW_CONTROLS) && <div className="w-px h-5 bg-surface-hover flex-shrink-0" data-testid="edit-titlebar-divider" />}
+      {ownsOsWindow ? <PopOutWindowControls onClose={closeWithGuard} /> : (
+        <>
+          {popOutButton}
+          <MaximizeToggleButton
+            isMaximized={isMaximized}
+            onToggle={handleToggleMaximized}
+            testId="task-detail-maximize"
+          />
+          <Tooltip label={t`Close window`} keys="panel.close">
+            <button
+              type="button"
+              onClick={closeWithGuard}
+              data-testid="task-detail-close"
+              aria-label={t`Close window`}
+              className="p-1.5 text-fg-faint hover:text-fg-tertiary hover:bg-surface-hover rounded transition-colors flex-shrink-0"
+            >
+              <X size={16} />
+            </button>
+          </Tooltip>
+        </>
+      )}
     </div>
   );
 
@@ -1175,7 +1204,7 @@ export function TaskDetailWindow({
       <div className="flex h-full w-full flex-col overflow-hidden" data-testid="task-detail-dialog" data-detail-task-id={task.id}>
         <div
           ref={titleBarRef}
-          className="border-b border-edge flex-shrink-0 select-none"
+          className={`border-b border-edge flex-shrink-0 select-none ${ownsOsWindow ? OS_TITLE_BAR_CLASS : ''}`}
           data-testid="task-detail-titlebar"
           onPointerDown={onTitleBarPointerDown}
           onDoubleClick={onTitleBarDoubleClick}
@@ -1320,7 +1349,6 @@ export function TaskDetailWindow({
               projectId={artifactsProjectId}
               showing={!dormant}
               ownsKeys={windowOwnsKeys}
-              layout="full"
             />
           )}
         </div>
@@ -1362,19 +1390,19 @@ export function TaskDetailWindow({
         />
       )}
 
-      {/* Unsaved-edits confirm. When the form can save it offers Save (save,
-          then close) beside Discard, the way an editor asks before closing a
-          file with unsaved changes. With a branch-name error it cannot save,
-          so it offers Discard alone. */}
+      {/* Unsaved-edits confirm, for a close and for Open in new window. When the
+          form can save it offers Save (save, then go on) beside Discard, the
+          way an editor asks before closing a file with unsaved changes. With a
+          branch-name error it cannot save, so it offers Discard alone. */}
       {confirmDiscard && (canSaveEdits ? (
         <ConfirmDialog
-          title={t`Save changes before closing?`}
+          title={confirmDiscard === 'pop-out' ? t`Save changes first?` : t`Save changes before closing?`}
           confirmLabel={t`Save`}
           cancelLabel={t`Keep editing`}
           message={t`Your edits to this task are not saved.`}
-          secondaryAction={{ label: t`Discard`, onClick: confirmDiscardAndClose, testId: 'task-detail-unsaved-discard' }}
+          secondaryAction={{ label: t`Discard`, onClick: confirmDiscardAndLeave, testId: 'task-detail-unsaved-discard' }}
           testId="task-detail-unsaved-confirm"
-          onConfirm={saveAndClose}
+          onConfirm={saveAndLeave}
           onCancel={cancelDiscard}
         />
       ) : (
@@ -1383,9 +1411,11 @@ export function TaskDetailWindow({
           variant="warning"
           confirmLabel={t`Discard`}
           cancelLabel={t`Keep editing`}
-          message={t`Closing now will discard your unsaved edits to this task.`}
+          message={confirmDiscard === 'pop-out'
+            ? t`A new window opens without your unsaved edits to this task.`
+            : t`Closing now will discard your unsaved edits to this task.`}
           testId="task-detail-unsaved-confirm"
-          onConfirm={confirmDiscardAndClose}
+          onConfirm={confirmDiscardAndLeave}
           onCancel={cancelDiscard}
         />
       ))}

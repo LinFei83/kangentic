@@ -144,9 +144,10 @@ function isScreenshotTimeout(error: unknown): error is ScreenshotTimeoutShape {
 /**
  * A capture the computer stopped, so it is counted and never sent to Sentry
  * (decision 44 says what was measured). The agent still gets the error's own
- * answer. `cpu_limited` names its cause there. `not_scheduled` is a timeout
- * the OS did not run the work for. Either the capture was an armed hold or a
- * lane, with the app in the background and main's activity held
+ * answer. `cpu_limited`, a visible host or a lane, names its cause there, and
+ * wins when both shapes fit. `not_scheduled` is a timeout the OS did not run
+ * the work for. Either the capture was an armed hold or a lane, with the app in
+ * the background and main's activity held
  * (`neededFrameWhileMacOsTreatedAppAsBackground`), or the pty host's own watchdog
  * says the OS did not run it, which is known only once the host runs again,
  * after the agent has its answer.
@@ -160,7 +161,7 @@ type UnavailableCaptureShape = 'cpu_limited' | 'not_scheduled';
 
 function unavailableCaptureShape(error: unknown, surface: CaptureSurfaceTag): UnavailableCaptureShape | null {
   if (!isScreenshotTimeout(error)) return null;
-  if (isCpuLimitedTimeout(error.hostState, error.cpuSpeedLimit)) return 'cpu_limited';
+  if (isCpuLimitedTimeout(error)) return 'cpu_limited';
   if (neededFrameWhileMacOsTreatedAppAsBackground(error, surface)) return 'not_scheduled';
   return null;
 }
@@ -229,10 +230,11 @@ function reportDriverError(
   failureTags: Record<string, string>,
   hostGap?: HostSchedulingGap,
 ): void {
+  const detailTags = { ...captureRefusalDetailTags(error), ...(hostGap ? { host_gap: hostGap } : {}) };
   browserDriverReporter.report(error, {
     tags: { capability, kind: 'driver-error', ...failureTags },
     // Sent, and kept out of the latch key, so it spends none of the chokepoint's keys.
-    ...(hostGap ? { detailTags: { host_gap: hostGap } } : {}),
+    ...(Object.keys(detailTags).length > 0 ? { detailTags } : {}),
     // report-warning: the agent's tool call got the failed capture; nothing on the user's screen changed.
     level: error instanceof Error && CAPTURE_OUTCOME_NAMES.has(error.name) ? 'warning' : 'error',
   });
@@ -294,12 +296,15 @@ export function resetUnavailableCaptureCountForTests(): void {
   countedUnavailableCaptures.clear();
 }
 
-type CaptureRefusalShape = { name: 'CaptureExceedsSurface' } & CaptureRefusalDiagnostics;
+/** The fields the latch key reads. The other two are sent beside it (`captureRefusalDetailTags`). */
+type CaptureRefusalShape = { name: 'CaptureExceedsSurface' } & Omit<CaptureRefusalDiagnostics, 'overshoot' | 'replan'>;
 
 const EMULATED_TAG: Record<CaptureEmulation, string> = { on: 'yes', off: 'no', unknown: 'unknown' };
 /** Every value a refusal's `target` and `widgetSource` may hold. Keyed records, so a new value fails typecheck until it is listed. */
 const REFUSAL_TARGETS: Record<CaptureRefusalDiagnostics['target'], true> = { viewport: true, full_page: true, element: true };
 const REFUSAL_WIDGET_SOURCES: Record<CaptureRefusalDiagnostics['widgetSource'], true> = { reported: true, fallback: true };
+const REFUSAL_OVERSHOOTS: Record<CaptureRefusalDiagnostics['overshoot'], true> = { '<1.1': true, '1.1-1.6': true, '1.6-3': true, '>3': true };
+const REFUSAL_REPLANS: Record<CaptureRefusalDiagnostics['replan'], true> = { same: true, changed: true, none: true };
 
 /**
  * Read structurally, for the same reason as `isScreenshotTimeout`. Each field is
@@ -313,6 +318,22 @@ function isCaptureRefusal(error: unknown): error is CaptureRefusalShape {
     && typeof fields.clipped === 'boolean'
     && isOwnKey(EMULATED_TAG, fields.emulation)
     && isOwnKey(REFUSAL_WIDGET_SOURCES, fields.widgetSource);
+}
+
+/**
+ * What a refused capture says about this one occurrence (DESKTOP-48): how far
+ * past the pane the refused image was, and what planning it again did. Sent and
+ * kept out of the latch key, so one shape of refusal still reports once per run.
+ * Held to their own words like the fields above, and apart from them, so an
+ * error without these keeps its other tags.
+ */
+function captureRefusalDetailTags(error: unknown): Record<string, string> {
+  if (!isCaptureRefusal(error)) return {};
+  const { overshoot, replan } = error as Partial<Record<keyof CaptureRefusalDiagnostics, unknown>>;
+  return {
+    ...(isOwnKey(REFUSAL_OVERSHOOTS, overshoot) ? { capture_overshoot: overshoot } : {}),
+    ...(isOwnKey(REFUSAL_REPLANS, replan) ? { capture_replan: replan } : {}),
+  };
 }
 
 /**
@@ -337,6 +358,7 @@ function isCaptureRefusal(error: unknown): error is CaptureRefusalShape {
  * that carried a size or whose override could not be ruled out, so `clipped: no`
  * comes with `emulated: no` for one request only: a full page the planner could not
  * plan, which goes out with no clip and which Chromium clips to the whole page.
+ * Two more go out beside these, outside the latch key (`captureRefusalDetailTags`).
  *
  * The reporter latches on its tags, so each distinct combination sends once per run
  * rather than one failure per run. That is the point: `since_wake` in the key is what

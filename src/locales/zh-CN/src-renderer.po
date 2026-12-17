@@ -407,6 +407,11 @@ msgstr "上次刷新拉取请求时，有检查或构建失败"
 msgid "A new update to Kangentic is available"
 msgstr "Kangentic 有新的更新可用"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "A new window opens without your unsaved edits to this task."
+msgstr "新窗口打开时不会包含你对此任务的未保存编辑。"
+
 #: src/renderer/App.tsx
 msgid "A project"
 msgstr "某个项目"
@@ -489,7 +494,7 @@ msgstr "所有项目"
 #: src/renderer/stores/workflow-store.ts
 #, fuzzy
 msgid "Already in Done: {tasks}."
-msgstr "已在 Done 列中：{tasks}。"
+msgstr "已在“已完成”列中：{tasks}。"
 
 #: src/renderer/components/ErrorBoundary.tsx
 msgid "An unexpected error occurred."
@@ -579,7 +584,7 @@ msgctxt "mouse button, drawn as a key chip after Ctrl or Cmd"
 msgid "Click"
 msgstr "单击"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 msgid "Close"
 msgstr "关闭"
 
@@ -883,6 +888,11 @@ msgstr "无法保存布局"
 msgid "Couldn't save the task"
 msgstr "无法保存任务"
 
+#: src/renderer/utils/terminal-file-place.ts
+#, fuzzy
+msgid "Couldn't send the file to the host"
+msgstr "无法将文件发送到主机"
+
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
 msgid "Couldn't send the prompt"
@@ -935,8 +945,9 @@ msgid "Describe the task for the agent..."
 msgstr "为智能体描述任务…"
 
 #: src/renderer/hooks/useProjectRelocation.tsx
+#, fuzzy
 msgid "Design agent"
-msgstr ""
+msgstr "Design 智能体"
 
 #: src/renderer/hooks/useDictation.ts
 msgid "Dictation could not start: {reason}"
@@ -1233,7 +1244,7 @@ msgstr "主进程已更改"
 msgid "Make a first commit so each task gets its own worktree."
 msgstr "请先创建首次提交，让每个任务拥有自己的工作树。"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 msgid "Maximize"
 msgstr "最大化"
 
@@ -1263,7 +1274,7 @@ msgstr "麦克风访问被拒绝。请在系统设置中启用。"
 msgid "Middle Click"
 msgstr "鼠标中键"
 
-#: src/renderer/pop-out/PopOutWindowFrame.tsx
+#: src/renderer/pop-out/PopOutWindowControls.tsx
 msgid "Minimize"
 msgstr "最小化"
 
@@ -1674,6 +1685,11 @@ msgstr "保存"
 msgid "Save changes before closing?"
 msgstr "关闭前保存更改？"
 
+#: src/renderer/window-manager/components/TaskDetailWindow.tsx
+#, fuzzy
+msgid "Save changes first?"
+msgstr "先保存更改？"
+
 #: src/renderer/hooks/useDescriptionMentions.ts
 msgid "Searching files and folders..."
 msgstr "正在搜索文件和文件夹..."
@@ -1774,6 +1790,11 @@ msgstr "已切换账户"
 msgid "Switching account"
 msgstr "正在切换账户"
 
+#: src/renderer/pop-out/useTaskPopOutOwnership.ts
+#, fuzzy
+msgid "Task"
+msgstr "任务"
+
 #: src/renderer/stores/board-store/task-completion-slice.ts
 msgid "Task completed"
 msgstr "任务已完成"
@@ -1831,6 +1852,11 @@ msgstr "智能体仍拒绝此账户。"
 #: src/renderer/App.tsx
 msgid "The automation did not start."
 msgstr "自动化未启动。"
+
+#: src/renderer/i18n/host-status-copy.ts
+#, fuzzy
+msgid "The connection has not come up."
+msgstr "连接尚未建立。"
 
 #: src/renderer/window-manager/components/TaskDetailWindow.tsx
 msgid "The description is too long to start an agent with."
@@ -1925,6 +1951,10 @@ msgstr "以下活动的智能体会话将被停止，并在新位置自动恢复
 msgid "This action cannot be undone."
 msgstr "此操作无法撤销。"
 
+#: src/renderer/i18n/host-status-copy.ts
+msgid "This host is in use by another Kangentic installation ({ownerName})."
+msgstr "这台主机正在被另一份 Kangentic（{ownerName}）使用。"
+
 #: src/renderer/pop-out/roots/PopOutCommandTerminalRoot.tsx
 msgid "This project is no longer in Kangentic."
 msgstr "此项目已不在 Kangentic 中。"
@@ -1933,9 +1963,10 @@ msgstr "此项目已不在 Kangentic 中。"
 msgid "This task is no longer available."
 msgstr "此任务已不可用。"
 
-#: src/renderer/pop-out/roots/PopOutArtifactsRoot.tsx
+#: src/renderer/pop-out/roots/PopOutTaskDetailRoot.tsx
+#, fuzzy
 msgid "This task is no longer on the board"
-msgstr ""
+msgstr "此任务已不在看板上"
 
 #: src/renderer/hooks/usePromptSender.ts
 #, fuzzy
