@@ -1,6 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { RefusalError } from '../../src/shared/error-reporting/refusal';
-import { DESIGN_SEND_REFUSALS, sendAgentParameter, sendDescriptionLead } from '../../src/main/artifacts/design-roles';
+import {
+  DESIGN_SEND_REFUSALS,
+  SEND_FOR_EVALUATION_PARAMETER,
+  sendAgentParameter,
+  sendDescriptionLead,
+  sendTaskIdParameter,
+  type DesignRole,
+} from '../../src/main/artifacts/design-roles';
 import { fakeDesignAgent } from './helpers/design-agent-gateway';
 
 /**
@@ -67,7 +74,7 @@ vi.mock('../../src/main/db/repositories/session-repository', () => ({
   },
 }));
 
-const { registerSteeringTools, heldMessageReply } = await import('../../src/main/agent/mcp-http/steering-tools');
+const { registerSteeringTools, heldMessageReply, resumeTaskReply } = await import('../../src/main/agent/mcp-http/steering-tools');
 type ToolHandler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 interface ToolConfig {
   description?: string;
@@ -349,7 +356,8 @@ describe('kangentic_send_session_message registration', () => {
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toBe(heldMessageReply(42));
     expect(result.content[0].text).toBe(
-      'Held for task #42: no agent is running on it. It goes out when an agent starts or resumes there, and is cleared if the task moves to Done, To Do or Backlog, or is archived or deleted.',
+      'Held for task #42: no agent is running on it. It goes out when an agent starts or resumes there, and is cleared if the task moves to Done, To Do or Backlog, or is archived or deleted. '
+        + 'Opening the task resumes a paused agent without sending it. If the owner wants it delivered now, call kangentic_resume_task for task #42: it resumes the paused agent with this message in its opening message.',
     );
     expect(holdTaskMessage).toHaveBeenCalledWith({
       projectId: 'target-project',
@@ -720,6 +728,250 @@ describe('kangentic_send_session_message registration', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ targetSessionId: 'previous-session' }));
   });
 
+  describe('kangentic_resume_task', () => {
+    function captureResumeTool(overrides: {
+      resumeTask?: ReturnType<typeof vi.fn>;
+      send?: ReturnType<typeof vi.fn>;
+      callerSessionId?: string;
+      callerTaskId?: string;
+      holdSlotFree?: boolean;
+      designCaller?: boolean;
+      withoutResumeTask?: boolean;
+    } = {}) {
+      const { resolver } = makeResolver();
+      const holdTaskMessage = makeHolder();
+      const coordinator = makeCoordinator(overrides.send, overrides.holdSlotFree ?? true);
+      const baseSessions = makeSessions({ live: undefined, taskId: overrides.callerTaskId ?? 'task-uuid-caller' });
+      const resumeTask = overrides.resumeTask ?? vi.fn(async (input: { holdMessage?: () => unknown }) => {
+        input.holdMessage?.();
+        return { kind: 'resumed', displayId: 42, held: input.holdMessage !== undefined };
+      });
+      const { handlers, annotationsByName } = captureTool(
+        {
+          coordinator,
+          sessions: overrides.designCaller
+            ? { ...baseSessions, getDesignAgentFor: vi.fn(() => 'task-uuid-target') }
+            : baseSessions,
+          holdTaskMessage,
+          resumeTask: overrides.withoutResumeTask ? undefined : resumeTask,
+          callerSessionId: overrides.callerSessionId ?? 'caller-session',
+        } as Parameters<typeof registerSteeringTools>[2],
+        resolver,
+      );
+      const resumeHandler = handlers.get('kangentic_resume_task');
+      if (!resumeHandler) throw new Error('registerSteeringTools did not register kangentic_resume_task');
+      return { resumeHandler, resumeTask, holdTaskMessage, coordinator, annotations: annotationsByName.get('kangentic_resume_task') };
+    }
+
+    it('is annotated mutating: it starts a paid agent', () => {
+      expect(captureResumeTool().annotations).toMatchObject({ readOnlyHint: false });
+    });
+
+    it('holds the message with the caller\'s provenance and the hold rate limit, then reports the resume', async () => {
+      const { resumeHandler, resumeTask, holdTaskMessage } = captureResumeTool();
+
+      const result = await resumeHandler({ taskId: '42', message: 'Pick the cheaper cache and finish the plan.' });
+
+      expect(result.isError).toBeUndefined();
+      expect(resumeTask).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'target-project', taskId: 'task-uuid-target', callerSessionId: 'caller-session' }));
+      expect(holdTaskMessage).toHaveBeenCalledWith({
+        projectId: 'target-project',
+        taskId: 'task-uuid-target',
+        message: 'Pick the cheaper cache and finish the plan.',
+        callerSessionId: 'caller-session',
+        callerTaskId: 'task-uuid-caller',
+        callerProjectId: 'caller-project',
+        admit: expect.any(Function),
+      });
+      expect(result.content[0].text).toContain('Resumed task #42\'s agent. Your message, and any other held for the task, is in its opening message.');
+    });
+
+    it('holds nothing when the call carries no message', async () => {
+      const { resumeHandler, resumeTask, holdTaskMessage } = captureResumeTool();
+
+      await resumeHandler({ taskId: '42' });
+
+      expect((resumeTask.mock.calls[0][0] as Record<string, unknown>).holdMessage).toBeUndefined();
+      expect(holdTaskMessage).not.toHaveBeenCalled();
+    });
+
+    it('delivers to an agent that is already running, as the send does', async () => {
+      const send = vi.fn(() => Promise.resolve({ status: 'delivered', sessionId: 'target-session', targetActivity: 'idle', hopDepth: 1 }));
+      const resumeTask = vi.fn(async () => ({ kind: 'live', displayId: 42, sessionId: 'target-session' }));
+      const { resumeHandler, holdTaskMessage } = captureResumeTool({ resumeTask, send });
+
+      const result = await resumeHandler({ taskId: '42', message: 'Rebase onto main.' });
+
+      expect(result.isError).toBeUndefined();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ targetSessionId: 'target-session', message: 'Rebase onto main.', deliverWhen: 'now' }));
+      expect(holdTaskMessage).not.toHaveBeenCalled();
+    });
+
+    it('answers a refusal as an error that says nothing was held', async () => {
+      const resumeTask = vi.fn(async () => ({ kind: 'refused', displayId: 42, refusal: { reason: 'not_owner' } }));
+      const { resumeHandler } = captureResumeTool({ resumeTask });
+
+      const result = await resumeHandler({ taskId: '42', message: 'Wake up.' });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('only the owner resumes a paused task');
+      expect(result.content[0].text).toContain('Nothing was held');
+    });
+
+    it('refuses a session resuming its own task before asking main', async () => {
+      const { resumeHandler, resumeTask } = captureResumeTool({ callerTaskId: 'task-uuid-target' });
+
+      const result = await resumeHandler({ taskId: '42', message: 'hello' });
+
+      expect(result.isError).toBe(true);
+      expect(resumeTask).not.toHaveBeenCalled();
+    });
+
+    type ResumeOutcome = Parameters<typeof resumeTaskReply>[0];
+    const COLUMN_REASONS = ['todo', 'done', 'archived'] as const;
+
+    describe('resumeTaskReply', () => {
+      const heldKinds = ['queued', 'in_flight', 'superseded', 'failed'] as const;
+      const heldOutcome = (kind: typeof heldKinds[number], held: boolean): ResumeOutcome => (
+        kind === 'failed'
+          ? { kind, displayId: 7, held, error: 'spawn exploded' }
+          : { kind, displayId: 7, held }
+      );
+
+      it.each(heldKinds.flatMap((kind) => [[kind, true], [kind, false]] as const))(
+        'names the task, and says the message is held only when it was: %s held=%s',
+        (kind, held) => {
+          const text = resumeTaskReply(heldOutcome(kind, held));
+
+          expect(text).toContain('#7');
+          expect(text.includes('Your message')).toBe(held);
+          if (kind === 'failed') expect(text).toContain('spawn exploded');
+        },
+      );
+
+      it.each([true, false])('names the task for a resumed agent, held=%s', (held) => {
+        const text = resumeTaskReply({ kind: 'resumed', displayId: 7, held });
+
+        expect(text).toContain('#7');
+        expect(text.includes('Your message')).toBe(held);
+      });
+
+      const refusals: Array<[string, ResumeOutcome]> = [
+        ['not_owner', { kind: 'refused', displayId: 7, refusal: { reason: 'not_owner' } }],
+        ...COLUMN_REASONS.map((column): [string, ResumeOutcome] => [`column ${column}`, { kind: 'refused', displayId: 7, refusal: { reason: 'column', column } }]),
+        ['not_paused', { kind: 'refused', displayId: 7, refusal: { reason: 'not_paused' } }],
+        ['workflow_paused', { kind: 'refused', displayId: 7, refusal: { reason: 'workflow_paused' } }],
+        ['workflow_recovery', { kind: 'refused', displayId: 7, refusal: { reason: 'workflow_recovery' } }],
+      ];
+
+      it.each(refusals)('a %s refusal names the task and says nothing was held', (_label, outcome) => {
+        const text = resumeTaskReply(outcome);
+
+        expect(text).toContain('#7');
+        expect(text).toContain('Nothing was held');
+      });
+
+      it('returns a hold refusal\'s own error verbatim', () => {
+        const text = resumeTaskReply({ kind: 'refused', displayId: 7, refusal: { reason: 'hold_refused', error: 'Rate limit: slow down.' } });
+
+        expect(text).toBe('Rate limit: slow down.');
+      });
+    });
+
+    it.each([
+      ['refused', { kind: 'refused', displayId: 42, refusal: { reason: 'not_paused' } }, true],
+      ['failed', { kind: 'failed', displayId: 42, held: false, error: 'boom' }, true],
+      ['resumed', { kind: 'resumed', displayId: 42, held: false }, false],
+      ['queued', { kind: 'queued', displayId: 42, held: false }, false],
+      ['in_flight', { kind: 'in_flight', displayId: 42, held: false }, false],
+      ['superseded', { kind: 'superseded', displayId: 42, held: false }, false],
+    ])('a %s outcome is an error result: %s', async (_kind, outcome, isError) => {
+      const { resumeHandler } = captureResumeTool({ resumeTask: vi.fn(async () => outcome) });
+
+      const result = await resumeHandler({ taskId: '42' });
+
+      expect(result.isError === true).toBe(isError);
+    });
+
+    it('refuses a Design agent caller without asking main', async () => {
+      const { resumeHandler, resumeTask } = captureResumeTool({ designCaller: true });
+
+      const result = await resumeHandler({ taskId: '42', message: 'hello' });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Design agent');
+      expect(resumeTask).not.toHaveBeenCalled();
+    });
+
+    it('answers an error while Kangentic is still starting and resumeTask is absent', async () => {
+      const { resumeHandler } = captureResumeTool({ withoutResumeTask: true });
+
+      const result = await resumeHandler({ taskId: '42' });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('still starting');
+    });
+
+    it('answers an error for an unknown task without asking main', async () => {
+      const { resumeHandler, resumeTask } = captureResumeTool();
+
+      const result = await resumeHandler({ taskId: '999', message: 'hello' });
+
+      expect(result.isError).toBe(true);
+      expect(resumeTask).not.toHaveBeenCalled();
+    });
+
+    it('says there is nothing to resume for a live agent when the call carries no message', async () => {
+      const send = vi.fn();
+      const resumeTask = vi.fn(async () => ({ kind: 'live', displayId: 42, sessionId: 'target-session' }));
+      const { resumeHandler } = captureResumeTool({ resumeTask, send });
+
+      const result = await resumeHandler({ taskId: '42' });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0].text).toContain('Nothing to resume');
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('refuses to deliver to a live session of a different project', async () => {
+      const send = vi.fn();
+      const resumeTask = vi.fn(async () => ({ kind: 'live', displayId: 42, sessionId: 'foreign-session' }));
+      const { resumeHandler } = captureResumeTool({ resumeTask, send });
+
+      const result = await resumeHandler({ taskId: '42', message: 'hello' });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('belongs to a different project');
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    describe('the hold rate limit', () => {
+      async function admitFor(holdSlotFree: boolean): Promise<string | null> {
+        let holdMessage: (() => unknown) | undefined;
+        const resumeTask = vi.fn(async (input: { holdMessage?: () => unknown }) => {
+          holdMessage = input.holdMessage;
+          return { kind: 'resumed', displayId: 42, held: true };
+        });
+        const { resumeHandler, holdTaskMessage, coordinator } = captureResumeTool({ resumeTask, holdSlotFree });
+        await resumeHandler({ taskId: '42', message: 'hello' });
+
+        holdMessage?.();
+
+        expect(coordinator.reserveHoldSlot).toHaveBeenCalledWith('task-uuid-target');
+        const holdInput = holdTaskMessage.mock.calls.at(-1)?.[0] as { admit: () => string | null };
+        return holdInput.admit();
+      }
+
+      it('refuses the hold with the task number when the window is full', async () => {
+        expect(await admitFor(false)).toMatch(/^Rate limit: task #42 /);
+      });
+
+      it('admits the hold when a slot is free', async () => {
+        expect(await admitFor(true)).toBeNull();
+      });
+    });
+  });
+
   describe('kangentic_get_session_messages_sent', () => {
     function captureReadTool() {
       const { handlers, annotationsByName } = captureTool(
@@ -853,12 +1105,17 @@ describe('kangentic_send_session_message registration', () => {
       return { ...makeCoordinator(send, holdSlotFree), send };
     }
 
+    /** The caller is task #42's own agent, the one sender a Design agent takes briefs from (#1501). */
+    function ownTaskAgent() {
+      return { sessions: makeSessions({ taskId: 'task-uuid-target', projectId: 'target-project' }), callerSessionId: 'caller-session' };
+    }
+
     it('pastes into a running Design agent, guide and all, and records the sender\'s own words against the task', async () => {
       const { resolver } = makeResolver();
       const coordinator = landingCoordinator();
       const design = fakeDesignAgent({ up: true });
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: design.gateway, callerSessionId: 'caller-session' },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
         resolver,
       );
 
@@ -882,8 +1139,8 @@ describe('kangentic_send_session_message registration', () => {
           status: 'delivered',
           error: null,
           caller_session_id: 'caller-session',
-          caller_task_id: 'task-uuid-caller',
-          caller_project_id: 'caller-project',
+          caller_task_id: 'task-uuid-target',
+          caller_project_id: 'target-project',
         },
       }]);
       // Nothing is held for the task's next agent, which must never read a design brief.
@@ -993,7 +1250,7 @@ describe('kangentic_send_session_message registration', () => {
       const coordinator = makeCoordinator(send);
       const design = fakeDesignAgent({ up: false });
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
         resolver,
       );
 
@@ -1016,7 +1273,7 @@ describe('kangentic_send_session_message registration', () => {
       const coordinator = makeCoordinator();
       const design = fakeDesignAgent({ up: false, startFails: new RefusalError('The Design agent is waiting for an answer in its terminal.') });
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
         resolver,
       );
 
@@ -1038,7 +1295,7 @@ describe('kangentic_send_session_message registration', () => {
       const refusedByGuard = landingCoordinator({ error: 'Refused: the target is waiting on a permission prompt.' });
       const design = fakeDesignAgent({ up: true });
       const { handler } = captureTool(
-        { coordinator: refusedByGuard, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+        { coordinator: refusedByGuard, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
         resolver,
       );
 
@@ -1055,7 +1312,7 @@ describe('kangentic_send_session_message registration', () => {
       const { resolver } = makeResolver();
       const coordinator = landingCoordinator({ status: 'queued', sessionId: 'design-session', targetActivity: 'thinking', hopDepth: 1 });
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: fakeDesignAgent({ up: true }).gateway },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: fakeDesignAgent({ up: true }).gateway },
         resolver,
       );
 
@@ -1070,7 +1327,7 @@ describe('kangentic_send_session_message registration', () => {
       const coordinator = landingCoordinator(delivered, false);
       const design = fakeDesignAgent({ up: false });
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
         resolver,
       );
 
@@ -1091,7 +1348,7 @@ describe('kangentic_send_session_message registration', () => {
       const design = fakeDesignAgent({ up: false, refusal: sentence });
       const holdTaskMessage = makeHolder();
       const { handler } = captureTool(
-        { coordinator, sessions: makeSessions(), holdTaskMessage, designAgent: design.gateway },
+        { coordinator, ...ownTaskAgent(), holdTaskMessage, designAgent: design.gateway },
         resolver,
       );
 
@@ -1164,30 +1421,143 @@ describe('kangentic_send_session_message registration', () => {
 
     it('describes the send for the role that reads it', () => {
       const { resolver } = makeResolver();
-      const describedFor = (designRole: 'orchestrator' | 'drawer' | 'unset') => {
+      const describedFor = (designRole: DesignRole) => {
         const { sendConfig } = captureTool(
           { coordinator: makeCoordinator(), sessions: makeSessions(), holdTaskMessage: makeHolder(), designRole },
           resolver,
         );
-        return { tool: sendConfig?.description ?? '', agent: sendConfig?.inputSchema?.shape.agent?.description ?? '' };
+        const shape = sendConfig?.inputSchema?.shape;
+        return {
+          tool: sendConfig?.description ?? '',
+          agent: shape?.agent?.description ?? '',
+          taskId: shape?.taskId?.description ?? '',
+          forEvaluation: shape?.forEvaluation?.description ?? '',
+        };
       };
 
-      const orchestrator = describedFor('orchestrator');
+      const taskAgent = describedFor('task_agent');
+      const outside = describedFor('outside');
       const drawer = describedFor('drawer');
       const unset = describedFor('unset');
 
       // The task's agent is told to send its designs; a Design agent is told the tool is not its own.
-      expect(orchestrator.tool).toContain(sendDescriptionLead('orchestrator'));
-      expect(orchestrator.agent).toBe(sendAgentParameter('orchestrator'));
+      expect(taskAgent.tool).toContain(sendDescriptionLead('task_agent'));
+      expect(taskAgent.agent).toBe(sendAgentParameter('task_agent'));
       expect(drawer.tool).toContain(sendDescriptionLead('drawer'));
       expect(drawer.agent).toBe(sendAgentParameter('drawer'));
+      // A session outside every task is sent to the task's own agent, never its Design agent (#1501).
+      expect(outside.tool).toContain(sendDescriptionLead('outside'));
+      expect(outside.agent).toBe(sendAgentParameter('outside'));
+      expect(outside.taskId).toBe(sendTaskIdParameter('outside'));
+      // Only the task's own agent is told it may leave taskId out with agent: "design".
+      expect(taskAgent.taskId).toContain('you may omit it to mean your own task');
+      expect(outside.taskId).not.toContain('you may omit it');
+      // The evaluation switch says it is not for real work, whoever reads it.
+      expect(outside.forEvaluation).toBe(SEND_FOR_EVALUATION_PARAMETER);
       // With none set nothing points an agent at a Design agent that does not exist.
       expect(unset.tool).not.toContain('Design agent');
       expect(unset.agent).toContain('None is set now');
       // Each role reads the same steering text after its own lead.
       const steering = unset.tool;
-      expect(orchestrator.tool.endsWith(steering)).toBe(true);
+      expect(taskAgent.tool.endsWith(steering)).toBe(true);
+      expect(outside.tool.endsWith(steering)).toBe(true);
       expect(drawer.tool.endsWith(steering)).toBe(true);
+    });
+
+    /**
+     * Messages flow down (#1501): only a task's own agent briefs its Design agent. What an owner
+     * loses if these go: a Command Terminal or another task's agent changes a canvas behind the
+     * back of the agent that plans the task.
+     */
+    describe('a send from outside the task', () => {
+      const commandTerminal = () => ({ sessions: makeSessions({ taskId: undefined }), callerSessionId: 'terminal-session' });
+      const otherTaskAgent = () => ({ sessions: makeSessions(), callerSessionId: 'caller-session' });
+
+      it.each([
+        ['a Command Terminal', commandTerminal],
+        ['another task\'s agent', otherTaskAgent],
+        ['a client with no session', () => ({ sessions: makeSessions() })],
+      ])('refuses %s with the call that reaches the task\'s own agent, and sends nothing', async (_caller, caller) => {
+        const { resolver } = makeResolver();
+        const coordinator = landingCoordinator();
+        const design = fakeDesignAgent({ up: true });
+        const holdTaskMessage = makeHolder();
+        const { handler } = captureTool({ coordinator, ...caller(), holdTaskMessage, designAgent: design.gateway }, resolver);
+
+        const result = await handler({ taskId: '42', agent: 'design', message: 'Make option A2 blue.' });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe(DESIGN_SEND_REFUSALS.notYourTask(42));
+        expect(result.content[0].text).toContain('agent: "task" and taskId "42"');
+        expect(design.delivered).toEqual([]);
+        expect(coordinator.send).not.toHaveBeenCalled();
+        expect(holdTaskMessage).not.toHaveBeenCalled();
+        expect(insertedDesignMessages).toEqual([]);
+      });
+
+      it('lets an evaluation run through, and logs each one', async () => {
+        const { resolver } = makeResolver();
+        const design = fakeDesignAgent({ up: true });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+        const { handler } = captureTool(
+          { coordinator: landingCoordinator(), ...commandTerminal(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+          resolver,
+        );
+
+        const result = await handler({ taskId: '42', agent: 'design', message: 'Draw it.', forEvaluation: true });
+
+        expect(result.isError).toBeUndefined();
+        expect(design.delivered).toEqual([{ projectId: 'target-project', taskId: 'task-uuid-target', message: 'Draw it.' }]);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('[DESIGN-AGENT] outside send for evaluation (task #42, session terminal'));
+        log.mockRestore();
+      });
+
+      it.each([
+        ['no Design agent is set', { set: false }, DESIGN_SEND_REFUSALS.noneSet],
+        ['the task is in To Do', { refusal: DESIGN_SEND_REFUSALS.inToDo(42) }, DESIGN_SEND_REFUSALS.inToDo(42)],
+        ['the task is done', { refusal: DESIGN_SEND_REFUSALS.inDone(42) }, DESIGN_SEND_REFUSALS.inDone(42)],
+      ])('does not lift the refusal when %s', async (_case, options, sentence) => {
+        const { resolver } = makeResolver();
+        const design = fakeDesignAgent({ up: true, ...options });
+        const { handler } = captureTool(
+          { coordinator: landingCoordinator(), ...commandTerminal(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+          resolver,
+        );
+
+        const result = await handler({ taskId: '42', agent: 'design', message: 'Draw it.', forEvaluation: true });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe(sentence);
+        expect(design.delivered).toEqual([]);
+      });
+
+      it('says no Design agent is set before it says whose the task is', async () => {
+        const { resolver } = makeResolver();
+        const design = fakeDesignAgent({ up: true, set: false });
+        const { handler } = captureTool(
+          { coordinator: landingCoordinator(), ...commandTerminal(), holdTaskMessage: makeHolder(), designAgent: design.gateway },
+          resolver,
+        );
+
+        const result = await handler({ taskId: '42', agent: 'design', message: 'Draw it.' });
+
+        expect(result.content[0].text).toBe(DESIGN_SEND_REFUSALS.noneSet);
+      });
+
+      it('does not lift a Design agent\'s own refusal', async () => {
+        const { resolver } = makeResolver();
+        const design = fakeDesignAgent({ up: true });
+        const sessions = { ...makeSessions(), getDesignAgentFor: vi.fn((sessionId: string) => (sessionId === 'design-caller' ? 'task-uuid-target' : undefined)) };
+        const { handler } = captureTool(
+          { coordinator: landingCoordinator(), sessions, holdTaskMessage: makeHolder(), designAgent: design.gateway, callerSessionId: 'design-caller' },
+          resolver,
+        );
+
+        const result = await handler({ taskId: '42', agent: 'design', message: 'Draw it.', forEvaluation: true });
+
+        expect(result.content[0].text).toBe(DESIGN_SEND_REFUSALS.fromDesignAgent);
+        expect(design.delivered).toEqual([]);
+      });
     });
   });
 });

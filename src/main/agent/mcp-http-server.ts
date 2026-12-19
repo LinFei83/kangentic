@@ -59,7 +59,7 @@ import { mcpRequestReporter, mcpToolCallerOf, withToolReporting } from './mcp-ht
 import { registerDiagnosticsTools } from './mcp-http/diagnostics-tools';
 import { registerArtifactTools } from './mcp-http/artifact-tools';
 import { registerUsageTools } from './mcp-http/usage-tools';
-import { resolveMcpCaller, callerBrowserOwner } from './mcp-http/caller-task';
+import { resolveMcpCaller, resolveCallerTaskId, callerBrowserOwner } from './mcp-http/caller-task';
 import { browserCaptureDirectory, captureCopiesFolder, copiesInlineCaptures, deliverCapture, fetchFilesFromHost } from './mcp-http/browser-capture-file';
 import {
   registerBrowserTools,
@@ -69,9 +69,12 @@ import {
 import {
   registerSteeringTools,
   type HeldMessageHolder,
+  type TaskResumer,
   type SteeringToolDependencies,
   type SteeringSessionLookup,
 } from './mcp-http/steering-tools';
+import { registerTurnWaitTools } from './mcp-http/turn-wait-tools';
+import type { TurnWaitEngine } from './mcp-http/turn-wait';
 import {
   registerBackgroundShellTools,
   type BackgroundShellServiceMarker,
@@ -151,10 +154,12 @@ interface BrowserCaptureSessionLookup {
  * context does not exist yet at `startMcpHttpServer` time.
  */
 export interface McpSteeringContext {
-  sessionManager: SessionSendSessionManager & SteeringSessionLookup & BackgroundShellServiceMarker & BrowserCaptureSessionLookup & ShellPaneOutputReader;
+  sessionManager: SessionSendSessionManager & SteeringSessionLookup & BackgroundShellServiceMarker & BrowserCaptureSessionLookup & ShellPaneOutputReader & TurnWaitEngine;
   terminalSubmit: SessionSendTerminalSubmit;
   /** Hold a message for a task with no running agent (src/main/held-messages). */
   holdTaskMessage: HeldMessageHolder;
+  /** Resume a paused task at the owner's request (src/main/ipc/handlers/session-resume-for-agent.ts). */
+  resumeTask: TaskResumer;
   /** Reach a task's Design agent, and say whether a project has one set (src/main/artifacts/design-agent-send.ts). */
   designAgent: DesignAgentGateway;
 }
@@ -184,10 +189,12 @@ export async function startMcpHttpServer(
     if (!steeringContext) return null;
     // Who draws a design here (#1449): read from the calling session and the project's setting,
     // once per request, never from an agent's name. It words the send, the artifact tools and
-    // the instructions alike.
+    // the instructions alike. A session with no task of its own (a Command Terminal, a workflow
+    // agent, a client with no session) asks a task's own agent for its designs (#1501).
     const designRole = designRoleOf({
       isDesignAgent: Boolean(callerSessionId && steeringContext.sessionManager.getDesignAgentFor?.(callerSessionId)),
       designAgentSet: steeringContext.designAgent.isSet(projectId),
+      hasOwnTask: resolveCallerTaskId({ callerSessionId, sessions: steeringContext.sessionManager }) !== undefined,
     });
     if (!sessionSendCoordinator) {
       sessionSendCoordinator = createSessionSendCoordinator({
@@ -199,9 +206,11 @@ export async function startMcpHttpServer(
       coordinator: sessionSendCoordinator,
       sessions: steeringContext.sessionManager,
       holdTaskMessage: steeringContext.holdTaskMessage,
+      resumeTask: steeringContext.resumeTask,
       designAgent: steeringContext.designAgent,
       designRole,
       callerSessionId,
+      engine: steeringContext.sessionManager,
     };
   };
 
@@ -427,10 +436,10 @@ export function buildAllowedHosts(localPort: number | string, networkConfig: Mcp
  * emitted) ONLY when browser automation is enabled in settings. When it is off,
  * every CDP-driving browser tool is already blocked by the withGuest capability
  * gate, and the one non-gated tool (kangentic_browser_list_panes) could only
- * report panes the agent cannot act on, so advertising the 26 unusable tools
- * would add about 12.6k tokens of dead schema to the context of an agent that
- * loads every schema (Gemini CLI; derived from the total measured 2026-12-04,
- * #1069). The policy is read once here, per request, so a Settings toggle
+ * report panes the agent cannot act on, so advertising the 27 unusable tools
+ * would add about 14.6k tokens of dead schema to the context of an agent that
+ * loads every schema (Gemini CLI; 52,720 schema bytes on 2026-12-17, at the
+ * bytes-per-token ratio measured 2026-12-04, #1069). The policy is read once here, per request, so a Settings toggle
  * takes effect on the next agent session.
  */
 export function buildConfiguredMcpServer(
@@ -493,6 +502,7 @@ export function buildConfiguredMcpServer(
   // strictly before any agent can be running to be steered.
   if (steering) {
     registerSteeringTools(mcpServer, resolver, steering);
+    if (steering.engine) registerTurnWaitTools(mcpServer, resolver, { ...steering, engine: steering.engine });
   }
   if (backgroundShells) {
     registerBackgroundShellTools(mcpServer, backgroundShells);

@@ -36,6 +36,10 @@ const mocks = vi.hoisted(() => ({
   retrievalCall: vi.fn(),
   recordSessionUsage: vi.fn(),
   collectRemoteTargets: vi.fn(),
+  ensureDesignServe: vi.fn(),
+  stopDesignServe: vi.fn(),
+  stopDesignServesOfProject: vi.fn(),
+  registerDesignServe: vi.fn(),
 }));
 
 vi.mock('../../src/main/agent/agent-registry', () => ({ agentRegistry: { get: mocks.agentGet } }));
@@ -90,6 +94,13 @@ vi.mock('../../src/main/automations/turn-end/agent-message-delivery', () => ({
   OPENING_INPUT_WAIT_MS: 20_000,
 }));
 vi.mock('../../src/main/ipc/helpers/project-repos', () => ({ getProjectRepos: mocks.getProjectRepos }));
+// The served build (#1495) has its own lifecycle test (design-serve.test.ts); here only when the agent starts and stops it.
+vi.mock('../../src/main/design-serve/design-serve', () => ({
+  ensureDesignServe: mocks.ensureDesignServe,
+  stopDesignServe: mocks.stopDesignServe,
+  stopDesignServesOfProject: mocks.stopDesignServesOfProject,
+  registerDesignServe: mocks.registerDesignServe,
+}));
 
 type DesignAgentModule = typeof import('../../src/main/artifacts/design-agent');
 type Context = Parameters<DesignAgentModule['designAgentSessionFor']>[0];
@@ -144,6 +155,7 @@ const getPendingDraft = vi.fn();
 const getOpenWork = vi.fn();
 const hasAgentLeft = vi.fn();
 const noteDesignAgentExitedAtStart = vi.fn();
+const noteDesignAgentStalledAtStart = vi.fn();
 /** The agent queue: slots left, and sessions waiting for one. */
 let freeSlots: number;
 let waitingForSlot: number;
@@ -183,6 +195,7 @@ function makeContext(): Context {
     awaitStartupDrawn,
     hasAgentLeft,
     noteDesignAgentExitedAtStart,
+    noteDesignAgentStalledAtStart,
     setStartStalled,
     getRawScrollback,
     markIdleAuthoritative,
@@ -269,7 +282,7 @@ beforeEach(() => {
   usageWrites = [];
   usageCache = {};
 
-  for (const mock of [kill, awaitExit, remove, awaitAgentReady, awaitInputReady, awaitStartupDrawn, setStartStalled, listSessions, buildCommand, getRawScrollback, markIdleAuthoritative, locateSessionHistoryFile, isTaskOpen, getPendingDraft, getOpenWork, hasAgentLeft, noteDesignAgentExitedAtStart, getSessionAgentName, getSessionCliTarget, getReportedTranscriptPath]) mock.mockReset();
+  for (const mock of [kill, awaitExit, remove, awaitAgentReady, awaitInputReady, awaitStartupDrawn, setStartStalled, listSessions, buildCommand, getRawScrollback, markIdleAuthoritative, locateSessionHistoryFile, isTaskOpen, getPendingDraft, getOpenWork, hasAgentLeft, noteDesignAgentExitedAtStart, noteDesignAgentStalledAtStart, getSessionAgentName, getSessionCliTarget, getReportedTranscriptPath]) mock.mockReset();
   for (const mock of Object.values(mocks)) mock.mockReset();
 
   getSessionAgentName.mockReturnValue('claude');
@@ -348,7 +361,9 @@ describe('designAgentSessionFor', () => {
   });
 
   it('starts a transient session in the task worktree under a made-up task id', async () => {
-    addTask('task-wt', '/work/trees/task-wt');
+    // Under the temp root: the start writes the canvas sheet into this worktree's drawing folder.
+    const worktree = path.join(projectRoot, 'trees', 'task-wt');
+    addTask('task-wt', worktree);
     designAgentConfig = { agent: 'claude', permissionMode: 'acceptEdits' };
     const { designAgentSessionFor } = await freshModule();
 
@@ -363,7 +378,7 @@ describe('designAgentSessionFor', () => {
     expect(input.taskId).not.toBe('task-wt');
     expect(input.taskId).toBeTruthy();
     expect(input.permissionMode).toBe('acceptEdits');
-    expect(input.cwd).toBe('/work/trees/task-wt');
+    expect(input.cwd).toBe(worktree);
     expect(input.openingPrompt).toBe('none');
 
     expect(buildCommand).toHaveBeenCalledTimes(1);
@@ -372,12 +387,16 @@ describe('designAgentSessionFor', () => {
     expect(options.ptySessionId).toBe(input.id);
     expect(options.mcpServerEnabled).toBe(true);
     expect(options.taskId).toBe(input.taskId);
-    expect(options.cwd).toBe('/work/trees/task-wt');
-    expect(options.editFolders).toEqual([path.join('/work/trees/task-wt', '.kangentic', 'drawings', 'task-wt')]);
+    expect(options.cwd).toBe(worktree);
+    const drawingFolder = path.join(worktree, '.kangentic', 'drawings', 'task-wt');
+    expect(options.editFolders).toEqual([drawingFolder]);
     // The session tools read a session's files by these names, so its agent writes them.
     const outputPaths = sessionOutputPaths(path.join(projectRoot, '.kangentic', 'sessions', input.id ?? ''));
     expect(input).toMatchObject(outputPaths);
     expect(options).toMatchObject(outputPaths);
+    // The canvas framing is there before the first board, though nothing was saved or captured (#1488).
+    // The start does not wait for the write, so this does.
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(drawingFolder, 'kangentic-canvas.css'), 'utf8')).toContain('.kng-board'));
   });
 
   it('tells an agent that takes system prompt text its job at the start, so a message only reminds it', async () => {
@@ -390,6 +409,22 @@ describe('designAgentSessionFor', () => {
 
     expect(buildCommand.mock.calls[0][0]).toMatchObject({ systemPrompt: DESIGN_AGENT_PROMPT });
     expect(designAgentBrief(sessionId ?? '')).toBe(DESIGN_AGENT_REMINDER);
+  });
+
+  // Sentry DESKTOP-2J on 0.73.1: Kangentic picks this agent's mode, so a bypass start must not
+  // stop at Claude's bypass warning, which no one is watching for.
+  it('asks to skip the bypass warning only when it runs in bypass', async () => {
+    addTask('task-bypass');
+    addTask('task-accept');
+    const { designAgentSessionFor } = await freshModule();
+
+    designAgentConfig = { agent: 'claude' };
+    await designAgentSessionFor(makeContext(), PROJECT_ID, 'task-bypass');
+    designAgentConfig = { agent: 'claude', permissionMode: 'acceptEdits' };
+    await designAgentSessionFor(makeContext(), PROJECT_ID, 'task-accept');
+
+    expect(buildCommand.mock.calls[0][0]).toMatchObject({ permissionMode: 'bypassPermissions', skipBypassWarning: true });
+    expect(buildCommand.mock.calls[1][0]).toMatchObject({ permissionMode: 'acceptEdits', skipBypassWarning: false });
   });
 
   it('runs the adapter\'s drawing model when Settings names none, and the chosen one when it does', async () => {
@@ -583,7 +618,10 @@ describe('designAgentSessionFor', () => {
     const startedId = spawnInputs[0].id as string;
     expect(sessions.get(startedId)?.startStalled).toBe(true);
     expect(kill).not.toHaveBeenCalled();
+    // Judged at the stall, once (DESKTOP-2J), not at a kill minutes later.
+    expect(noteDesignAgentStalledAtStart).toHaveBeenCalledExactlyOnceWith(startedId, false);
     await expect(designAgentSessionFor(context, PROJECT_ID, 'task-stuck')).rejects.toMatchObject(waiting);
+    expect(noteDesignAgentStalledAtStart).toHaveBeenCalledTimes(1);
 
     awaitInputReady.mockResolvedValue(true);
     expect(await designAgentSessionFor(context, PROJECT_ID, 'task-stuck')).toBe(startedId);
@@ -607,8 +645,9 @@ describe('designAgentSessionFor', () => {
   });
 
   it('never pastes into the shell an agent left as it started, and resumes fresh after a refused resume', async () => {
-    addTask('task-left', '/work/trees/task-left');
-    keepConversation('task-left', { cwd: '/work/trees/task-left' });
+    const worktree = path.join(projectRoot, 'trees', 'task-left');
+    addTask('task-left', worktree);
+    keepConversation('task-left', { cwd: worktree });
     // No adapter word for a missing conversation: the CLI just exits and its shell stays.
     mocks.agentGet.mockReturnValue({ ...mocks.agentGet(), namesMissingConversation: undefined });
     hasAgentLeft.mockImplementation(async (sessionId: string) => sessionId === spawnInputs[0]?.id);
@@ -654,6 +693,27 @@ describe('designAgentSessionFor', () => {
     // A message waited on it, so it is not an unwatched start.
     expect(noteDesignAgentExitedAtStart).toHaveBeenCalledExactlyOnceWith(spawnInputs[0].id, false);
     expect(heldWhenTold).toEqual([true]);
+  });
+
+  // hasAgentLeft answers false for a shell that ended while it looked, so the row is read again after it.
+  it('refuses as exited, not as waiting on the person, when the shell ended while hasAgentLeft looked', async () => {
+    addTask('task-ended-while-looking');
+    awaitInputReady.mockResolvedValue(false);
+    hasAgentLeft.mockImplementation(async (sessionId: string) => {
+      const session = sessions.get(sessionId);
+      if (session) session.status = 'exited';
+      return false;
+    });
+    const { designAgentSessionFor } = await freshModule();
+
+    await expect(designAgentSessionFor(makeContext(), PROJECT_ID, 'task-ended-while-looking')).rejects.toMatchObject({
+      name: 'RefusalError',
+      message: 'The Design agent exited as it started.',
+    });
+
+    expect(noteDesignAgentExitedAtStart).toHaveBeenCalledExactlyOnceWith(spawnInputs[0].id, false);
+    expect(noteDesignAgentStalledAtStart).not.toHaveBeenCalled();
+    expect(setStartStalled).not.toHaveBeenCalled();
   });
 
   it('tells the launch report nothing of a start that ended because its task did', async () => {
@@ -1064,6 +1124,56 @@ describe('warmDesignAgent', () => {
   });
 });
 
+describe('the served build (#1495)', () => {
+  it('starts the task\'s served build once its Design agent has started, and stops it when the agent ends for good', async () => {
+    addTask('task-serve');
+    const { designAgentSessionFor, endDesignAgentFor } = await freshModule();
+    const context = makeContext();
+
+    await designAgentSessionFor(context, PROJECT_ID, 'task-serve');
+    expect(mocks.ensureDesignServe).toHaveBeenCalledWith(PROJECT_ID, 'task-serve');
+    expect(mocks.stopDesignServe).not.toHaveBeenCalled();
+
+    await endDesignAgentFor(context, PROJECT_ID, 'task-serve');
+    expect(mocks.stopDesignServe).toHaveBeenCalledWith('task-serve');
+  });
+
+  it('asks for the served build again when a running Design agent is handed a message', async () => {
+    addTask('task-serve-again');
+    const { designAgentSessionFor } = await freshModule();
+    const context = makeContext();
+    await designAgentSessionFor(context, PROJECT_ID, 'task-serve-again');
+    mocks.ensureDesignServe.mockClear();
+
+    await designAgentSessionFor(context, PROJECT_ID, 'task-serve-again', 'send');
+
+    expect(mocks.ensureDesignServe).toHaveBeenCalledWith(PROJECT_ID, 'task-serve-again');
+  });
+
+  it('stops the served build when the task\'s last Design agent session ends, as an idle end does', async () => {
+    addTask('task-serve-idle');
+    const { designAgentSessionFor, endDesignAgentSession } = await freshModule();
+    const context = makeContext();
+    const sessionId = await designAgentSessionFor(context, PROJECT_ID, 'task-serve-idle') as string;
+
+    await endDesignAgentSession(context, sessionId);
+
+    expect(mocks.stopDesignServe).toHaveBeenCalledWith('task-serve-idle');
+  });
+
+  it('keeps the served build while another Design agent of the task still runs', async () => {
+    addTask('task-serve-two');
+    const { designAgentSessionFor, endDesignAgentSession } = await freshModule();
+    const context = makeContext();
+    await designAgentSessionFor(context, PROJECT_ID, 'task-serve-two');
+    addStaleRow('stale-design-session', 'task-serve-two', 'running');
+
+    await endDesignAgentSession(context, 'stale-design-session');
+
+    expect(mocks.stopDesignServe).not.toHaveBeenCalled();
+  });
+});
+
 describe('endDesignAgentFor', () => {
   it('kills, awaits the exit of, and removes a started session', async () => {
     addTask('task-end');
@@ -1230,6 +1340,16 @@ describe('endDesignAgentsOfProject', () => {
     expect(kill).toHaveBeenCalledWith(firstProjectSession);
     expect(sessions.has(firstProjectSession as string)).toBe(false);
     expect(sessions.has(secondProjectSession as string)).toBe(true);
+  });
+
+  it('stops the project\'s served builds even when no Design agent is recorded for it', async () => {
+    const { endDesignAgentsOfProject } = await freshModule();
+    mocks.stopDesignServesOfProject.mockClear();
+
+    await endDesignAgentsOfProject(makeContext(), 'project-without-agents');
+
+    expect(mocks.stopDesignServesOfProject).toHaveBeenCalledTimes(1);
+    expect(mocks.stopDesignServesOfProject).toHaveBeenCalledWith('project-without-agents');
   });
 });
 
@@ -1488,5 +1608,41 @@ describe('the conversation', () => {
     await endDesignAgentFor(context, PROJECT_ID, 'task-over');
     await endDesignAgentFor(context, PROJECT_ID, 'task-earlier-run');
     expect(conversations.size).toBe(0);
+  });
+});
+
+describe('the gateway reads', () => {
+  it('says a Design agent is starting only while its start is in progress', async () => {
+    addTask('task-starting');
+    let release!: (ready: boolean) => void;
+    const ready = new Promise<boolean>((resolve) => { release = resolve; });
+    awaitAgentReady.mockReturnValue(ready);
+    awaitInputReady.mockReturnValue(ready);
+    const { designAgentSessionFor, designAgentStarting } = await freshModule();
+    expect(designAgentStarting('task-starting')).toBe(false);
+
+    const start = designAgentSessionFor(makeContext(), PROJECT_ID, 'task-starting');
+    await vi.waitFor(() => expect(designAgentStarting('task-starting')).toBe(true));
+    expect(designAgentStarting('task-other')).toBe(false);
+
+    release(true);
+    await start;
+    expect(designAgentStarting('task-starting')).toBe(false);
+  });
+
+  it('answers the live Design agent session of the task, and null for none, an ended one, or another task', async () => {
+    addTask('task-live');
+    const { designAgentSessionFor, liveDesignAgentSessionId } = await freshModule();
+    const context = makeContext();
+    expect(liveDesignAgentSessionId(context, 'task-live')).toBeNull();
+
+    const sessionId = await designAgentSessionFor(context, PROJECT_ID, 'task-live');
+    expect(sessionId).not.toBeNull();
+    expect(liveDesignAgentSessionId(context, 'task-live')).toBe(sessionId);
+    // The agent that runs for one task is not another task's.
+    expect(liveDesignAgentSessionId(context, 'task-unrelated')).toBeNull();
+
+    sessions.get(sessionId ?? '')!.status = 'exited';
+    expect(liveDesignAgentSessionId(context, 'task-live')).toBeNull();
   });
 });

@@ -1054,7 +1054,9 @@ is for its task (`PopOutSurfaceRoot.tsx`). It is keyed by the slot's owner key,
 `command-terminal::<projectId>::<slot>` (`src/shared/browser/browser-owner.ts`), in the same session-store
 sets a task uses. The key carries the project because the sets are flat and the pane outlives a
 project switch, and the slot rather than the session because a branch switch or a resume in place
-respawns the slot under a new id.
+respawns the slot under a new id. The slot's Changes panel keys its state on the same string
+(`commandTerminalChangesEntityId`), as a task uses its id for both. It once keyed on the slot alone,
+and Changes shown in one project's `slot-1` opened in every other project's `slot-1`.
 
 **The pane never lives in the panel.** Before this, a Command Terminal agent that asked for a
 browser got `no-caller-task` and, in one reported session, went looking for the user's Chrome
@@ -1086,7 +1088,7 @@ the main window leaves that project's panes to it.
 
 **It ends with the terminal, and its layout survives a restart.** Main's
 `ipc/helpers/command-terminal-browser.ts` listens on `session-removed` and, for a Command Terminal,
-closes the pane, its Browser pop-out and any offscreen lane, resets viewport overrides, and clears
+closes the pane, its Browser pop-out and any offscreen lane, resets viewport overrides and throttles, and clears
 the saved URL and layout. The task path does this off a `sessions` row a terminal does not have. A
 branch switch and a resume in place kill with `{ respawn: true }`, which keeps all of it while the
 slot's next start runs. A respawn whose start fails leaves the slot empty, and a check

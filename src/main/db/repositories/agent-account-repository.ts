@@ -24,6 +24,7 @@ interface AgentAccountRow {
   refused_at: string | null;
   refused_text: string | null;
   hidden_at: string | null;
+  usage_source: string | null;
   created_at: string;
 }
 
@@ -83,6 +84,19 @@ export interface AgentAccountInsert {
   plan?: string | null;
   status?: AgentAccountStatus;
 }
+
+/** What stored an account's usage reading: an idle read of the agent's own cache, or a running session's report. */
+export type AccountUsageSource = 'idle' | 'live';
+
+/**
+ * The `usage_source` assignment `updateUsage` adds for each source. SQLite reads the right-hand
+ * side from the row as it was before the update, so `live` lands only on a row that held no reading
+ * and no source.
+ */
+const USAGE_SOURCE_SET: Record<AccountUsageSource, string> = {
+  idle: ", usage_source = 'idle'",
+  live: ", usage_source = CASE WHEN usage_source IS NULL AND last_usage_at IS NULL THEN 'live' ELSE usage_source END",
+};
 
 /** What a sign-in read stores on a row. */
 export interface AgentAccountIdentityUpdate {
@@ -162,9 +176,9 @@ export class AgentAccountRepository {
     this.database().prepare("UPDATE agent_accounts SET folder_path = ? WHERE id = ? AND kind = 'folder'").run(folderPath, id);
   }
 
-  /** Forgets the row's usage: it was read for a login the row no longer names. */
+  /** Forgets the row's usage, and where it came from: it was read for a login the row no longer names. */
   clearUsage(id: string): void {
-    this.database().prepare('UPDATE agent_accounts SET last_usage_json = NULL, last_usage_at = NULL, absent_windows_json = NULL WHERE id = ?').run(id);
+    this.database().prepare('UPDATE agent_accounts SET last_usage_json = NULL, last_usage_at = NULL, absent_windows_json = NULL, usage_source = NULL WHERE id = ?').run(id);
   }
 
   updateStatus(id: string, status: AgentAccountStatus): void {
@@ -223,17 +237,32 @@ export class AgentAccountRepository {
   /**
    * Stores the account's windows. `absentWindowIds`, given only by an idle read, replaces the
    * windows the account does not have; left out (a live report), it keeps what is stored.
+   * `source` says what produced the reading (`usage_source`): `idle` always stores `idle`, and
+   * `live` stores `live` only on a row that held no reading and no source, so it never hides an
+   * idle read that came before. Left out, the column keeps its value.
    */
-  updateUsage(id: string, windows: RateLimitWindow[], absentWindowIds?: readonly string[]): void {
+  updateUsage(id: string, windows: RateLimitWindow[], absentWindowIds?: readonly string[], source?: AccountUsageSource): void {
+    const sourceSet = source === undefined ? '' : USAGE_SOURCE_SET[source];
     if (absentWindowIds === undefined) {
       this.database()
-        .prepare('UPDATE agent_accounts SET last_usage_json = ?, last_usage_at = ? WHERE id = ?')
+        .prepare(`UPDATE agent_accounts SET last_usage_json = ?, last_usage_at = ?${sourceSet} WHERE id = ?`)
         .run(JSON.stringify(windows), new Date().toISOString(), id);
       return;
     }
     this.database()
-      .prepare('UPDATE agent_accounts SET last_usage_json = ?, last_usage_at = ?, absent_windows_json = ? WHERE id = ?')
+      .prepare(`UPDATE agent_accounts SET last_usage_json = ?, last_usage_at = ?, absent_windows_json = ?${sourceSet} WHERE id = ?`)
       .run(JSON.stringify(windows), new Date().toISOString(), JSON.stringify([...absentWindowIds]), id);
+  }
+
+  /**
+   * What produced the account's stored readings (`usage_source`): `idle` once an idle read stored
+   * one, `live` when only running sessions' reports have. Null when the row holds no reading, or
+   * held one before the column and no idle read has stored one since.
+   */
+  usageSourceOf(id: string): AccountUsageSource | null {
+    const row = this.database().prepare('SELECT usage_source FROM agent_accounts WHERE id = ?').get(id) as { usage_source: string | null } | undefined;
+    const source = row?.usage_source;
+    return source === 'idle' || source === 'live' ? source : null;
   }
 
   /** Rewrites one agent's positions to the given id order (1-based). Ids not listed keep theirs after. */

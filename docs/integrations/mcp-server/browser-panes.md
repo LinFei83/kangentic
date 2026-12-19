@@ -1,12 +1,13 @@
 ---
 type: Reference
 title: Browser panes
-description: "How agents open, list, close, pop out and resize the embedded Browser pane over MCP: the policy that makes it the only browser an agent drives, surface handles and surface-gone, the one-surface-per-task rule with its offscreen lane fallback and hand-off, Command Terminal panes, Browser automation gating, passkeys going to a virtual authenticator while an agent drives, and set_viewport's zoom-to-fit emulation."
+description: "How agents open, list, close, pop out and resize the embedded Browser pane over MCP: the policy that makes it the only browser an agent drives, surface handles and surface-gone, the one-surface-per-task rule with its offscreen lane fallback and hand-off, Command Terminal panes, Browser automation gating, passkeys going to a virtual authenticator while an agent drives, set_viewport's zoom-to-fit emulation, and throttle's network, CPU and per-URL slowdowns."
 tags: [mcp, browser, panes]
 sources:
   - resource: src/main/agent/mcp-http/browser-tools.ts
   - resource: src/main/browser/browser-pane-opener.ts
   - resource: src/main/browser/browser-pane-reason.ts
+  - resource: src/main/browser/browser-engine.ts
   - resource: src/renderer/utils/agent-pane-open.ts
   - resource: src/main/browser/browser-pane-registry.ts
   - resource: src/main/browser/browser-lane-manager.ts
@@ -16,6 +17,8 @@ sources:
   - resource: src/renderer/window-manager/bridge/pane-open-action.ts
   - resource: src/renderer/window-manager/bridge/useBrowserPaneRequestBridge.ts
   - resource: src/main/browser/viewport-override.ts
+  - resource: src/main/browser/throttle.ts
+  - resource: src/main/browser/throttle-store.ts
   - resource: src/main/browser/browser-automation-config.ts
   - resource: src/main/agent/mcp-http/server-instructions.ts
   - resource: src/main/agent/shared/browser-policy-hook.ts
@@ -55,20 +58,21 @@ There is no switch to allow another browser while this one is on: turn Browser a
 
 Large output no longer forces another browser: `kangentic_browser_screenshot`, `_screenshot_element`, `_query_dom` and `_eval` take `saveToFile` (see [Browser actions](browser-actions.md#kangentic_browser_screenshot)). `_query_dom` is the one for page HTML, since it needs no `allowEval`.
 
-Tool categories (26 tools):
+Tool categories (27 tools):
 - **Discovery:** `kangentic_browser_list_panes` - list the Browser panes open in your project and their URLs. Each entry carries `sameProject` and `driveable`, and the response reports `otherProjectPaneCount` / `unknownProjectPaneCount` so an empty list is never mistaken for an idle machine. Pass `includeOtherProjects: true` to also list other projects' panes, which are visible but not driveable
 - **Lifecycle:** `kangentic_browser_open_pane`, `kangentic_browser_close_pane` - open and put away panes (below)
 - **Navigate:** `kangentic_browser_navigate` - point the pane at an http(s) URL; `kangentic_browser_history` - go back or forward
 - **Observe:** `kangentic_browser_screenshot`, `kangentic_browser_screenshot_element`, `kangentic_browser_query_dom`, `kangentic_browser_query_all`, `kangentic_browser_bounding_box`, `kangentic_browser_console`, `kangentic_browser_network`, `kangentic_browser_wait`
 - **Interact:** `kangentic_browser_click`, `kangentic_browser_hover`, `kangentic_browser_type`, `kangentic_browser_keypress`, `kangentic_browser_scroll`, `kangentic_browser_drag`, `kangentic_browser_select_option`, `kangentic_browser_drop_files`, `kangentic_browser_handle_dialog`
 - **Viewport:** `kangentic_browser_set_viewport` - render at a chosen width and height; `kangentic_browser_pop_out`, `kangentic_browser_dock` - move the pane between the task window and its own OS window. See [Choosing a viewport](#choosing-a-viewport)
+- **Throttle:** `kangentic_browser_throttle` - slow the network or CPU, or hold chosen requests, to reproduce a slow visitor. See [kangentic_browser_throttle](#kangentic_browser_throttle)
 - **Eval:** `kangentic_browser_eval` - evaluate a JavaScript expression in the loaded page; gated by `browserAutomation.allowEval`
 
 ### Which tools lock the pane
 
 A tool that acts on the page takes the pane from the user while it runs and for about 5 s after. During that lock the pane shows a veil and the "Agent is ..." label, the user's clicks do not reach the page, the keys they type go to their terminal instead, and the page's passkey requests go to the virtual authenticator below. A tool that only reads takes none of that: the user keeps clicking and typing in the page while it runs. Every tool's description ends with the sentence that says which kind it is.
 
-- **Lock the pane.** `kangentic_browser_open_pane`, `kangentic_browser_navigate`, `kangentic_browser_history`, `kangentic_browser_click`, `kangentic_browser_hover`, `kangentic_browser_type`, `kangentic_browser_keypress`, `kangentic_browser_scroll`, `kangentic_browser_drag`, `kangentic_browser_select_option`, `kangentic_browser_drop_files`, `kangentic_browser_handle_dialog`, `kangentic_browser_set_viewport`, `kangentic_browser_pop_out`, `kangentic_browser_dock`, `kangentic_browser_eval`
+- **Lock the pane.** `kangentic_browser_open_pane`, `kangentic_browser_navigate`, `kangentic_browser_history`, `kangentic_browser_click`, `kangentic_browser_hover`, `kangentic_browser_type`, `kangentic_browser_keypress`, `kangentic_browser_scroll`, `kangentic_browser_drag`, `kangentic_browser_select_option`, `kangentic_browser_drop_files`, `kangentic_browser_handle_dialog`, `kangentic_browser_set_viewport`, `kangentic_browser_throttle`, `kangentic_browser_pop_out`, `kangentic_browser_dock`, `kangentic_browser_eval`
 - **Leave the pane to the user.** `kangentic_browser_list_panes`, `kangentic_browser_close_pane`, `kangentic_browser_screenshot`, `kangentic_browser_screenshot_element`, `kangentic_browser_query_dom`, `kangentic_browser_query_all`, `kangentic_browser_bounding_box`, `kangentic_browser_console`, `kangentic_browser_network`, `kangentic_browser_wait`
 
 The split follows each tool's capability tier: `observe` tools and the two that attach no CDP leave the pane alone, and `interact`, `navigate` and `eval` tools lock it (`capabilityTakesPane` in `browser-pane-driver.ts`). A runtime guard keeps an observe tool honest: the CDP primitives that send input or scroll the page throw `ObserveTierInputError` when an observe tool's body reaches them, so a read can never type into a page the user is using. `tests/unit/mcp-tool-list-parity.test.ts` checks that the two lists above and each description match the tiers.
@@ -109,6 +113,7 @@ Behavior worth knowing:
 - **The purpose decides what the user sees.** A `for-user` call shows a pane the user hid with the Browser pill (held) in a window the user has open: the same guest and tab, nothing reloads. An `own-work` call never changes what is on screen: a pane not yet open mounts HELD behind the terminal (the pill's alive dot lights, and the user can open it to watch), a held pane stays held, and a showing pane stays showing. On the warm path an own-work call sends the renderer nothing; on the cold path the open push carries the purpose. A Command Terminal's pane follows the same rule with its panel showing. Either way a window the user closed (parked) stays closed however often the agent calls, and the agent goes on driving the page in it. Only `close_pane` discards.
 - **The drive label says why.** While the agent drives the page, the pane's existing "Agent is driving" label reads "Agent is <reason>", centred on the page's bottom edge and held clear of the annotation bar in either bottom corner. It comes and goes with the veil and the ring, so it is never on screen after the agent's work in the pane is done. The reason rides the agent-input push (`BROWSER_AGENT_INPUT`), looked up by the guest's owner when a drive starts.
 - **The pane it returns carries `visibility`**, the same field [`kangentic_browser_list_panes`](#kangentic_browser_list_panes) reports (`showing` / `hidden` / `parked`, or `offscreen` for a lane). Every value is driveable; it tells you whether the user can currently see what you are doing. On a warm `for-user` call this is a snapshot taken BEFORE the push is applied, so a held pane can still report `hidden` here even though it is being shown. Call `list_panes` afterwards if you need the settled value.
+- **It names the pane's engine.** A successful response carries `engine`, the same object [`kangentic_browser_list_panes`](#kangentic_browser_list_panes) returns. See [The pane's engine](#the-panes-engine).
 - **It carries the `navigate` capability tier**, since it always loads a URL. Turning off "Allow navigation" in the Browser automation settings therefore disables this tool too. The tier is checked before anything happens, so a gated-off call never mounts a pane or seeds a URL first.
 - **A backgrounded project gets the surface OFFSCREEN rather than a refusal.** The board window layer renders only the open project's tasks, so no pane can mount for a backgrounded one. A Design agent whose task has no running agent gets the same. The response then carries `offscreen: true` and a `laneId`; the surface is fully driveable, the user sees it exists on the task card, and it becomes a real pane the moment one can mount. This replaced a `project-not-open` refusal that composed with the `no-pane-open` hint into a loop.
 - Refusals it can return besides the shared ones: `no-caller-task` (the connection names no Kangentic session, a manually configured client; its text tells the agent to say so to the user and names no other browser), `command-terminal-not-running` (the caller's Command Terminal has ended), `browser-pane-disabled` (the project has the Browser pane turned off), `task-not-found`, `no-url` (no `url` passed and no fallback readable - for a backgrounded project neither fallback can be read at all, so pass one), `surface-opening` (the task's surface is still loading its first page; retry), `surface-exists` (a second surface for one task, which the callers prevent), `app-not-ready` (Kangentic is still starting, or its window is gone - also reachable from `close_pane`), and `url-seed-failed` (the URL could not be persisted before the pane was opened).
@@ -260,7 +265,21 @@ List the Browser surfaces open in your project, so you can discover a surface ha
 |-----------|------|----------|-------------|
 | `includeOtherProjects` | boolean | No | Also list panes in other projects. They are listed for visibility only and cannot be driven from this connection. Default false. |
 
-Returns `{ automationEnabled, projectId, panes, otherProjectPaneCount, unknownProjectPaneCount }`. Each surface carries its handle (`sessionId`, the value to pass back), `ownerSessionId` (the agent session it serves), `taskId` (a Command Terminal's owner key for its surface), `owner` (`task` or `command-terminal`), `commandTerminalSlot` and `commandTerminalName` (both null for a task), `kind` (`pane` for the visible pane, `lane` for the offscreen form of the same one surface), `visibility` (`showing`: the user can see it; `hidden`: the user hid it behind the terminal with the Browser pill; `parked`: the task's window is closed, whether the user closed it or nobody opened it; `offscreen`: a lane. Every value is still driveable; this says whether the user can see what you do, not whether you may act), `webContentsId`, current URL, liveness / debugger-attached state, plus `sameProject` and `driveable`. The two counts are why an empty `panes` list is never mistaken for an idle machine. A pane the user CLOSED (the pane's red "Close browser" button or the task menu's item of the same name) is not listed at all: its handle answers `surface-gone` saying the user closed the browser, and `open_pane` opens a fresh one.
+Returns `{ automationEnabled, projectId, location, panes, otherProjectPaneCount, unknownProjectPaneCount, engine }`. `engine` is the pane's engine, below. Each surface carries its handle (`sessionId`, the value to pass back), `ownerSessionId` (the agent session it serves), `taskId` (a Command Terminal's owner key for its surface), `owner` (`task` or `command-terminal`), `commandTerminalSlot` and `commandTerminalName` (both null for a task), `kind` (`pane` for the visible pane, `lane` for the offscreen form of the same one surface), `visibility` (`showing`: the user can see it; `hidden`: the user hid it behind the terminal with the Browser pill; `parked`: the task's window is closed, whether the user closed it or nobody opened it; `offscreen`: a lane. Every value is still driveable; this says whether the user can see what you do, not whether you may act), `webContentsId`, current URL, liveness / debugger-attached state, plus `sameProject` and `driveable`. The two counts are why an empty `panes` list is never mistaken for an idle machine. A pane the user CLOSED (the pane's red "Close browser" button or the task menu's item of the same name) is not listed at all: its handle answers `surface-gone` saying the user closed the browser, and `open_pane` opens a fresh one.
+
+### The pane's engine
+
+The pane is a `<webview>` in Kangentic's own Electron, and Electron's Chromium trails Chrome
+stable. In December 2026, Electron 45 was on Chromium 156 while Chrome stable had
+reached 159, and Chrome 158 had started blocking script `focus()` in a sandboxed frame. A page
+checked in the pane passed where it failed for every visitor on current Chrome.
+
+So `open_pane` and `list_panes` both return `engine`
+(`src/main/browser/browser-engine.ts`): `chromium` (the full version), `chromiumMajor`, `electron`,
+`location: 'local'`, and a `note` telling the agent what to do with it. When a result depends on
+recent browser behavior (focus, sandboxed frames, permissions, a new CSS or API feature), the agent
+says which Chromium it checked on and asks the user to confirm in their own browser. Main and every
+guest run one binary, so the value is main's `process.versions`, read with no eval and no guest.
 
 ### Choosing a viewport
 
@@ -314,6 +333,43 @@ Behavior worth knowing:
 - **An override outlives the call.** It is CDP-session scoped, not document scoped, so it survives a navigation. It ends on `reset: true`, when the agent's session ends, when the user clears it from the pane's viewport chip, or when the pane closes.
 - **`reset` restores the zoom the fit changed, and only that.** The value is captured on the first override, so a pane the agent never sized keeps the user's zoom untouched and a user who re-zoomed mid-drive is not overridden by a stale reading.
 - Error modes beyond the shared set: `invalid-viewport` for a dimension outside the range, and `driver-error` when the surface's window has gone (a lane reclaimed, a detached window closed mid-call).
+
+### kangentic_browser_throttle
+
+Slow a Browser surface down the way a slow visitor's machine would: the network, the CPU, and chosen requests. Capability tier: `interact`. It exists for a bug that only shows when a page loads late. kangentic.com #192 was one: the web demo's artifacts-canvas scene failed in the owner's Chrome and passed in the pane, because the scene's drag raced the viewer's layout and the pane won by 30 ms. Nothing here could slow a page, so the agent built a local proxy that held the board files 1.5 s. A `delays` entry is that proxy.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `sessionId` | string | No | Target a surface by its handle. |
+| `taskId` | string | No | Target a surface by task. |
+| `network` | string | No | A DevTools preset: `fast-4g`, `slow-4g`, `3g`, `offline`, or `none` to lift network throttling. |
+| `latencyMs` | number | No | Added round trip per request, 0 to 60000 ms. Adjusts the named preset, or the profile in force when none is named. |
+| `downloadKbps` | number | No | Download limit in kilobits per second. |
+| `uploadKbps` | number | No | Upload limit in kilobits per second. |
+| `cpuSlowdown` | number | No | How many times slower the renderer runs, 1 to 20. DevTools offers 4 and 6; 1 lifts it. |
+| `delays` | array | No | Up to 10 `{ urlContains, delayMs }` entries. Each request whose URL contains `urlContains` is held `delayMs` (1 to 60000) before it is sent; the first matching entry wins. Replaces the list in force, and `[]` lifts every hold and sends any held request on at once. |
+| `reset` | boolean | No | Lift all three. Ignores the other fields. |
+
+Returns `{ inForce: { network, cpuSlowdown, delays }, held: { now, total }, frames, note }`. `network` is null when the network is not throttled, and otherwise `{ preset, offline, latencyMs, downloadKbps, uploadKbps }`, where `preset` is `custom` for numbers that match no preset and a null throughput has no limit. `held.now` counts requests held right now, and `held.total` those held since the current delays were first set. `frames` counts the out-of-process iframes the throttle reaches. A call that names no axis reports the state and changes nothing.
+
+The presets are DevTools' own numbers (`front_end/core/sdk/NetworkManager.ts`):
+
+| Preset | Latency | Download | Upload |
+|---|---|---|---|
+| `fast-4g` | 165 ms | 8100 kbps | 1350 kbps |
+| `slow-4g` | 562.5 ms | 1440 kbps | 675 kbps |
+| `3g` | 2000 ms | 400 kbps | 400 kbps |
+| `offline` | | none | none |
+
+Behavior worth knowing:
+
+- **Each axis is independent and lasts until lifted.** An omitted axis keeps what is in force, so two calls stack. All three are CDP-session scoped, so they survive navigation and reloads. They end on `reset: true`, when the agent's session ends (`releaseThrottlesForSession`, beside the viewport release), when the pane closes, or when the user opens DevTools on the pane, which detaches the debugger. `pop_out` and `dock` move the page into a new guest, which starts with none.
+- **A delay holds the request, not the response.** `Fetch.enable` at the Request stage, with one `*<text>*` pattern per entry (`*`, `?` and `\` escaped). To the page the two read the same: the response arrives `delayMs` late. One side of a race arrives late, where a network profile makes every request late and can shift both sides together.
+- **Every paused request is sent on.** A request no current entry matches goes on at once, a held one when its timer fires, and a lift sends every held request on before it disables `Fetch`. A request nothing answers would hang the user's page, so the listener in `cdp.ts` holds to this the way the dialog handler answers every dialog.
+- **The page and its iframes, cross-site ones included.** A cross-site iframe runs in its own renderer and is its own CDP target, so a command sent to the page never reaches it. While any axis is in force, `Target.setAutoAttach` (iframes only, `flatten`, `waitForDebuggerOnStart`) attaches each frame as a child session. A frame that attaches gets every axis in force, `Network.enable` and `Console.enable`, then is always resumed with `Runtime.runIfWaitingForDebugger`. Every command and the resume are sent in one pass before any answer is awaited: CDP runs them in order, and a setting refused or never answered cannot hold the frame, or the page's load, paused. That pass runs one task after `Target.attachedToTarget`, never inside it: on Electron 45, with the commands sent from inside the event that announces the frame, every frame stayed paused. A frame inside a frame attaches through its parent's session and is forgotten with its parent, since Chromium sends no detach of its own for it. Every later change goes to each frame after the page and waits at most 2 s for a frame's answer, so a frame that never answers cannot hold the call or a session's release. A held frame request is continued on the frame's own session, and once nothing is in force the frames are detached. Because the frames enable `Network` and `Console`, `kangentic_browser_network` lists their requests and `kangentic_browser_console` their messages while a throttle is on. A worker's own fetches are not held. `frames` can trail by a moment after the call that turned the throttle on, since frames attach as Chromium reports them.
+- **A delay on the page's own URL delays its load too**, and `kangentic_browser_navigate` can time out waiting for it.
+- **No pane indicator, by the owner's decision.** It is an agent capability: the response, and `kangentic_browser_network`'s `throttle` field, say what is in force. The user sees their pane slowed, so the description asks the agent to reset when done.
+- Error modes beyond the shared set: `invalid-throttle` for a value outside its range, and `driver-error` when Chromium refuses a throttle. The axes before the refused one stay applied, and the message says to read the state back with a bare call.
 
 ### kangentic_browser_pop_out
 

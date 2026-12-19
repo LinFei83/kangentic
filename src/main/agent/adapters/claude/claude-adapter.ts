@@ -403,10 +403,10 @@ export class ClaudeAdapter implements AgentAdapter {
   // Anthropic draws Claude Design with Opus, and its model guide starts most work there. The
   // `--model` alias follows each Opus release.
   readonly designModel = 'opus';
-  // Measured on Opus 5.5, three runs a level: medium drew the same canvas as high in 149 s
-  // against 178 s and answered a small note in 13 s against 23 s, with no difference to see. low
-  // finished a canvas sooner but sketched it later (`docs/integrations/mcp-server/artifact-tools.md`).
-  readonly designEffort = 'medium';
+  // The owner's call after using medium: Opus at high is the better Design agent and worth the
+  // wait. medium measured faster with no visible difference in three runs a level, and the
+  // numbers live in `docs/integrations/mcp-server/artifact-tools.md`.
+  readonly designEffort = 'high';
   // Claude streams account-wide rate-limit windows in its status line, so the
   // ContextBar shows the rate-limit pill for any Claude session using the shared
   // global snapshot - even a freshly spawned one that has not reported its own yet.

@@ -38,6 +38,14 @@ export interface ViewerLabels {
   original: string;
   /** The button beside Play that copies the board as an image. */
   copy: string;
+  /** The chip beside a board's title when the board is drawn as a wireframe (#1488). */
+  wireframe: string;
+  /** The chip beside a board's title while its decision has no pick (#1495). */
+  open: string;
+  /** The chip beside a board's title once one of its options is picked (#1495). */
+  resolved: string;
+  /** Play's tip, which says what Play does: the board takes clicks and keys. */
+  playTip: string;
 }
 
 /** Room the view's own floating controls take, so a board opens and stops clear of them. */
@@ -50,6 +58,10 @@ export interface ViewerInsets {
 export interface ViewerThemeColors {
   background: string;
   dot: string;
+  /** A board tab's text (#1489 B1). */
+  muted?: string;
+  /** A board tab's edge. */
+  border?: string;
 }
 
 export interface ViewerShowRequest {
@@ -177,7 +189,9 @@ export type ViewerEvent =
   | { type: 'box'; board: number; boardTitle: string; rect: ViewerRect; frameUrl: string }
   /** A tool's hotkey was pressed with the canvas focused: the toolbar does what a press on it does. */
   | { type: 'tool'; tool: ViewerPressedTool }
-  /** Copy, beside Play on a board's title row, was pressed. */
+  /** The view's own toggle (`taskDetail.toggleArtifacts`) was pressed with the canvas focused: put the view away. */
+  | { type: 'toggleView' }
+  /** Copy, beside Play on a board's tab, was pressed. */
   | { type: 'copyBoard'; board: number }
   /** In Select: a click on the canvas off every board, or on the Original beside one. */
   | { type: 'pickMissed' }
@@ -211,9 +225,13 @@ export function isViewerTool(value: unknown): value is ViewerTool {
   return typeof value === 'string' && (VIEWER_TOOLS as readonly string[]).includes(value);
 }
 
-/** Each tool's hotkey as the person bound it (a canonical combo), and whether Mod is Cmd. */
+/**
+ * Each tool's hotkey as the person bound it (a canonical combo), and whether Mod is Cmd. `toggleView`
+ * is the view's own toggle, which the canvas passes on whenever it is sent, tools or not.
+ */
 export interface ViewerToolKeys {
   combos: Partial<Record<ViewerPressedTool, string>>;
+  toggleView?: string;
   isMac: boolean;
 }
 

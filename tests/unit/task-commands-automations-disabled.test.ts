@@ -423,6 +423,43 @@ describe('automationsDisabled in the MCP command handlers', () => {
       expect(lines.find((line) => line.includes(free.id))).not.toContain('automations paused');
     });
 
+    // #1501: a caller about to change a task sees whose plan it changes, beside the column.
+    it('says the agent\'s state beside the column, and says nothing of agents in To Do', async () => {
+      const running = tasks.create({ title: 'Running task', description: '', swimlane_id: columnAId });
+      const idle = tasks.create({ title: 'Idle task', description: '', swimlane_id: columnAId });
+      const waiting = tasks.create({ title: 'Waiting task', description: '', swimlane_id: todoLaneId });
+      const lanes = new SwimlaneRepository(database);
+      const columnName = lanes.getById(columnAId)!.name;
+      const todoName = lanes.getById(todoLaneId)!.name;
+      const withState: CommandContext = {
+        ...context,
+        readTaskAgentState: (task) => (task.id === running.id ? 'running' : 'none'),
+      };
+
+      const result = await handleFindTask({ title: 'task' }, withState);
+
+      const lines = result.message!.split('\n');
+      expect(lines.find((line) => line.includes(running.id))).toContain(`[${columnName}, agent running]`);
+      expect(lines.find((line) => line.includes(idle.id))).toContain(`[${columnName}, no agent]`);
+      expect(lines.find((line) => line.includes(waiting.id))).toContain(`[${todoName}]`);
+    });
+
+    // A task in the Done column is an archived row (the lane itself is not among the active lanes
+    // find_task walks), so the archived check is the one that keeps Done tasks free of an agent suffix.
+    it('says nothing of agents for an archived (Done) task, and never reads its state', async () => {
+      const archived = tasks.create({ title: 'Archived task', description: '', swimlane_id: columnAId });
+      tasks.archive(archived.id);
+      const readTaskAgentState = vi.fn(() => 'suspended' as const);
+
+      const result = await handleFindTask({ title: 'task' }, { ...context, readTaskAgentState });
+
+      const lines = result.message!.split('\n');
+      const line = lines.find((candidate) => candidate.includes(archived.id));
+      expect(line).toContain('[Done]');
+      expect(line).not.toContain('agent');
+      expect(readTaskAgentState).not.toHaveBeenCalled();
+    });
+
     it('reports the switch for a completed (archived) task too', async () => {
       const task = ordinaryTask({ disabled: true });
       const doneLaneId = new SwimlaneRepository(database).list().find((lane) => lane.role === 'done')!.id;

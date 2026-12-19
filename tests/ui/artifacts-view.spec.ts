@@ -128,7 +128,7 @@ async function openTaskWindow(withArtifacts: boolean | Record<string, unknown>, 
   return page;
 }
 
-interface ViewerStub { setLiveCalls: number; shows: number; shown: string; shownAll: string[]; returnedView: { x: number; y: number; zoom: number } | null; marksMoved: boolean; picture: string[]; resets: number; widthFits: number; fits: number; focuses: number; glides: string[]; tools: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[] }
+interface ViewerStub { setLiveCalls: number; shows: number; shown: string; shownAll: string[]; returnedView: { x: number; y: number; zoom: number } | null; marksMoved: boolean; picture: string[]; resets: number; widthFits: number; fits: number; focuses: number; glides: string[]; tools: string[]; toolKeys: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[] }
 type ViewerStubWindow = Window & { __viewerStub: ViewerStub; __pushViewerEvent: (event: unknown) => void; __mockArtifactPick: unknown };
 
 /** The mock has no viewer page: stand in for its commands, its event queue, and where its marks are. */
@@ -136,7 +136,7 @@ async function stubViewer(page: Page): Promise<void> {
   await page.getByTestId('artifact-viewer-webview').waitFor({ state: 'attached' });
   await page.evaluate(() => {
     const element = document.querySelector('[data-testid="artifact-viewer-webview"]') as HTMLElement & { executeJavaScript: (code: string) => Promise<unknown>; getWebContentsId: () => number };
-    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, shown: '', shownAll: [] as string[], returnedView: null as { x: number; y: number; zoom: number } | null, marksMoved: true, resets: 0, widthFits: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], picture: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
+    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, shown: '', shownAll: [] as string[], returnedView: null as { x: number; y: number; zoom: number } | null, marksMoved: true, resets: 0, widthFits: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], toolKeys: [] as string[], picture: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
     const host = window as unknown as { __viewerStub: typeof state; __pushViewerEvent: (event: unknown) => void };
     host.__viewerStub = state;
     host.__pushViewerEvent = (event) => {
@@ -180,6 +180,8 @@ async function stubViewer(page: Page): Promise<void> {
       }
       const tool = /\.setTool\("(\w+)"\)$/.exec(code);
       if (tool) state.tools.push(tool[1]);
+      const toolKeys = /\.setToolKeys\((.*)\)$/s.exec(code);
+      if (toolKeys) state.toolKeys.push(toolKeys[1]);
       const marks = /\.setMarks\((.*)\)$/s.exec(code);
       if (marks) state.marks = JSON.parse(marks[1]) as typeof state.marks;
       if (code.includes('.markPlaces()')) {
@@ -315,8 +317,10 @@ test.describe('Artifacts view', () => {
     await expect(page.getByTestId('artifacts-view-card')).toHaveCount(3);
     await expect.poll(retakes).toEqual([{ taskId: 'task-art', artifactId: 'art-signin', projectId: PROJECT_ID }]);
 
-    // Hidden and shown again is a new open: the link is copied once more.
+    // Hidden and shown again is a new open: the link is copied once more. The second press waits
+    // for the slide out to end, since a press during it only turns the view back (#1489).
     await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
     await page.getByTestId('artifacts-view-toggle').click();
     await expect.poll(async () => (await retakes()).map((call) => call.artifactId)).toEqual(['art-signin', 'art-signin']);
   });
@@ -575,9 +579,11 @@ test.describe('Artifacts view', () => {
         await linkCard(page, FIRST).click();
         await expect(spinner(page)).toBeVisible();
         await expect(page.getByTestId('artifact-link-opening-name')).toHaveText('First page');
-        for (const testId of ['artifacts-view-edit', 'artifact-viewer-frame', 'artifact-zoom-value', 'artifacts-view-corner']) {
+        for (const testId of ['artifacts-view-edit', 'artifact-viewer-frame', 'artifact-zoom-value', 'artifacts-view-timeline', 'artifact-publish']) {
           await expect(page.getByTestId(testId)).toHaveCount(0);
         }
+        // The way back to the agent needs no copy, so it shows while the link loads (#1489).
+        await expect(page.getByTestId('artifacts-view-agent')).toBeVisible();
       });
 
       await test.step('Back works while it loads, its card spins, and New canvas stays usable', async () => {
@@ -1657,6 +1663,8 @@ test.describe('Artifacts view', () => {
     const canvas = page.getByTestId('artifacts-overview-canvas');
     const cards = page.getByTestId('artifacts-view-card');
     await expect(cards).toHaveCount(10);
+    // Measured once the view has risen into place.
+    await expect(page.getByTestId('artifacts-view')).not.toHaveAttribute('data-motion', /./);
     const zoomOf = async () => Number(await canvas.getAttribute('data-zoom'));
     const boxOf = async (card: ReturnType<Page['locator']>) => {
       const box = await card.boundingBox();
@@ -1825,7 +1833,7 @@ test.describe('Artifacts view', () => {
 
     await test.step('a Design agent nobody messaged shows no bar, unless it waits on a person', async () => {
       await setDesignAgent({ agent: 'claude', model: 'haiku', effort: 'low' });
-      await expect(page.getByTestId('artifact-notes-input')).toHaveAttribute('placeholder', 'Send a message to the Design agent');
+      await expect(page.getByTestId('artifact-notes-input')).toHaveAttribute('placeholder', 'Send a message to the Designer');
       await expect(handle).toHaveCount(0);
       // It was asked for as the canvas opened, before any message, and again once the task has its worktree.
       const warmsAskedFor = () => page.evaluate(() => (window as unknown as { __mockArtifactWarms?: string[] }).__mockArtifactWarms);
@@ -1850,7 +1858,7 @@ test.describe('Artifacts view', () => {
     await test.step('once messaged, the handle names the agent and wears the board mark for its state', async () => {
       await patchDesignSession({ hasUserInput: true });
       await setActivity('sess-design', 'thinking');
-      await expect(handle).toContainText('Design agent');
+      await expect(handle).toContainText('Designer');
       await expect(handle).toHaveAttribute('aria-expanded', 'false');
       await expect(mark).toHaveAttribute('data-mark', 'agent-working');
       await expect(body).toHaveCount(0);
@@ -2481,7 +2489,7 @@ test.describe('Artifacts view', () => {
       await expect(button).toHaveAttribute('data-publish-state', 'publish');
       const failure = toasts.filter({ hasText: "Couldn't publish Pricing page" });
       await expect(failure.getByTestId('toast-title-tag')).toHaveText('v2');
-      await expect(failure.getByTestId('toast-body')).toContainText('"Artifacts task". The Design agent finished without a link.');
+      await expect(failure.getByTestId('toast-body')).toContainText('"Artifacts task". The Designer finished without a link.');
       await failure.getByTestId('toast-action').click();
       await expect.poll(publishesAskedFor).toEqual([3, 2, 2]);
       await expect(button).toHaveAttribute('data-publish-state', 'publishing');
@@ -2793,7 +2801,8 @@ test.describe('Artifacts view', () => {
         versions: pricing.versions.map((version) => ({
           ...version,
           ...(version.number === 2 ? { prompt: ['Make the header blue'] } : {}),
-          ...(version.number === 3 ? { prompt: ['Larger type', 'Drop the third plan'] } : {}),
+          // The second note was relayed by the task's agent (kangentic_artifact_notes, #1495).
+          ...(version.number === 3 ? { prompt: ['Larger type', 'Drop the third plan'], promptFrom: ['owner' as const, 'task_agent' as const] } : {}),
         })),
       }],
     });
@@ -2855,6 +2864,9 @@ test.describe('Artifacts view', () => {
       await page.getByTestId('artifact-timeline-prompt-toggle').click();
       for (let step = 0; step < 3; step += 1) await page.keyboard.press('ArrowRight');
       await expect(prompt.getByRole('listitem')).toHaveCount(2);
+      // Only the relayed note says who sent it.
+      await expect(prompt.getByTestId('artifact-timeline-prompt-relayed')).toHaveCount(1);
+      await expect(prompt.getByRole('listitem').nth(1).getByTestId('artifact-timeline-prompt-relayed')).toHaveText('Sent by the task\'s agent');
       await cards.filter({ hasText: 'v1' }).click();
       await expect(chip).toHaveText('v1');
       await page.keyboard.press('Escape');
@@ -3002,7 +3014,8 @@ test.describe('Artifacts view', () => {
       await expect(form).toBeVisible();
       await expect(form).not.toHaveAttribute('inert', '');
       await expect(view).toHaveCount(0);
-      await expect(toggle).toHaveAccessibleDescription('Show artifacts');
+      // The tip carries the shortcut's chips (#1489).
+      await expect(toggle).toHaveAccessibleDescription(/^Show artifacts/);
     };
     const closeFromForm = async () => {
       await taskWindow.getByRole('button', { name: 'Cancel' }).click();
@@ -3098,7 +3111,7 @@ test.describe('Artifacts view', () => {
 
     await expect(form).not.toHaveAttribute('inert', '');
     await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
-    await expect(page.getByTestId('artifacts-view-toggle')).toHaveAccessibleDescription('Show artifacts');
+    await expect(page.getByTestId('artifacts-view-toggle')).toHaveAccessibleDescription(/^Show artifacts/);
   });
 
   test('Escape with the focus on nothing leaves the Artifacts view and its task window open, and closes the window without it', async () => {
@@ -3117,6 +3130,244 @@ test.describe('Artifacts view', () => {
     await expect(taskWindow).toBeVisible();
     await pressOnNothing();
     await expect(taskWindow).toHaveCount(0);
+  });
+
+  test('the way back to the agent: Agent leads the corner pill and the overview, Ctrl+Shift+O toggles, a user toggle slides, and Play turns a lit tool off (#1489)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    const view = page.getByTestId('artifacts-view');
+    const agent = page.getByTestId('artifacts-view-agent');
+
+    // The slide's marker lives only as long as the animation, so a poll that starts late on a loaded
+    // runner never sees it. Every value the view wears is kept as it is set, and read back after.
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      Object.assign(window, { artifactsViewMotionSeen: seen });
+      new MutationObserver(() => {
+        const motion = document.querySelector('[data-testid="artifacts-view"]')?.getAttribute('data-motion');
+        if (motion && seen[seen.length - 1] !== motion) seen.push(motion);
+      }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-motion'] });
+    });
+    const motionSeen = () => page.evaluate(() => (window as unknown as { artifactsViewMotionSeen: string[] }).artifactsViewMotionSeen);
+
+    await test.step('the shortcut opens the view, which rises in, and the overview shows Agent', async () => {
+      await page.getByTestId('task-detail-dialog').click({ position: { x: 20, y: 10 } });
+      await page.keyboard.press('Control+Shift+O');
+      await expect(view).toBeVisible();
+      await expect.poll(motionSeen).toContain('enter');
+      await expect(view).not.toHaveAttribute('data-motion', /./);
+      await expect(agent).toBeVisible();
+      await expect(agent).toHaveText('Agent');
+      // The task's own session is running in the mock, and the mark follows it in grey.
+      await expect(agent).toHaveAttribute('data-agent-state', /working|needs-you|idle/);
+      await expect(agent).toHaveAccessibleDescription(/Working|Needs you|Idle/);
+    });
+
+    await test.step('on an artifact Agent leads the corner pill, before Timeline and Publish', async () => {
+      await page.getByTestId('artifacts-view-card').first().click();
+      await stubViewer(page);
+      // Publish shows once a Designer can publish.
+      await page.evaluate(() => {
+        (window as unknown as { __zustandStores: { config: { setState: (update: (state: { config: { artifacts?: object } }) => object) => void } } }).__zustandStores.config.setState((state) => ({
+          config: { ...state.config, artifacts: { ...state.config.artifacts, designAgent: { agent: 'claude', model: 'haiku', effort: 'low' } } },
+        }));
+      });
+      await expect(page.getByTestId('artifact-publish')).toBeVisible();
+      const order = await page.evaluate(() => ['artifacts-view-agent', 'artifacts-view-timeline', 'artifact-publish']
+        .map((testId) => document.querySelector(`[data-testid="${testId}"]`)?.getBoundingClientRect().left ?? -1));
+      expect(order.every((left) => left >= 0), JSON.stringify(order)).toBe(true);
+      expect(order[0]).toBeLessThan(order[1]);
+      expect(order[1]).toBeLessThan(order[2]);
+    });
+
+    await test.step('Play turns a lit tool off', async () => {
+      const select = page.getByTestId('artifact-tool-select');
+      await select.click();
+      await expect(select).toHaveAttribute('aria-pressed', 'true');
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'live', board: 0 }));
+      await expect(select).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.getByTestId('artifact-tool-draw')).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    await test.step('the canvas page passes the toggle on, and the view slides away to the terminal', async () => {
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'toggleView' }));
+      await expect.poll(motionSeen).toContain('exit');
+      await expect(view).toHaveCount(0);
+      await expect(page.getByTestId('task-detail-body-slot')).not.toHaveAttribute('inert', '');
+    });
+
+    await test.step('Agent closes it too', async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(agent).toBeVisible();
+      await agent.click();
+      await expect(view).toHaveCount(0);
+    });
+  });
+
+  test('a view left open in the saved state opens flat, with no slide (#1489)', async () => {
+    test.setTimeout(30_000);
+    const page = await bootBoard({ 'task-todo': [TODO_ARTIFACT] }, { todoPatch: { ...TODO_VIEW_LEFT_OPEN, swimlane_id: 'lane-planning' } });
+    await page.locator('[data-task-id="task-todo"]').getByText('Unstarted task').first().click();
+    const view = page.getByTestId('artifacts-view');
+    await expect(view).toBeVisible();
+    await expect(view).not.toHaveAttribute('data-motion', /./);
+  });
+
+  const setDesigner = (page: Page) => page.evaluate(() => {
+    (window as unknown as { __zustandStores: { config: { setState: (update: (state: { config: { artifacts?: object } }) => object) => void } } }).__zustandStores.config.setState((state) => ({
+      config: { ...state.config, artifacts: { ...state.config.artifacts, designAgent: { agent: 'claude', model: 'haiku', effort: 'low' } } },
+    }));
+  });
+
+  test('a press during the exit slide keeps the view, and a slide whose animationend never fires still closes on the fallback (#1489)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    const view = page.getByTestId('artifacts-view');
+    await page.getByTestId('task-detail-dialog').click({ position: { x: 20, y: 10 } });
+    await page.keyboard.press('Control+Shift+O');
+    await expect(view).toBeVisible();
+    await expect(view).not.toHaveAttribute('data-motion', /./);
+
+    await test.step('a second press during the slide away cancels the close', async () => {
+      // Paused, the slide never ends by itself, so the press lands well inside the 400ms fallback.
+      await page.addStyleTag({ content: '.artifacts-view-out { animation-play-state: paused !important; }' });
+      await page.keyboard.press('Control+Shift+O');
+      await expect(view).toHaveAttribute('data-motion', 'exit');
+      await page.keyboard.press('Control+Shift+O');
+      await expect(view).not.toHaveAttribute('data-motion', /./);
+      // Not a poll: a close that must not happen is watched for past the 400ms fallback that would have run it.
+      const stayedMounted = await page.evaluate(() => new Promise<boolean>((resolve) => {
+        const node = document.querySelector('[data-testid="artifacts-view"]');
+        const startedAt = performance.now();
+        const look = () => {
+          if (!node || !node.isConnected) { resolve(false); return; }
+          if (performance.now() - startedAt > 900) { resolve(true); return; }
+          requestAnimationFrame(look);
+        };
+        look();
+      }));
+      expect(stayedMounted).toBe(true);
+      await expect(view).toBeVisible();
+    });
+
+    await test.step('with no animationend the fallback timer closes the view', async () => {
+      await page.addStyleTag({ content: '.artifacts-view-out { animation: none !important; }' });
+      await page.keyboard.press('Control+Shift+O');
+      await expect(view).toHaveAttribute('data-motion', 'exit');
+      await expect(view).toHaveCount(0, { timeout: 3000 });
+    });
+  });
+
+  test('the window\'s terminal stays mounted under the view unless the view\'s drawer can hold the same session (#1489)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    const windowTerminal = page.locator('[data-testid="task-detail-terminal-dim"] .xterm');
+    await expect(windowTerminal).toHaveCount(1, { timeout: 10_000 });
+
+    await test.step('no Designer and the task\'s own session running: the drawer may hold it, so the window\'s xterm comes down', async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toBeVisible();
+      await expect(windowTerminal).toHaveCount(0);
+    });
+
+    await test.step('a Designer is set: the window\'s terminal is up again under the view', async () => {
+      await setDesigner(page);
+      await expect(page.getByTestId('artifacts-view')).toBeVisible();
+      await expect(windowTerminal).toHaveCount(1, { timeout: 10_000 });
+      await expect(page.getByTestId('task-detail-body-slot')).toHaveAttribute('inert', '');
+    });
+  });
+
+  test('the person\'s close of the view hands the keyboard to the agent terminal, by shortcut and by Agent (#1489)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    const terminalInput = '[data-testid="task-detail-terminal-dim"] .xterm-helper-textarea';
+    const terminalHasFocus = () => page.evaluate((selector) => document.activeElement?.matches(selector) ?? false, terminalInput);
+    // A Designer keeps the window's terminal mounted under the view, which is what takes the keys back.
+    await setDesigner(page);
+    await expect(page.locator(terminalInput)).toHaveCount(1, { timeout: 10_000 });
+    await page.getByTestId('task-detail-dialog').click({ position: { x: 20, y: 10 } });
+
+    await test.step('the shortcut', async () => {
+      await page.keyboard.press('Control+Shift+O');
+      await expect(page.getByTestId('artifacts-view')).toBeVisible();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      expect(await terminalHasFocus()).toBe(false);
+      await page.keyboard.press('Control+Shift+O');
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await expect.poll(terminalHasFocus).toBe(true);
+    });
+
+    await test.step('the Agent button', async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toBeVisible();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.getByTestId('artifacts-view-agent').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await expect.poll(terminalHasFocus).toBe(true);
+    });
+  });
+
+  test('the canvas is sent the toggle combo: the effective one, and none when the window does not hold the keys (#1489)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    await page.getByTestId('task-detail-dialog').click({ position: { x: 20, y: 10 } });
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+    const sentToggle = () => page.evaluate(() => {
+      const sent = (window as unknown as ViewerStubWindow).__viewerStub.toolKeys;
+      return sent.length === 0 ? 'none sent' : (JSON.parse(sent[sent.length - 1]) as { toggleView?: string }).toggleView ?? null;
+    });
+
+    await expect.poll(sentToggle).toBe('Mod+Shift+O');
+
+    await page.evaluate(() => {
+      (window as unknown as { __zustandStores: { config: { setState: (update: (state: { globalConfig: { hotkeyOverrides?: object } }) => object) => void } } }).__zustandStores.config.setState((state) => ({
+        globalConfig: { ...state.globalConfig, hotkeyOverrides: { ...state.globalConfig.hotkeyOverrides, 'taskDetail.toggleArtifacts': 'Mod+Shift+K' } },
+      }));
+    });
+    await expect.poll(sentToggle).toBe('Mod+Shift+K');
+
+    // Another window takes the keyboard, so this one no longer owns the keys and the canvas is sent none.
+    await page.evaluate(() => {
+      (window as unknown as { __zustandStores: { session: { getState: () => { setDetailTaskId: (id: string) => void } } } }).__zustandStores.session.getState().setDetailTaskId('task-todo');
+    });
+    await expect(page.getByTestId('task-detail-dialog')).toHaveCount(2);
+    await expect.poll(sentToggle).toBeNull();
+  });
+
+  test('the person\'s open from under the edit form slides in, and an agent\'s first-save open does not (#1489)', async () => {
+    test.setTimeout(60_000);
+    await test.step('from under the form', async () => {
+      const page = await bootBoard({ 'task-todo': [TODO_ARTIFACT] }, { todoPatch: TODO_VIEW_LEFT_OPEN });
+      await page.locator('[data-task-id="task-todo"]').getByText('Unstarted task').first().click();
+      await expect(page.getByTestId('task-detail-edit-scroll')).toBeVisible();
+      await expect(page.getByTestId('artifacts-view')).toHaveCount(0);
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(page.getByTestId('artifacts-view')).toHaveAttribute('data-motion', 'enter');
+      await expect(page.getByTestId('artifacts-view')).not.toHaveAttribute('data-motion', /./);
+    });
+
+    await test.step('an agent\'s first save', async () => {
+      const page = await openTaskWindow(false);
+      // Every frame of the view's life is read, since the motion attribute is gone again in 180ms.
+      await page.evaluate(() => {
+        const seen = { mounted: false, motion: false };
+        (window as unknown as { __viewMotionSeen: typeof seen }).__viewMotionSeen = seen;
+        const look = () => {
+          const node = document.querySelector('[data-testid="artifacts-view"]');
+          if (!node) return;
+          seen.mounted = true;
+          if (node.hasAttribute('data-motion') || /artifacts-view-(in|out)/.test(node.className)) seen.motion = true;
+        };
+        new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true });
+      });
+      await agentSavesFirst(page);
+      await expect(page.getByTestId('artifact-version-chip')).toHaveText('v1', { timeout: 15_000 });
+      expect(await page.evaluate(() => (window as unknown as { __viewMotionSeen: { mounted: boolean; motion: boolean } }).__viewMotionSeen))
+        .toEqual({ mounted: true, motion: false });
+    });
   });
 
   test('the right-hand views are exclusive: Artifacts closes Changes and the shell, and they close it', async () => {

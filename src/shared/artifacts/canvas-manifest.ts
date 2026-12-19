@@ -23,6 +23,18 @@ export const MAX_BOARD_OPTIONS = 12;
 export interface CanvasBoardOption {
   label: string;
   recommended?: boolean;
+  /**
+   * The owner's pick (#1495). A board with a picked option is settled: the guide collapses it to
+   * Current beside the pick and moves it to the end of the canvas, the viewer marks it Resolved,
+   * and `kangentic_artifact_read` lists it with its pick.
+   */
+  picked?: boolean;
+}
+
+/** The option the owner picked on a board, with its place, or null while the board is open. */
+export function pickedOption(board: CanvasBoard): { option: CanvasBoardOption; index: number } | null {
+  const index = (board.options ?? []).findIndex((option) => option.picked === true);
+  return index === -1 || !board.options ? null : { option: board.options[index], index };
 }
 
 export interface CanvasBoard {
@@ -33,7 +45,15 @@ export interface CanvasBoard {
   width: number;
   /** Labeled choices drawn on the board, at most one recommended. */
   options?: CanvasBoardOption[];
+  /**
+   * How the board is drawn (#1488): a wireframe for a decision about shape, which a pick
+   * redraws real in the next version. Absent is real, so "real" is never kept.
+   */
+  fidelity?: 'wireframe';
 }
+
+/** The fidelities a board may name in canvas.json. Only `wireframe` is kept on `CanvasBoard`. */
+const BOARD_FIDELITIES = ['wireframe', 'real'] as const;
 
 export interface CanvasManifest {
   boards: CanvasBoard[];
@@ -101,7 +121,7 @@ export function validateCanvasManifest(value: unknown): CanvasManifestResult {
   for (const [index, candidate] of value.boards.entries()) {
     const where = `boards[${index}]`;
     if (!isRecord(candidate)) return { error: `${where} must be an object with "file", "title" and "width".` };
-    const { file, title, width, options } = candidate;
+    const { file, title, width, options, fidelity } = candidate;
     if (typeof file !== 'string' || !isSafeRelativeFile(file) || !/\.html?$/i.test(file)) {
       return { error: `${where}.file must be a relative path to an .html file inside the canvas folder.` };
     }
@@ -128,12 +148,28 @@ export function validateCanvasManifest(value: unknown): CanvasManifestResult {
         if (option.recommended !== undefined && typeof option.recommended !== 'boolean') {
           return { error: `${where}.options[${optionIndex}].recommended must be true or false.` };
         }
-        parsed.push(option.recommended ? { label: option.label.trim(), recommended: true } : { label: option.label.trim() });
+        if (option.picked !== undefined && typeof option.picked !== 'boolean') {
+          return { error: `${where}.options[${optionIndex}].picked must be true or false.` };
+        }
+        parsed.push({
+          label: option.label.trim(),
+          ...(option.recommended ? { recommended: true } : {}),
+          ...(option.picked ? { picked: true } : {}),
+        });
       }
       if (parsed.filter((option) => option.recommended).length > 1) {
         return { error: `${where}.options marks more than one option recommended. Mark one.` };
       }
+      if (parsed.filter((option) => option.picked).length > 1) {
+        return { error: `${where}.options marks more than one option picked. A settled board marks only the owner's pick.` };
+      }
       board.options = parsed;
+    }
+    if (fidelity !== undefined) {
+      if (typeof fidelity !== 'string' || !(BOARD_FIDELITIES as readonly string[]).includes(fidelity)) {
+        return { error: `${where}.fidelity must be "wireframe" or "real".` };
+      }
+      if (fidelity === 'wireframe') board.fidelity = 'wireframe';
     }
     boards.push(board);
   }

@@ -320,7 +320,7 @@ Repository: `DesignGuideDeliveryRepository` in `src/main/db/repositories/design-
 
 ## design_agent_usage table
 
-What each Design agent session spent (#1449), one row per session. A task's Design agent is a session with no `sessions` row, so the task's own session readers never see its cost. One measured canvas run spent $10.04 of its $11.16 there. Since #1453 the same capture also writes a `usage_history` row for the session (keyed on the PTY session id, with the conversation as its lineage, as the workflow agent's are), so the Usage page counts it like any session. This table is what tells a Design agent's spend apart: the task summary's `totalCostUsd` includes its per-conversation cost, carried apart as `designAgentCostUsd`, the task report's Agents rows read it through `listForTask`, and the Usage page's Design agents card joins it to `usage_history` (`listDesignAgentGroups`).
+What each Design agent session spent (#1449), one row per session. A task's Design agent is a session with no `sessions` row, so the task's own session readers never see its cost. One measured canvas run spent $10.04 of its $11.16 there. Since #1453 the same capture also writes a `usage_history` row for the session (keyed on the PTY session id, with the conversation as its lineage, as the workflow agent's are), so the Usage page counts it like any session. This table is what tells a Design agent's spend apart: the task summary's `totalCostUsd` includes its per-conversation cost, carried apart as `designAgentCostUsd`, the task report's Agents rows read it through `listForTask`, and the Usage page's Designers card joins it to `usage_history` (`listDesignAgentGroups`).
 
 | Column | Type | Constraints | Default |
 |--------|------|-------------|---------|
@@ -427,6 +427,9 @@ Durable activity-disposition ledger. One row per continuous span a session spent
 | exit_trigger | TEXT | | NULL |
 | recorded_at | TEXT | NOT NULL | |
 | reason_kind | TEXT | | NULL |
+| agent | TEXT | NOT NULL | `'task'` |
+
+`agent` is which of the task's agents the row is: `task` for its own agent, `design` for its Design agent (#1497). A Design agent runs as a transient session under a made-up task id and has no `sessions` row, so its rows carry the real task's id in `task_id` and `agent` tells them apart. `getForTask` reads one agent at a time, the task's own by default, and `getActivityTotals` reads only `task` rows, so a Design agent's time stays out of the Usage page and the task report. A Command Terminal and a workflow's own agent write no rows. Rows from before the column read as `task`. With no `sessions` row to read an end from, a Design agent interval a quit or a crash left open is closed by `closeIntervalsLeftOpen` at its own start, with `app-crash`.
 
 `reason_kind` is what kept the session in the state: the activity reason's kind when the interval opened (`tool`, `subagent`, `background-shell`, `turn-active`, `idle`, `permission`), NULL on rows written before the column. A thinking span is also split where its reason crosses into or out of `background-shell` (`exit_trigger` / `enter_trigger` `reason:background-shell` and `reason:turn-work`), so the time an ended turn's hung command held a session is a row of its own. Splitting on every kind change would write a row per tool call. A session seeded `thinking` at its spawn (its prompt rode the command line) opens an `active` interval with `enter_trigger` `seed`, once, even when the seed is emitted again; before, that whole first turn went unrecorded (one run's review sessions recorded 38 of 709 minutes).
 

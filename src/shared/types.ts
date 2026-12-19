@@ -997,7 +997,17 @@ export interface LocalArtifactVersion {
   pdf?: string;
   /** What the owner asked for, one entry per note. Absent when nothing was recorded. */
   prompt?: string[];
+  /**
+   * Who sent each `prompt` entry, in the same order. Absent when the owner sent every one, so a
+   * version saved before #1495 reads as the owner's.
+   */
+  promptFrom?: ArtifactNoteSender[];
+  /** The id of the column the task was in when this version was saved. Absent before #1495. */
+  savedInLane?: string;
 }
+
+/** Who sent a note on an artifact: the owner in the Artifacts view, or the task's agent relaying the owner's words. */
+export type ArtifactNoteSender = 'owner' | 'task_agent';
 
 /**
  * A local artifact (#1370), as its `artifact.json` holds it under
@@ -1021,6 +1031,8 @@ export interface LocalArtifact {
   nextVersion: number;
   /** Notes sent since the last new version, which takes them as its `prompt`. */
   pendingPrompt?: string[];
+  /** Who sent each `pendingPrompt` entry, in the same order. Absent when the owner sent every one. */
+  pendingPromptFrom?: ArtifactNoteSender[];
   /** Where the Design agent last published it, and which version that was. Absent until a publish. */
   published?: LocalArtifactPublished;
   createdAt: string;
@@ -8863,6 +8875,12 @@ export interface AgentParser {
    */
   takeSpawnFolderTrust?(sessionId: string): SpawnFolderTrust | null;
   /**
+   * Optional: which major's activity plugin the command built for this session wired. Taken
+   * once at spawn onto the session row; the adapter forgets it there, or at `removeHooks` for a
+   * command never spawned. See `AgentAdapter.takeSpawnPluginMajor`.
+   */
+  takeSpawnPluginMajor?(sessionId: string): SpawnPluginMajor | null;
+  /**
    * Optional: whether closing the agent's console on this platform is itself a
    * graceful exit for it (it runs its own shutdown: hooks, transcript, state),
    * measured, not assumed. When true, ending the session closes the console
@@ -8956,7 +8974,7 @@ export interface AgentParser {
    * Optional: the startup screen waits on the user and Kangentic does not try to
    * stop it. See `AgentAdapter.startupScreenWaitsOnUser`.
    */
-  startupScreenWaitsOnUser?(screen: AgentStartupScreen): boolean;
+  startupScreenWaitsOnUser?(screen: AgentStartupScreen, facts: StartupScreenFacts): boolean;
   /**
    * Optional: why Kangentic's own keys must wait, read from the screen the
    * terminal shows now, or null. See `AgentAdapter.promptHoldingKeys`.
@@ -9963,6 +9981,7 @@ export interface SpawnRemote {
  * launch that never started gets (`src/main/pty/agent-launch-report.ts`).
  * `open` is a resume because a person opened the task on the desktop, and
  * `phone_open` the same resume because they opened it on a paired phone.
+ * `agent` is a resume an agent made at the owner's request (`kangentic_resume_task`).
  */
 export type LaunchStartPath =
   | 'board'
@@ -9974,6 +9993,7 @@ export type LaunchStartPath =
   | 'retry'
   | 'open'
   | 'phone_open'
+  | 'agent'
   // The Artifacts view's Design agent (#1370), a hidden transient session in a task's worktree.
   | 'design_agent'
   // A shell pane (#1302). It runs no agent, so no launch report ever carries it.
@@ -10043,6 +10063,23 @@ export type SessionIdHookLoadEvidence = 'events' | 'setup' | 'none' | 'replaced'
  * Every word but `confirmed` means the session ran without the hooks.
  */
 export type SpawnHookTrust = 'confirmed' | 'not_confirmed' | 'read_failed' | 'unread' | 'stale' | 'setup_failed' | 'no_hooks';
+
+/**
+ * Which major's activity plugin a spawn's command wired (`AgentParser.takeSpawnPluginMajor`), for an
+ * agent whose majors take different plugins: `1` or `2`, or `none` when it wired none (a remote server,
+ * no events pipeline). A late or missing id then says whether a CLI of one major ran another's plugin
+ * (Sentry DESKTOP-3A).
+ */
+export type SpawnPluginMajor = '1' | '2' | 'none';
+
+/**
+ * What the session layer knew about a spawn when it asks whether a startup screen waits on the
+ * user (`AgentAdapter.startupScreenWaitsOnUser`). `hookTrust` is the session's own
+ * `SpawnHookTrust`, null for an agent that reads none.
+ */
+export interface StartupScreenFacts {
+  hookTrust: SpawnHookTrust | null;
+}
 
 /**
  * What came of recording folder trust ahead of a spawn (`AgentParser.takeSpawnFolderTrust`), for an agent
@@ -10708,7 +10745,24 @@ export interface BoardConfig {
    * representation, so `buildBoardConfigFromDb` must carry it across.
    */
   stopScript?: string;
+  /**
+   * How to serve the app from a task's worktree, for its Design agent to capture
+   * (`src/main/design-serve/`). Kangentic runs `command` in the worktree when the
+   * task's Design agent starts, with `{{port}}` in `command` and `url` filled with a
+   * port it reserved, waits for the port to listen, and opens the task's Browser
+   * pane on `url`. Team-shared, and `kangentic.local.json` replaces it whole. No DB
+   * representation, so `buildBoardConfigFromDb` carries it across. Format 6.
+   */
+  serve?: BoardServeConfig;
   _modifiedBy?: string;
+}
+
+/** A project's serve command (`BoardConfig.serve`). Both are required and non-empty. */
+export interface BoardServeConfig {
+  /** A shell command run in the task's worktree; `{{port}}` is the reserved port. */
+  command: string;
+  /** The page the Browser pane opens once the port listens; `{{port}}` is the same port. */
+  url: string;
 }
 
 /**

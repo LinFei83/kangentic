@@ -75,6 +75,11 @@ msgstr "Added {age}"
 msgid "Added from {origin}"
 msgstr "Added from {origin}"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
+msgctxt "the task agent button in the Artifacts view"
+msgid "Agent"
+msgstr "Agent"
+
 #: src/renderer/components/artifacts/view/FloatingPill.tsx
 msgid "All artifacts"
 msgstr "All artifacts"
@@ -127,6 +132,10 @@ msgstr "Canvas tools"
 #: src/renderer/components/artifacts/view/ArtifactNoAgentRow.tsx
 msgid "Choose agent"
 msgstr "Choose agent"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Click and type in this board"
+msgstr "Click and type in this board"
 
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 msgid "Click or circle it, then type or speak."
@@ -228,8 +237,8 @@ msgid "Delete v{versionNumber}"
 msgstr "Delete v{versionNumber}"
 
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
-msgid "Design agent"
-msgstr "Design agent"
+msgid "Designer"
+msgstr "Designer"
 
 #: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
 msgctxt "canvas tool"
@@ -276,6 +285,7 @@ msgstr "Held for the next agent"
 msgid "Hotkey"
 msgstr "Hotkey"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 msgid "Idle"
 msgstr "Idle"
@@ -321,6 +331,7 @@ msgstr "Live"
 msgid "Message about {artifactName}"
 msgstr "Message about {artifactName}"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 msgid "Needs you"
 msgstr "Needs you"
@@ -345,6 +356,10 @@ msgstr "No prompt"
 msgid "No versions"
 msgstr "No versions"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
+msgid "Not running"
+msgstr "Not running"
+
 #: src/renderer/components/artifacts/view/MarkNoteField.tsx
 msgid "Note {number}"
 msgstr "Note {number}"
@@ -352,6 +367,11 @@ msgstr "Note {number}"
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
 msgid "Notes"
 msgstr "Notes"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "design decision not yet settled"
+msgid "Open"
+msgstr "Open"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 msgid "Open here"
@@ -477,6 +497,11 @@ msgstr "Reset zoom to 100%"
 msgid "Resize the agent drawer"
 msgstr "Resize the agent drawer"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "design decision settled"
+msgid "Resolved"
+msgstr "Resolved"
+
 #: src/renderer/components/artifacts/publish-toasts.ts
 msgid "Retry"
 msgstr "Retry"
@@ -487,8 +512,8 @@ msgid "Select"
 msgstr "Select"
 
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
-msgid "Send a message to the Design agent"
-msgstr "Send a message to the Design agent"
+msgid "Send a message to the Designer"
+msgstr "Send a message to the Designer"
 
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
 msgid "Send a message to the task's agent"
@@ -505,6 +530,10 @@ msgstr "Send notes to the agent"
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
 msgid "Sending"
 msgstr "Sending"
+
+#: src/renderer/components/artifacts/view/ArtifactTimeline.tsx
+msgid "Sent by the task's agent"
+msgstr "Sent by the task's agent"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 msgid "Sent to the host"
@@ -555,12 +584,12 @@ msgid "The Artifacts view"
 msgstr "The Artifacts view"
 
 #: src/renderer/components/artifacts/publish-toasts.ts
-msgid "The Design agent finished without a link."
-msgstr "The Design agent finished without a link."
+msgid "The Designer finished without a link."
+msgstr "The Designer finished without a link."
 
 #: src/renderer/components/artifacts/publish-toasts.ts
-msgid "The Design agent stopped before it published."
-msgstr "The Design agent stopped before it published."
+msgid "The Designer stopped before it published."
+msgstr "The Designer stopped before it published."
 
 #: src/renderer/components/artifacts/view/use-artifact-picture-menu.ts
 msgid "The page did not finish drawing."
@@ -626,10 +655,15 @@ msgstr "Video"
 msgid "What should change here?"
 msgstr "What should change here?"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Wireframe"
+msgstr "Wireframe"
+
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 msgid "Without leaving the canvas."
 msgstr "Without leaving the canvas."
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 msgid "Working"
 msgstr "Working"

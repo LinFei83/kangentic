@@ -13,9 +13,8 @@
  */
 
 import type { IpcContext } from '../../ipc/ipc-context';
-import type { ArtifactBoardSize, ArtifactImageInput, ArtifactNoteInput, ArtifactNoteRect, ArtifactSendInput, ArtifactSendResult, LocalArtifact } from '../../../shared/types';
-import { CANVAS_MANIFEST_FILE } from '../../../shared/artifacts/canvas-manifest';
-import { VIEWER_MAX_STROKES } from '../../../shared/artifacts/artifact-viewer-protocol';
+import type { ArtifactImageInput, ArtifactNoteSender, ArtifactSendInput, ArtifactSendResult, LocalArtifact } from '../../../shared/types';
+import { CANVAS_MANIFEST_FILE, type CanvasBoard } from '../../../shared/artifacts/canvas-manifest';
 import { MAX_MESSAGE_IMAGES, latestVersion } from '../../../shared/artifacts/local-artifacts';
 import { RefusalError } from '../../../shared/error-reporting/refusal';
 import { handOverHeldMessages, holdTaskMessage, isHeldRowClaimed } from '../../held-messages/held-messages';
@@ -28,18 +27,19 @@ import { translatePasteSubmitError } from '../../ipc/helpers/paste-error-message
 import { PasteSubmitError } from '../../pty/terminal-submit';
 import { agentPathsForProjectPath } from '../../remote/host-paths';
 import { agentRegistry } from '../../agent/agent-registry';
-import { buildEditMessage, buildNotesMessage, type ArtifactMessageBrief, type ArtifactMessageFiles, type ArtifactMessageImage } from './artifact-messages';
+import { buildEditMessage, buildNotesMessage, type ArtifactMessageBrief, type ArtifactMessageFiles, type ArtifactMessageImage, type WireframeBoard } from './artifact-messages';
+import { designKitLineFor } from './design-kit';
+import { designServeLineFor, joinDesignLines } from '../../design-serve/design-serve';
 import { closeArtifactBuild } from './artifact-builds';
 import { forgetArtifactSend, noteArtifactLanded, noteArtifactSent } from './artifact-answer-turns';
-import { listedBoards } from './canvas-manifest-file';
+import { listedBoards, wireframeBoardsOf } from './canvas-manifest-file';
 import { designAgentBrief, forgetBriefing } from '../design-agent-prompt';
 import { guideDelivery, type GuideConversation } from '../design-guide-delivery';
 import { designGuideText } from '../../../shared/artifacts/design-guide';
 import { createChokepointReporter } from '../../analytics/handled-report';
 import type { LocalArtifactStore } from './local-artifact-store';
+import { checkedNotes, isFiniteNumber } from './artifact-note-input';
 
-const MAX_NOTES = 50;
-const MAX_NOTE_CHARS = 4_000;
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
 
 /** A held message's conversation: the next agent's, which exists nowhere yet. */
@@ -56,52 +56,12 @@ export interface ArtifactDeliveryScope {
   drawingFolder?: () => string | null;
 }
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function checkedRect(value: unknown): ArtifactNoteRect | undefined {
-  const rect = typeof value === 'object' && value !== null ? value as Record<string, unknown> : null;
-  return rect && isFiniteNumber(rect.x) && isFiniteNumber(rect.y) && isFiniteNumber(rect.width) && isFiniteNumber(rect.height)
-    ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-    : undefined;
-}
-
-function checkedBoardSize(value: unknown): ArtifactBoardSize | undefined {
-  const size = typeof value === 'object' && value !== null ? value as Record<string, unknown> : null;
-  return size && isFiniteNumber(size.width) && isFiniteNumber(size.height) && size.width > 0 && size.height > 0
-    ? { width: size.width, height: size.height }
-    : undefined;
-}
-
-/** The renderer's notes, checked: a malformed note never reaches the agent's prompt. */
-export function checkedNotes(value: unknown): ArtifactNoteInput[] {
-  if (!Array.isArray(value)) return [];
-  const notes: ArtifactNoteInput[] = [];
-  for (const entry of value.slice(0, MAX_NOTES)) {
-    if (typeof entry !== 'object' || entry === null) continue;
-    const note = entry as Record<string, unknown>;
-    if (typeof note.text !== 'string' || note.text.trim() === '' || !isFiniteNumber(note.number)) continue;
-    const board = isFiniteNumber(note.board) && note.board >= 0 ? Math.floor(note.board) : null;
-    const rect = checkedRect(note.rect);
-    const drawn = Array.isArray(note.drawn)
-      ? note.drawn.slice(0, VIEWER_MAX_STROKES).map(checkedRect).filter((shape): shape is ArtifactNoteRect => shape !== undefined)
-      : [];
-    const boardSize = drawn.length > 0 ? checkedBoardSize(note.boardSize) : undefined;
-    notes.push({
-      number: Math.floor(note.number),
-      text: note.text.slice(0, MAX_NOTE_CHARS),
-      board,
-      ...(typeof note.boardTitle === 'string' ? { boardTitle: note.boardTitle.slice(0, 200) } : {}),
-      ...(typeof note.selector === 'string' ? { selector: note.selector.slice(0, 300) } : {}),
-      ...(typeof note.elementText === 'string' ? { elementText: note.elementText.slice(0, 120) } : {}),
-      ...(rect ? { rect } : {}),
-      ...(drawn.length > 0 ? { drawn } : {}),
-      ...(boardSize ? { boardSize } : {}),
-      ...(note.version === 'original' || (isFiniteNumber(note.version) && note.version >= 1) ? { version: note.version === 'original' ? 'original' as const : Math.floor(note.version) } : {}),
-    });
-  }
-  return notes;
+/**
+ * What only main says about a send, never read from the renderer's input: who sent the notes.
+ * The task's agent relays the owner's words with `kangentic_artifact_notes`.
+ */
+export interface ArtifactSendOptions {
+  from?: ArtifactNoteSender;
 }
 
 interface CheckedSendInput extends ArtifactSendInput {
@@ -199,20 +159,23 @@ async function originalBoardCount(scope: ArtifactDeliveryScope, artifact: LocalA
  * Where the agent finds the files of the version the notes are on, and each board's file. Null for
  * an Original, whose readable copy only kangentic_artifact_read explains, and when nothing is saved.
  */
-async function notedFiles(scope: ArtifactDeliveryScope, artifact: LocalArtifact, input: ArtifactSendInput): Promise<ArtifactMessageFiles | null> {
+async function notedVersion(scope: ArtifactDeliveryScope, artifact: LocalArtifact, input: ArtifactSendInput): Promise<{ files: ArtifactMessageFiles | null; wireframeBoards: WireframeBoard[] }> {
   const version = input.version ?? latestVersion(artifact);
-  if (input.kind !== 'notes' || typeof version !== 'number' || !artifact.versions.some((entry) => entry.number === version)) return null;
+  if (input.kind !== 'notes' || typeof version !== 'number' || !artifact.versions.some((entry) => entry.number === version)) return { files: null, wireframeBoards: [] };
   const { store } = scope;
   const folder = store.contentFolder(scope.taskId, artifact.id, version);
   // A host store already holds host paths; a local one is this computer's, the agent's own.
   const agentFolder = store.location === 'host' ? folder : agentPathsForProjectPath(scope.projectPath).toAgent(folder);
-  let boardFiles: string[] = [];
+  let boards: CanvasBoard[] = [];
   try {
-    boardFiles = listedBoards(await store.readFile(scope.taskId, artifact.id, version, CANVAS_MANIFEST_FILE)).map((board) => board.file);
+    boards = listedBoards(await store.readFile(scope.taskId, artifact.id, version, CANVAS_MANIFEST_FILE));
   } catch {
     // report-ok: the board files only save the agent a look. Without them it finds each board in the folder named above
   }
-  return { folder: agentFolder, boardFiles };
+  return {
+    files: { folder: agentFolder, boardFiles: boards.map((board) => board.file) },
+    wireframeBoards: wireframeBoardsOf(boards),
+  };
 }
 
 /** The Design agent's drawing folder as it reads it: the host's for a project on one. Edits anywhere else are refused. */
@@ -243,7 +206,7 @@ const artifactPromptReporter = createChokepointReporter('local_artifacts');
  * written first, since an agent may save before the send returns, and taken back when it fails.
  * A prompt that could not be written never stops the send: the version then says "No prompt".
  */
-async function keepingPrompt(scope: ArtifactDeliveryScope, input: ArtifactSendInput & { artifactId: string }, deliver: () => Promise<void>): Promise<void> {
+async function keepingPrompt(scope: ArtifactDeliveryScope, input: ArtifactSendInput & { artifactId: string }, from: ArtifactNoteSender, deliver: () => Promise<void>): Promise<void> {
   const notes = input.notes.map((note) => note.text.trim());
   const keep = async (work: () => Promise<void>): Promise<void> => {
     if (notes.length === 0) return;
@@ -253,11 +216,11 @@ async function keepingPrompt(scope: ArtifactDeliveryScope, input: ArtifactSendIn
       artifactPromptReporter.report(error, { tags: { stage: 'prompt' } });
     }
   };
-  await keep(() => scope.store.addPendingPrompt(scope.taskId, input.artifactId, notes));
+  await keep(() => scope.store.addPendingPrompt(scope.taskId, input.artifactId, notes, from));
   try {
     await deliver();
   } catch (caught) {
-    await keep(() => scope.store.dropPendingPrompt(scope.taskId, input.artifactId, notes));
+    await keep(() => scope.store.dropPendingPrompt(scope.taskId, input.artifactId, notes, from));
     throw caught;
   }
 }
@@ -271,8 +234,13 @@ const lastDelivery = new Map<string, Promise<unknown>>();
  * They reach it one at a time and in order, or two pastes would mix in its
  * prompt. One that fails does not stop the next.
  */
-export function sendArtifactMessage(context: IpcContext, scope: ArtifactDeliveryScope, rawInput: unknown): Promise<ArtifactSendResult> {
-  return inDeliveryOrder(scope.projectId, scope.taskId, () => deliverArtifactMessage(context, scope, rawInput));
+export function sendArtifactMessage(context: IpcContext, scope: ArtifactDeliveryScope, rawInput: unknown, options: ArtifactSendOptions = {}): Promise<ArtifactSendResult> {
+  return inDeliveryOrder(scope.projectId, scope.taskId, () => deliverArtifactMessage(context, scope, rawInput, options));
+}
+
+/** Whether a delivery to the task's agent is still on its way: waiting its turn, starting the agent, or pasting. */
+export function deliveryInFlight(projectId: string, taskId: string): boolean {
+  return lastDelivery.has(`${projectId}:${taskId}`);
 }
 
 /** Run `deliver` after every delivery asked for before it on the task, a Publish's paste included. */
@@ -305,8 +273,10 @@ async function taskAgentTarget(context: IpcContext, taskId: string): Promise<Tas
   return taskSendTarget(context, taskId);
 }
 
-async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDeliveryScope, rawInput: unknown): Promise<ArtifactSendResult> {
+async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDeliveryScope, rawInput: unknown, options: ArtifactSendOptions): Promise<ArtifactSendResult> {
   const input = checkedInput(rawInput);
+  const from = options.from ?? 'owner';
+  const relayedByTaskAgent = from === 'task_agent';
   const artifact = await scope.store.get(scope.taskId, input.artifactId);
   if (!artifact) throw new RefusalError('That artifact is gone.');
   if (input.kind === 'edit' && !artifact.original) throw new RefusalError('That artifact has no Original to build from.');
@@ -322,7 +292,7 @@ async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDelive
     if (input.kind === 'notes' && input.notes.length === 0) {
       throw new RefusalError(target.outcome === 'sent' ? AGENT_STARTING_REFUSAL : 'An image needs a running agent. Start the task first.');
     }
-    const message = messageFor(input, artifact, null, { guide: guideDelivery(scope.projectId, null, guide, NO_CONVERSATION).guide, originalBoards });
+    const message = messageFor(input, artifact, null, { guide: guideDelivery(scope.projectId, null, guide, NO_CONVERSATION).guide, originalBoards, relayedByTaskAgent });
     // A second press of Edit before an agent runs asks for the same thing
     // again. The next agent gets one copy, not two.
     const alreadyHeld = new SentSessionMessageRepository(getProjectDb(scope.projectId))
@@ -352,7 +322,7 @@ async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDelive
       handOverHeldMessages(context, hold);
       return held;
     }
-    await keepingPrompt(scope, input, async () => {
+    await keepingPrompt(scope, input, from, async () => {
       const outcome = holdTaskMessage(context, { ...hold, message });
       if (outcome.status === 'refused') throw new RefusalError(outcome.error);
       noteHeldSend(outcome.rowId);
@@ -369,13 +339,24 @@ async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDelive
   const agentName = context.sessionManager.getSessionAgentName(sessionId);
   const adapter = agentName ? agentRegistry.get(agentName) : undefined;
   const guideNow = guideDelivery(scope.projectId, sessionId, guide, guideConversationOf(context, sessionId));
+  // Both read the project's files, on its host for a remote one, so they go together.
+  const [noted, kitLine, serveLine] = await Promise.all([
+    notedVersion(scope, artifact, input),
+    designKitLineFor(scope.projectPath),
+    // Only a Design agent has a served build (#1495); the task's own agent is told nothing about one.
+    designSessionId ? designServeLineFor(scope.projectPath, scope.taskId) : Promise.resolve(null),
+  ]);
+  const designKit = joinDesignLines(kitLine, serveLine);
   const payload = messageFor(input, artifact, files.capture?.agentPath ?? null, {
     brief: designSessionId ? designAgentBrief(designSessionId) : null,
     guide: guideNow.guide,
     originalBoards,
-    files: await notedFiles(scope, artifact, input),
+    files: noted.files,
+    wireframeBoards: noted.wireframeBoards,
+    designKit,
     drawingFolder: designSessionId ? agentDrawingFolder(scope) : null,
     callsRunInOrder: adapter?.runsCallsInOrder === true,
+    relayedByTaskAgent,
   }, files.images.map((image) => ({ number: image.number, path: image.file.agentPath })));
   const verifier = adapter?.getSubmissionVerifier?.('paste') ?? undefined;
   // The notes ask for a new version, even when the agent takes them inside the turn it is in.
@@ -385,11 +366,12 @@ async function deliverArtifactMessage(context: IpcContext, scope: ArtifactDelive
   const answerSend = { projectId: scope.projectId, taskId: scope.taskId, artifactId: input.artifactId, sessionId };
   noteArtifactSent(answerSend);
   try {
-    await keepingPrompt(scope, input, () => context.terminalSubmit.submitContent(sessionId, payload, {
+    await keepingPrompt(scope, input, from, () => context.terminalSubmit.submitContent(sessionId, payload, {
       bracketed: true,
       source: 'artifact-notes',
-      // A person's own notes on an artifact they are looking at. An Edit with none is Kangentic's text.
-      ...(input.notes.length > 0 || files.images.length > 0 ? { origin: 'person' as const } : {}),
+      // A person's own notes on an artifact they are looking at. An Edit with none is Kangentic's
+      // text, and so is a relay: the task's agent sent it, so it never reads as the owner typing.
+      ...(!relayedByTaskAgent && (input.notes.length > 0 || files.images.length > 0) ? { origin: 'person' as const } : {}),
       verifier,
       // At the Enter, not the resolve: the proof it submitted can come after the tool result that took it.
       onEntered: () => noteArtifactLanded(answerSend),

@@ -52,8 +52,9 @@ contract was kept in sync across three files by prose comments alone.
   lane). When that lane is unknowable (create, promote, MCP create, unarchive), the destination
   the user chose is the fallback - never a lane no dialog ever showed.
 - In-place restarts of an EXISTING session (`resumeTaskSession` in `handlers/session-resume.ts`,
-  which the `SESSION_RESUME` handler, a phone resume of a paused task and `resumeTaskOnOpen` all
-  call, and `restartSessionForSettingsChange` in `handlers/session-reconcile.ts`) are allowlisted
+  which the `SESSION_RESUME` handler, a phone resume of a paused task, `resumeTaskOnOpen` and an
+  agent's `kangentic_resume_task` (`resumeTaskForAgent`, `handlers/session-resume-for-agent.ts`)
+  all call, and `restartSessionForSettingsChange` in `handlers/session-reconcile.ts`) are allowlisted
   direct engine calls; they are not first-spawn entry points.
 - **Opening a task resumes it only with `plainResume`.** `resumeTaskOnOpen`
   (`handlers/session-resume-on-open.ts`) lifts an idle pause when a person opens the task, on the
@@ -218,7 +219,8 @@ Transient Command Terminal sessions (`transient-sessions.ts`), a workflow's own 
 (`workflows/workflow-agent.ts`, transient, on the Workflow agent setting's agent, read-only where
 the adapter can enforce it), a task's Design agent (`artifacts/design-agent.ts`, transient and
 hidden, on the Design agent setting's agent, model, effort and permission), the shell pane (`shell-pane/shell-pane-service.ts`, the user's own
-shell with no agent and no command), and the raw `SESSION_SPAWN` passthrough are not task-agent
+shell with no agent and no command), a Design agent's served build (`design-serve/design-serve.ts`, a
+hidden shell that types the project's `serve` command, with no agent), and the raw `SESSION_SPAWN` passthrough are not task-agent
 spawns; they are allowlisted with reasons in the test. The workflow agent still builds its command, so it runs `ensureTrust` and `resolveShimLaunch`
 first like every other builder. The renderer never spawns directly.
 

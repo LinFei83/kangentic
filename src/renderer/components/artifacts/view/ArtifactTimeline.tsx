@@ -14,6 +14,7 @@ import type { ArtifactTimelineState } from './use-artifact-timeline';
 import { useArtifactStills } from './use-artifact-stills';
 import { ArtifactPictureMenu } from './ArtifactPictureMenu';
 import { useArtifactPictureMenu } from './use-artifact-picture-menu';
+import { FLOAT_SURFACE_CLASS } from './floating-pill-classes';
 
 const VIEW_KEYS: Readonly<Record<string, ViewerViewKey>> = { ArrowLeft: 'left', ArrowRight: 'right', Enter: 'enter', Escape: 'escape' };
 
@@ -127,6 +128,13 @@ export function ArtifactTimeline({ projectId, artifact, timeline, ownsKeys, shor
   const current = stops[index];
   const origin = originName(artifact);
   const prompt = current?.prompt ?? [];
+  // A note the task's agent relayed for the owner (kangentic_artifact_notes) says so under it.
+  const sentByTaskAgent = (noteIndex: number): boolean => current?.promptFrom[noteIndex] === 'task_agent';
+  const relayedLine = (
+    <span className="block text-xs text-fg-muted" data-testid="artifact-timeline-prompt-relayed">
+      <Trans>Sent by the task's agent</Trans>
+    </span>
+  );
   const noPrompt = current?.version === 'original' ? t`Added from ${origin}` : t`No prompt`;
   const aroundPrompt = short ? AROUND_PROMPT_PX - PICTURES_PX : AROUND_PROMPT_PX;
   const promptRows = Math.max(MIN_PROMPT_ROWS, Math.min(MAX_PROMPT_ROWS, Math.floor((viewHeight - aroundPrompt) / PROMPT_ROW_PX)));
@@ -134,7 +142,7 @@ export function ArtifactTimeline({ projectId, artifact, timeline, ownsKeys, shor
 
   return (
     <div
-      className="pointer-events-auto w-full min-w-0 max-w-[632px] justify-self-center rounded-[14px] border border-edge bg-surface-raised px-[15px] pb-3.5 pt-2.5 shadow-lg"
+      className={`pointer-events-auto w-full min-w-0 max-w-[632px] justify-self-center rounded-[14px] border border-transparent ${FLOAT_SURFACE_CLASS} px-[15px] pb-3.5 pt-2.5`}
       // A press on the window's chrome goes to its terminal, and stops a prompt being selected.
       {...{ [KEEPS_PANE_FOCUS_ATTRIBUTE]: '' }}
       data-testid="artifact-timeline"
@@ -261,13 +269,21 @@ export function ArtifactTimeline({ projectId, artifact, timeline, ownsKeys, shor
               className={`h-full select-text overflow-y-auto pl-2.5 pr-1.5 text-[13px] leading-[19px] [overflow-wrap:anywhere] ${prompt.length > 0 ? 'text-fg' : 'text-fg-muted'}`}
               data-testid="artifact-timeline-prompt-text"
             >
-              {prompt.length === 0 ? noPrompt : prompt.length === 1 ? <p className="whitespace-pre-wrap">{prompt[0]}</p> : (
+              {prompt.length === 0 ? noPrompt : prompt.length === 1 ? (
+                <>
+                  <p className="whitespace-pre-wrap">{prompt[0]}</p>
+                  {sentByTaskAgent(0) && relayedLine}
+                </>
+              ) : (
                 <ol className="flex flex-col gap-1.5">
                   {prompt.map((note, noteIndex) => (
                     // Notes are text alone and never reorder.
                     <li key={noteIndex} className="flex gap-2.5">
                       <span className="w-2.5 flex-shrink-0 text-right tabular-nums text-fg-muted">{noteIndex + 1}</span>
-                      <span className="min-w-0 flex-1 whitespace-pre-wrap">{note}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block whitespace-pre-wrap">{note}</span>
+                        {sentByTaskAgent(noteIndex) && relayedLine}
+                      </span>
                     </li>
                   ))}
                 </ol>

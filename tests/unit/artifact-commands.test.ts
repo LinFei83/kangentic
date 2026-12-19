@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProjectMigrations } from '../../src/main/db/migrations/project-schema';
 import { SwimlaneRepository } from '../../src/main/db/repositories/swimlane-repository';
 import { TaskRepository } from '../../src/main/db/repositories/task-repository';
-import { handleArtifactDelete, handleArtifactList, handleArtifactOpen, handleArtifactOriginal, handleArtifactPicture, handleArtifactRead, handleArtifactRename, handleArtifactSave, localArtifactsMoveRefusal, MAX_CARD_NAME_LENGTH } from '../../src/main/agent/commands/artifact-commands';
+import { handleArtifactDelete, handleArtifactKit, handleArtifactList, handleArtifactNotes, handleArtifactOpen, handleArtifactOriginal, handleArtifactPicture, handleArtifactRead, handleArtifactRename, handleArtifactSave, localArtifactsMoveRefusal, MAX_CARD_NAME_LENGTH } from '../../src/main/agent/commands/artifact-commands';
 import { closeArtifactsView } from '../../src/main/artifacts/artifacts-view-state';
 import { artifactPicture, draftPicture, PictureCaptureFailed, PictureSelectorMiss } from '../../src/main/artifacts/local/artifact-still';
 import { closeArtifactServer } from '../../src/main/artifacts/local/artifact-server';
@@ -19,11 +19,21 @@ import { LocalArtifactRefusal, LocalArtifactStore } from '../../src/main/artifac
 import { drawingsFsFor, hostUnavailableRefusal, localArtifactEvents } from '../../src/main/artifacts/local/local-artifact-service';
 import { localArtifactFs } from '../../src/main/artifacts/local/artifact-fs';
 import { closeArtifactBuild } from '../../src/main/artifacts/local/artifact-builds';
-import { ARTIFACT_ROUTING_LINE, DESIGN_SAVED_ROUTING_LINE, READ_ROUTING_LINE } from '../../src/main/artifacts/design-roles';
+import { RefusalError } from '../../src/shared/error-reporting/refusal';
+import {
+  ARTIFACT_ROUTING_LINE,
+  DESIGN_SEND_REFUSALS,
+  DESIGN_SAVED_ROUTING_LINE,
+  OUTSIDE_ARTIFACT_ROUTING_LINE,
+  OUTSIDE_DESIGN_SAVED_ROUTING_LINE,
+  OUTSIDE_READ_ROUTING_LINE,
+  READ_ROUTING_LINE,
+} from '../../src/main/artifacts/design-roles';
 import { linkBoardManifest } from '../../src/main/artifacts/local/artifact-originals';
 import { MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_VERSION_BYTES } from '../../src/shared/artifacts/local-artifacts';
 import { MAX_BOARD_TITLE_LENGTH } from '../../src/shared/artifacts/canvas-manifest';
 import { agentPathsForProject } from '../../src/main/remote/host-paths';
+import { MAX_KIT_FRAGMENTS, type PageKit } from '../../src/main/artifacts/local/page-serializer';
 import type { CommandContext } from '../../src/main/agent/commands/types';
 import type { LocalArtifactsChangedEvent, Task } from '../../src/shared/types';
 
@@ -37,6 +47,27 @@ vi.mock('../../src/main/artifacts/local/artifact-actions', async (importOriginal
   ...await importOriginal<typeof import('../../src/main/artifacts/local/artifact-actions')>(),
   servedViewerUrl: vi.fn(async () => (query: Record<string, string>) => `http://127.0.0.1/viewer?${new URLSearchParams(query)}`),
 }));
+
+// What Kangentic serves for a task is another subsystem's state (design-serve); here it is read back from a stand-in.
+const designServe = vi.hoisted(() => ({
+  servedBuildFor: vi.fn(),
+  servedBuilds: vi.fn(),
+  hasServeCommand: vi.fn(),
+  NO_SERVE_LINE: 'This project names no serve command, so Kangentic serves no page to capture. '
+    + 'Draw Current from a screenshot of the app, added with kangentic_artifact_original and path, and the options as wireframes beside it.',
+}));
+vi.mock('../../src/main/design-serve/design-serve', () => designServe);
+
+/** The parts of a served build the kit tool reads. */
+interface ServedBuildStub {
+  taskId: string;
+  url: string;
+  buildKey: string;
+  commit: string;
+  dirty: boolean;
+  startedAt: string;
+  state: 'starting' | 'ready' | 'failed';
+}
 
 function makeContext(db: Database.Database, projectPath: string, callerTaskId: string | undefined): CommandContext & { onTaskPrLinkChanged: ReturnType<typeof vi.fn> } {
   return {
@@ -436,6 +467,29 @@ describe('local artifact MCP handlers', () => {
       expect((await handleArtifactSave({ path: writeCanvas('short', 'Pricing'), name: 'Card links review' }, context)).success).toBe(true);
     });
 
+    it('puts the canvas sheet in the drawing folder beside a screenshot Original, which is no board', async () => {
+      const picture = path.join(root, 'home-screen.png');
+      fs.writeFileSync(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const answer = await handleArtifactOriginal({ path: picture }, makeContext(db, projectPath, task.id));
+      expect(answer.success).toBe(true);
+      const { drawingFolder } = answer.data as { drawingFolder: string };
+      expect(fs.readdirSync(drawingFolder)).toEqual(['kangentic-canvas.css']);
+    });
+
+    it('still saves the Original when the canvas sheet cannot be written, and says nothing of it', async () => {
+      // A file where the drawings folder belongs, so nothing can be written under it.
+      fs.mkdirSync(path.join(projectPath, '.kangentic'), { recursive: true });
+      fs.writeFileSync(path.join(projectPath, '.kangentic', 'drawings'), 'not a folder');
+      const picture = path.join(root, 'home-screen.png');
+      fs.writeFileSync(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const answer = await handleArtifactOriginal({ path: picture }, makeContext(db, projectPath, task.id));
+      expect(answer.success).toBe(true);
+      expect(answer.error).toBeUndefined();
+      const { folder } = answer.data as { folder: string };
+      expect(fs.existsSync(path.join(folder, 'home-screen.png'))).toBe(true);
+      expect(new TaskRepository(db).getById(task.id)?.local_artifacts).toHaveLength(1);
+    });
+
     describe('with artifactId: another screen of a canvas the agent already has (#1448)', () => {
       // The manifest is the pane capture's own producer's (pane-original.ts), so a drift in its shape fails here.
       const CAPTURED_SCREEN = {
@@ -469,7 +523,8 @@ describe('local artifact MCP handlers', () => {
         });
         expect(fs.readFileSync(data.file, 'utf8')).toBe('<h1>The checkout page</h1>');
         // The capture's own one-board manifest is not written: the agent's canvas.json is the list.
-        expect(fs.readdirSync(drawingFolder)).toEqual(['checkout-page.html']);
+        // The canvas sheet the guide names is put beside it (#1488).
+        expect(fs.readdirSync(drawingFolder).sort()).toEqual(['checkout-page.html', 'kangentic-canvas.css']);
         // The answer is all an agent reads: the file, the folder, the entry to add and the id to save with.
         for (const value of [data.file, drawingFolder, JSON.stringify(data.board), artifactId]) expect(answer.message).toContain(value);
 
@@ -505,6 +560,23 @@ describe('local artifact MCP handlers', () => {
         expect((await handleArtifactOriginal({ artifactId }, makeContext(db, projectPath, task.id))).error).toContain('Browser pane');
         expect(fs.readdirSync(drawingFolder)).toEqual(['Checkout.html']);
         expect(new TaskRepository(db).getById(task.id)?.local_artifacts).toHaveLength(1);
+      });
+
+      it('writes no canvas sheet when the capture is refused for a file name the drawing already has', async () => {
+        const context: CommandContext = { ...makeContext(db, projectPath, task.id), capturedOriginal: CAPTURED_SCREEN };
+        const artifactId = await savedCanvas(context);
+        const drawingFolder = path.join(projectPath, '.kangentic', 'drawings', task.id);
+        fs.mkdirSync(drawingFolder, { recursive: true });
+        fs.writeFileSync(path.join(drawingFolder, 'checkout.html'), '<h1>Drawn already</h1>');
+
+        const refused = await handleArtifactOriginal({ artifactId }, context);
+        expect(refused.success).toBe(false);
+        expect(fs.existsSync(path.join(drawingFolder, 'kangentic-canvas.css'))).toBe(false);
+
+        // Control: a capture that lands puts the sheet beside its board.
+        const landed = await handleArtifactOriginal({ artifactId, name: 'Checkout again' }, context);
+        expect(landed.success).toBe(true);
+        expect(fs.existsSync(path.join(drawingFolder, 'kangentic-canvas.css'))).toBe(true);
       });
 
       it('names the file from the title: screen for a title with no Latin letter, and a stem of 60 characters with no trailing dash', async () => {
@@ -626,6 +698,254 @@ describe('local artifact MCP handlers', () => {
     });
   });
 
+  describe('handleArtifactKit (#1488)', () => {
+    const KIT_URL = 'http://localhost:3000/settings';
+    const STYLES = '/* KIT-STYLES-MARKER */\nbody { color: red; }\n';
+    // The kit a page nobody serves is filed under: its origin.
+    const ORIGIN_KEY = 'origin-localhost-3000';
+    const COMMIT = `7d41e09${'a'.repeat(33)}`;
+    const kitOf = (overrides: Partial<PageKit> = {}): PageKit => ({
+      sheets: [STYLES],
+      page: '<html><body>THE-PAGE</body></html>',
+      fragments: [],
+      assets: new Map<string, Buffer>(),
+      ...overrides,
+    });
+    const designKitFolder = (key: string = ORIGIN_KEY): string => path.join(projectPath, '.kangentic', 'design-kit', 'builds', key);
+    const drawingFolderOf = (): string => path.join(projectPath, '.kangentic', 'drawings', task.id);
+    const kitContext = (capturedKit: CommandContext['capturedKit']): CommandContext => ({ ...makeContext(db, projectPath, task.id), capturedKit });
+    const servedBuild = (overrides: Partial<ServedBuildStub> = {}): ServedBuildStub => ({
+      taskId: task.id, url: 'http://localhost:3000/', buildKey: '7d41e09', commit: COMMIT, dirty: false, startedAt: new Date().toISOString(), state: 'ready', ...overrides,
+    });
+
+    beforeEach(() => {
+      designServe.servedBuildFor.mockReset().mockReturnValue(null);
+      designServe.servedBuilds.mockReset().mockReturnValue([]);
+      designServe.hasServeCommand.mockReset().mockReturnValue(true);
+    });
+
+    it('asks for the page in the Browser pane when nothing was captured and the project has no kit, and writes nothing', async () => {
+      const answer = await handleArtifactKit({ picks: [] }, kitContext(undefined));
+      expect(answer.success).toBe(false);
+      expect(answer.error).toContain('Browser pane');
+      expect(answer.error).not.toContain('last captured');
+      expect(fs.existsSync(path.join(projectPath, '.kangentic', 'design-kit'))).toBe(false);
+      expect(fs.existsSync(drawingFolderOf())).toBe(false);
+    });
+
+    it('says a project that names no serve command serves no page, and sends the agent to a screenshot', async () => {
+      designServe.hasServeCommand.mockReturnValue(false);
+      const answer = await handleArtifactKit({ picks: [] }, kitContext(undefined));
+      expect(answer.success).toBe(false);
+      expect(answer.error).toContain('names no serve command');
+      expect(answer.error).toContain('kangentic_artifact_original');
+    });
+
+    it('appends the pane\'s detail to the no-serve-command line when the capture failed and no kit exists', async () => {
+      designServe.hasServeCommand.mockReturnValue(false);
+      const withDetail = await handleArtifactKit({ picks: [] }, kitContext({ ok: false, detail: 'The Browser pane shows no web page.' }));
+      expect(withDetail.success).toBe(false);
+      expect(withDetail.error).toBe(`${designServe.NO_SERVE_LINE} The Browser pane shows no web page.`);
+
+      const withoutDetail = await handleArtifactKit({ picks: [] }, kitContext({ ok: false }));
+      expect(withoutDetail.error).toBe(designServe.NO_SERVE_LINE);
+    });
+
+    it('treats a served build that failed as no served build, so a capture of its page is filed under the origin', async () => {
+      designServe.servedBuildFor.mockReturnValue(servedBuild({ state: 'failed', buildKey: '' }));
+      const answer = await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(answer.data).toMatchObject({ captured: true, kit: ORIGIN_KEY });
+      expect(fs.existsSync(designKitFolder())).toBe(true);
+      expect(answer.message).toContain('Kangentic did not serve this page');
+    });
+
+    it('looks for no served kit when the served build failed and nothing was captured', async () => {
+      // The served build's kit, saved first, then a newer kit of another task's build.
+      designServe.servedBuildFor.mockReturnValue(servedBuild());
+      await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      designServe.servedBuildFor.mockReturnValue(null);
+      designServe.servedBuilds.mockReturnValue([servedBuild({ taskId: 'another-task', url: 'http://localhost:4000/', buildKey: '1234abc' })]);
+      await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: 'http://localhost:4000/', kit: kitOf({ sheets: ['.other{}'] }) }));
+      fs.rmSync(drawingFolderOf(), { recursive: true, force: true });
+
+      // The served build failed: its key names no kit, so the newest build's kit is copied, not the served one.
+      designServe.servedBuildFor.mockReturnValue(servedBuild({ state: 'failed', buildKey: '7d41e09' }));
+      const answer = await handleArtifactKit({ picks: [] }, kitContext(undefined));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(answer.data).toMatchObject({ captured: false, kit: '1234abc', onBranch: false });
+    });
+
+    it('asks the agent to call again while Kangentic still starts the task\'s serve command', async () => {
+      designServe.servedBuildFor.mockReturnValue(servedBuild({ state: 'starting' }));
+      const answer = await handleArtifactKit({ picks: [] }, kitContext(undefined));
+      expect(answer.success).toBe(false);
+      expect(answer.error).toContain('still starting');
+      expect(answer.error).toContain('http://localhost:3000/');
+      expect(fs.existsSync(path.join(projectPath, '.kangentic', 'design-kit'))).toBe(false);
+    });
+
+    it('copies the saved kit as it is when the capture failed, saying how old it is, and leaves the kit untouched', async () => {
+      const first = await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+      expect(first.success).toBe(true);
+      const record = fs.readFileSync(path.join(designKitFolder(), 'kit.json'), 'utf8');
+      const styles = fs.readFileSync(path.join(designKitFolder(), 'styles.css'), 'utf8');
+      fs.rmSync(drawingFolderOf(), { recursive: true, force: true });
+
+      const failed = await handleArtifactKit({ picks: [] }, kitContext({ ok: false, detail: 'The page in the Browser pane could not be read.' }));
+
+      expect(failed.success, failed.error).toBe(true);
+      expect(failed.message).toContain('nothing was captured');
+      expect(failed.message).toContain('It was captured just now');
+      expect(failed.message).toContain(KIT_URL);
+      expect(failed.data).toMatchObject({ captured: false, kit: ORIGIN_KEY, onBranch: false });
+      expect(fs.readFileSync(path.join(drawingFolderOf(), 'kit', 'styles.css'), 'utf8')).toBe(STYLES);
+      expect(fs.readFileSync(path.join(designKitFolder(), 'kit.json'), 'utf8')).toBe(record);
+      expect(fs.readFileSync(path.join(designKitFolder(), 'styles.css'), 'utf8')).toBe(styles);
+    });
+
+    it('copies the kit of the build served for the task when no page is open, and says it is on the task\'s branch', async () => {
+      designServe.servedBuildFor.mockReturnValue(servedBuild());
+      await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: 'http://localhost:3000/settings', kit: kitOf() }));
+      // A newer kit of another build must not win over the served one.
+      designServe.servedBuildFor.mockReturnValue(null);
+      await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: 'http://localhost:4000/', kit: kitOf({ sheets: ['.other{}'] }) }));
+      fs.rmSync(drawingFolderOf(), { recursive: true, force: true });
+
+      designServe.servedBuildFor.mockReturnValue(servedBuild());
+      const answer = await handleArtifactKit({ picks: [] }, kitContext(undefined));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(answer.data).toMatchObject({ captured: false, kit: '7d41e09', onBranch: true });
+      expect(fs.readFileSync(path.join(drawingFolderOf(), 'kit', 'styles.css'), 'utf8')).toBe(STYLES);
+      expect(answer.message).toContain('a build of 7d41e09');
+      expect(answer.message).not.toContain('not from this task\'s branch');
+    });
+
+    it('files a page of the build Kangentic serves for the task under that build, and says so', async () => {
+      designServe.servedBuildFor.mockReturnValue(servedBuild({ startedAt: new Date(Date.now() - 5 * 60_000).toISOString() }));
+      const answer = await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(answer.data).toMatchObject({ captured: true, kit: '7d41e09' });
+      expect(fs.readFileSync(path.join(designKitFolder('7d41e09'), 'styles.css'), 'utf8')).toBe(STYLES);
+      expect(fs.existsSync(designKitFolder())).toBe(false);
+      expect(answer.message).toContain('which Kangentic serves from this task\'s worktree (started 5 minutes ago)');
+      const record = JSON.parse(fs.readFileSync(path.join(designKitFolder('7d41e09'), 'kit.json'), 'utf8')) as { build: unknown };
+      expect(record.build).toEqual({ commit: COMMIT, dirty: false });
+    });
+
+    it('files a page of another task\'s served build under that build, never under this task\'s own', async () => {
+      designServe.servedBuilds.mockReturnValue([servedBuild({ taskId: 'another-task', buildKey: '1234abc' })]);
+      const answer = await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(answer.data).toMatchObject({ kit: '1234abc' });
+      expect(fs.existsSync(designKitFolder('1234abc'))).toBe(true);
+      expect(fs.existsSync(designKitFolder('7d41e09'))).toBe(false);
+      expect(answer.message).toContain('serves for another task, not this task\'s branch');
+    });
+
+    it('files a page nobody serves under its origin, and says Kangentic could not tell the build', async () => {
+      const answer = await handleArtifactKit({ picks: [] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+      expect(answer.data).toMatchObject({ kit: ORIGIN_KEY });
+      expect(answer.message).toContain('Kangentic did not serve this page');
+    });
+
+    it('copies the kit into the drawing folder and answers with an index of paths and sizes, never the stylesheet', async () => {
+      const fontBytes = Buffer.from([1, 2, 3, 4]);
+      const kit = kitOf({ fragments: ['<div class="card">CARD-MARKUP</div>'], assets: new Map([['font.woff2', fontBytes]]) });
+      const answer = await handleArtifactKit({ picks: [{ name: 'task-card', selector: '.card' }] }, kitContext({ ok: true, url: KIT_URL, kit }));
+
+      expect(answer.success).toBe(true);
+      const drawingFolder = drawingFolderOf();
+      expect(fs.readFileSync(path.join(drawingFolder, 'kit', 'styles.css'), 'utf8')).toBe(STYLES);
+      expect(fs.readFileSync(path.join(drawingFolder, 'kit', 'assets', 'font.woff2'))).toEqual(fontBytes);
+      expect(fs.readFileSync(path.join(drawingFolder, 'kit-markup', 'pages', 'settings.html'), 'utf8')).toBe(kit.page);
+      expect(fs.readFileSync(path.join(drawingFolder, 'kit-markup', 'fragments', 'task-card.html'), 'utf8')).toContain('CARD-MARKUP');
+      expect(fs.existsSync(path.join(drawingFolder, 'kangentic-canvas.css'))).toBe(true);
+
+      expect(answer.message).toContain(`kit/styles.css (${Buffer.byteLength(STYLES)} B)`);
+      expect(answer.message).toContain('kit-markup/pages/settings.html (');
+      expect(answer.message).toContain('kit-markup/fragments/task-card.html (');
+      expect(answer.message).toContain(drawingFolder);
+      expect(answer.message).not.toContain('KIT-STYLES-MARKER');
+      expect(answer.message).not.toContain('THE-PAGE');
+      expect(answer.message).not.toContain('CARD-MARKUP');
+      expect(answer.data).toMatchObject({ drawingFolder, url: KIT_URL, location: 'local' });
+    });
+
+    it('drops a pick that is not an object with a name and a selector, and takes the rest', async () => {
+      const kit = kitOf({ fragments: ['<div>ONLY-ONE</div>'] });
+      const picks = ['task-card', null, { name: 'no-selector' }, { selector: '.no-name' }, { name: 'task-card', selector: '.card' }];
+
+      const answer = await handleArtifactKit({ picks }, kitContext({ ok: true, url: KIT_URL, kit }));
+
+      expect(answer.success, answer.error).toBe(true);
+      expect(fs.readdirSync(path.join(drawingFolderOf(), 'kit-markup', 'fragments'))).toEqual(['task-card.html']);
+    });
+
+    it.each(['../x', 'con', 'Card', 'a b', ''])('refuses a fragment named %j, writing nothing', async (name) => {
+      const answer = await handleArtifactKit({ picks: [{ name, selector: '.card' }] }, kitContext({ ok: true, url: KIT_URL, kit: kitOf({ fragments: ['<div></div>'] }) }));
+
+      expect(answer.success).toBe(false);
+      expect(answer.error).toContain('is not a fragment name');
+      expect(fs.existsSync(path.join(projectPath, '.kangentic', 'design-kit'))).toBe(false);
+      expect(fs.existsSync(drawingFolderOf())).toBe(false);
+    });
+
+    it('refuses more fragments than one capture may take, writing nothing', async () => {
+      const picks = Array.from({ length: MAX_KIT_FRAGMENTS + 1 }, (_unused, index) => ({ name: `part-${index}`, selector: '.x' }));
+      const answer = await handleArtifactKit({ picks }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+
+      expect(answer.success).toBe(false);
+      expect(answer.error).toContain(`at most ${MAX_KIT_FRAGMENTS}`);
+      expect(fs.existsSync(path.join(projectPath, '.kangentic', 'design-kit'))).toBe(false);
+
+      // Control: the limit itself is taken.
+      const atLimit = await handleArtifactKit({ picks: picks.slice(0, MAX_KIT_FRAGMENTS) }, kitContext({ ok: true, url: KIT_URL, kit: kitOf() }));
+      expect(atLimit.success, atLimit.error).toBe(true);
+    });
+  });
+
+  describe('saving a drawing folder that holds the design kit (#1488)', () => {
+    it('saves the kit files a board names, copied by path with their bytes intact, and leaves out the ones none does', async () => {
+      const folder = path.join(root, 'kit-drawing');
+      fs.mkdirSync(path.join(folder, 'kit', 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(folder, 'canvas.json'), JSON.stringify({ boards: [{ file: 'board.html', title: 'Settings', width: 1280 }] }));
+      fs.writeFileSync(path.join(folder, 'board.html'), '<link rel="stylesheet" href="kit/styles.css"><img src="kit/assets/used.png">');
+      fs.writeFileSync(path.join(folder, 'kit', 'styles.css'), 'body { margin: 0; }');
+      const usedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x10]);
+      fs.writeFileSync(path.join(folder, 'kit', 'assets', 'used.png'), usedBytes);
+      fs.writeFileSync(path.join(folder, 'kit', 'assets', 'unused.png'), Buffer.from([1, 2, 3]));
+
+      const answer = await handleArtifactSave({ path: folder, name: 'Settings page' }, makeContext(db, projectPath, task.id));
+
+      expect(answer.success, answer.error).toBe(true);
+      const { artifactId } = answer.data as { artifactId: string };
+      const saved = path.join(projectPath, '.kangentic', 'artifacts', task.id, artifactId, 'v1', 'kit');
+      expect(fs.readFileSync(path.join(saved, 'assets', 'used.png'))).toEqual(usedBytes);
+      expect(fs.existsSync(path.join(saved, 'assets', 'unused.png'))).toBe(false);
+      expect(fs.readFileSync(path.join(saved, 'styles.css'), 'utf8')).toBe('body { margin: 0; }');
+    });
+
+    // The framing is in the task's drawing folder, so a canvas saved from anywhere else would lose it.
+    it('adds the canvas sheet to a version whose board links it, from a folder that holds none', async () => {
+      const folder = writeCanvas('framed', 'Pricing');
+      fs.writeFileSync(path.join(folder, 'boards', 'pricing.html'), '<link rel="stylesheet" href="kangentic-canvas.css"><h1>Pricing</h1>');
+
+      const answer = await handleArtifactSave({ path: folder, name: 'Framed' }, makeContext(db, projectPath, task.id));
+
+      expect(answer.success, answer.error).toBe(true);
+      const { artifactId } = answer.data as { artifactId: string };
+      const sheet = path.join(projectPath, '.kangentic', 'artifacts', task.id, artifactId, 'v1', 'boards', 'kangentic-canvas.css');
+      expect(fs.readFileSync(sheet, 'utf8')).toContain('.kng-board');
+    });
+  });
+
   /**
    * Who draws a design (#1449). Where a task has a Design agent, its own agent may still save, so
    * the answer is what tells it the next design change is not its own. An owner loses the split
@@ -642,7 +962,7 @@ describe('local artifact MCP handlers', () => {
     const lastLine = (message: string | undefined): string => (message ?? '').split('\n').at(-1) ?? '';
 
     it('ends each answer to the task\'s own agent, and says it more firmly after a canvas save', async () => {
-      const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'orchestrator' };
+      const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'task_agent' };
 
       const report = await handleArtifactSave({ path: writeReport('report'), name: 'Test run' }, context);
       const canvas = await handleArtifactSave({ path: writeCanvas('drawn', 'Pricing'), name: 'Pricing page' }, context);
@@ -660,6 +980,26 @@ describe('local artifact MCP handlers', () => {
       expect(read.message).not.toContain(ARTIFACT_ROUTING_LINE);
       // How an answer was classed stays inside the handler.
       for (const answer of [report, canvas, list, read]) expect(answer).not.toHaveProperty('routing');
+    });
+
+    // #1501: a Command Terminal is sent to the task's own agent, never to its Design agent.
+    it('ends each answer to a session outside the task on the task\'s own agent', async () => {
+      const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'outside' };
+
+      const report = await handleArtifactSave({ path: writeReport('report'), name: 'Test run' }, context);
+      const canvas = await handleArtifactSave({ path: writeCanvas('drawn', 'Pricing'), name: 'Pricing page' }, context);
+      const list = await handleArtifactList({}, context);
+      const read = await handleArtifactRead({ artifactId: (canvas.data as { artifactId: string }).artifactId }, context);
+
+      expect(lastLine(report.message)).toBe(OUTSIDE_ARTIFACT_ROUTING_LINE);
+      expect(lastLine(canvas.message)).toBe(OUTSIDE_DESIGN_SAVED_ROUTING_LINE);
+      expect(lastLine(list.message)).toBe(OUTSIDE_ARTIFACT_ROUTING_LINE);
+      expect(lastLine(read.message)).toBe(OUTSIDE_READ_ROUTING_LINE);
+      expect(read.message).not.toContain('Copy the folder');
+      for (const answer of [report, canvas, list, read]) {
+        expect(answer.message).toContain('agent: "task"');
+        expect(answer.message).not.toContain('agent: "design"');
+      }
     });
 
     it.each([
@@ -688,15 +1028,15 @@ describe('local artifact MCP handlers', () => {
       const delivered = async (bytes: Buffer) => ({ filePath: '/work/.kangentic/captures/s/artifact-1.png', fileUri: 'file:///work', bytes: bytes.byteLength, location: 'local' as const });
 
       it('ends an Original with the saved-design line for the task\'s own agent, new or added to a canvas, and for no other caller', async () => {
-        const orchestrator: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'orchestrator', capturedOriginal: PANE_PAGE };
+        const taskAgent: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'task_agent', capturedOriginal: PANE_PAGE };
         const screenshot = path.join(root, 'home-screen.png');
         fs.writeFileSync(screenshot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
-        const fromPath = await handleArtifactOriginal({ path: screenshot }, orchestrator);
-        const fromPane = await handleArtifactOriginal({ name: 'Checkout page' }, orchestrator);
-        const saved = await handleArtifactSave({ path: writeCanvas('first-screen', 'Pricing'), name: 'Pricing page' }, orchestrator);
+        const fromPath = await handleArtifactOriginal({ path: screenshot }, taskAgent);
+        const fromPane = await handleArtifactOriginal({ name: 'Checkout page' }, taskAgent);
+        const saved = await handleArtifactSave({ path: writeCanvas('first-screen', 'Pricing'), name: 'Pricing page' }, taskAgent);
         const artifactId = (saved.data as { artifactId: string }).artifactId;
-        const intoCanvas = await handleArtifactOriginal({ artifactId, name: 'Checkout screen' }, orchestrator);
+        const intoCanvas = await handleArtifactOriginal({ artifactId, name: 'Checkout screen' }, taskAgent);
 
         for (const answer of [fromPath, fromPane, intoCanvas]) {
           expect(answer.success).toBe(true);
@@ -705,7 +1045,7 @@ describe('local artifact MCP handlers', () => {
         }
 
         for (const designRole of ['drawer' as const, 'unset' as const, undefined]) {
-          const other: CommandContext = { ...orchestrator, designRole };
+          const other: CommandContext = { ...taskAgent, designRole };
           const answers = [
             await handleArtifactOriginal({ path: screenshot, name: `Shot ${String(designRole)}` }, other),
             await handleArtifactOriginal({ artifactId, name: `Screen ${String(designRole)}` }, other),
@@ -724,9 +1064,17 @@ describe('local artifact MCP handlers', () => {
         const artifactId = (saved.data as { artifactId: string }).artifactId;
 
         vi.mocked(artifactPicture).mockResolvedValueOnce(picture);
-        const orchestrated = await handleArtifactPicture({ artifactId }, { ...base, designRole: 'orchestrator' });
-        expect(orchestrated.success).toBe(true);
-        expect(lastLine(orchestrated.message)).toBe(ARTIFACT_ROUTING_LINE);
+        const fromTaskAgent = await handleArtifactPicture({ artifactId }, { ...base, designRole: 'task_agent' });
+        expect(fromTaskAgent.success).toBe(true);
+        expect(lastLine(fromTaskAgent.message)).toBe(ARTIFACT_ROUTING_LINE);
+
+        // A caller outside the task routes its designs too: no inline picture, and its own routing line.
+        vi.mocked(artifactPicture).mockResolvedValueOnce(picture);
+        const fromOutside = await handleArtifactPicture({ artifactId }, { ...base, designRole: 'outside' });
+        expect(fromOutside.success).toBe(true);
+        expect(fromOutside.picture).toBeUndefined();
+        expect(fromOutside.message).toContain('Read it with your own Read tool');
+        expect(lastLine(fromOutside.message)).toBe(OUTSIDE_ARTIFACT_ROUTING_LINE);
 
         for (const designRole of ['drawer' as const, 'unset' as const, undefined]) {
           vi.mocked(artifactPicture).mockResolvedValueOnce(picture);
@@ -738,11 +1086,180 @@ describe('local artifact MCP handlers', () => {
     });
 
     it('leaves an error as it is', async () => {
-      const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'orchestrator' };
+      const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'task_agent' };
       const refused = await handleArtifactRead({ artifactId: 'not an id' }, context);
       expect(refused.success).toBe(false);
       expect(refused.error).not.toContain('Design agent');
       expect(refused.message).toBeUndefined();
+    });
+  });
+
+  /**
+   * The owner's picks and notes reach the task's agent as text (#1495): a read lists which boards
+   * are settled and what was picked, a list and a read carry the notes behind each version, and the
+   * task's agent relays the owner's words back to its Design agent. Without these the task's agent
+   * plans from a drawing it has to read by eye.
+   */
+  describe('picks and notes between the task\'s agent and its Design agent (#1495)', () => {
+    const store = (): LocalArtifactStore => new LocalArtifactStore(localArtifactFs(projectPath));
+
+    function writeDecisionCanvas(folderName: string): string {
+      const folder = path.join(root, folderName);
+      fs.mkdirSync(path.join(folder, 'boards'), { recursive: true });
+      for (const name of ['copy', 'layout', 'plain', 'notes']) fs.writeFileSync(path.join(folder, 'boards', `${name}.html`), `<h1>${name}</h1>`);
+      fs.writeFileSync(path.join(folder, 'canvas.json'), JSON.stringify({
+        boards: [
+          { file: 'boards/copy.html', title: 'Copy', width: 1280, options: [{ label: 'B1 Keep the kit' }, { label: 'B2 Drop it', recommended: true }] },
+          // A settled board moves to the end of the canvas and keeps its letter.
+          { file: 'boards/layout.html', title: 'Layout', width: 1280, options: [{ label: 'A1 Tabs', picked: true }, { label: 'A2 Rail' }] },
+          { file: 'boards/plain.html', title: 'Plain', width: 1280, options: [{ label: 'Light' }, { label: 'Dark' }] },
+          { file: 'boards/notes.html', title: 'Notes', width: 960 },
+        ],
+      }));
+      return folder;
+    }
+
+    it('reads each decision board as open or settled, lettered by its options\' codes', async () => {
+      const context = makeContext(db, projectPath, task.id);
+      const saved = await handleArtifactSave({ path: writeDecisionCanvas('decisions'), name: 'Settings page' }, context);
+      const read = await handleArtifactRead({ artifactId: (saved.data as { artifactId: string }).artifactId }, context);
+      const lines = (read.message ?? '').split('\n');
+
+      expect(lines).toContain('- boards/copy.html: "Copy", 1280px wide. Board B, open: "B1 Keep the kit", "B2 Drop it" (recommended)');
+      expect(lines).toContain('- boards/layout.html: "Layout", 1280px wide. Board A, settled: picked "A1 Tabs"');
+      // Labels with no code fall back to the board's place.
+      expect(lines).toContain('- boards/plain.html: "Plain", 1280px wide. Board C, open: "Light", "Dark"');
+      expect(lines).toContain('- boards/notes.html: "Notes", 960px wide');
+    });
+
+    it('lists the notes behind each version cut short, reads them whole, and marks the ones the task\'s agent relayed', async () => {
+      const context = makeContext(db, projectPath, task.id);
+      const first = await handleArtifactSave({ path: writeCanvas('notes-1', 'Pricing'), name: 'Pricing page' }, context);
+      const artifactId = (first.data as { artifactId: string }).artifactId;
+      const longNote = 'Make the plan cards line up with the header grid, and give the annual toggle more room so the savings badge never wraps under it';
+      await store().addPendingPrompt(task.id, artifactId, [longNote]);
+      await store().addPendingPrompt(task.id, artifactId, ['Option 2'], 'task_agent');
+      await handleArtifactSave({ path: writeCanvas('notes-2', 'Pricing v2'), artifactId }, context);
+
+      const list = await handleArtifactList({}, context);
+      expect(list.message).toContain('notes "Make the plan cards line up with the header grid, and give the annual toggle..."');
+      expect(list.message).toContain('"Option 2" (from the task\'s agent)');
+      expect(list.message).not.toContain(longNote);
+
+      const read = await handleArtifactRead({ artifactId }, context);
+      const lines = (read.message ?? '').split('\n');
+      expect(lines).toContain('The owner\'s notes behind v2:');
+      expect(lines).toContain(`1. ${longNote}`);
+      expect(lines).toContain('2. Option 2 (from the task\'s agent)');
+
+      const older = await handleArtifactRead({ artifactId, version: 1 }, context);
+      expect(older.message).not.toContain('notes behind');
+    });
+
+    describe('kangentic_artifact_notes', () => {
+      async function savedArtifact(): Promise<string> {
+        const saved = await handleArtifactSave({ path: writeCanvas('relay-1', 'Pricing'), name: 'Pricing page' }, makeContext(db, projectPath, task.id));
+        const artifactId = (saved.data as { artifactId: string }).artifactId;
+        await handleArtifactSave({ path: writeCanvas('relay-2', 'Pricing v2'), artifactId }, makeContext(db, projectPath, task.id));
+        return artifactId;
+      }
+
+      it('relays the owner\'s words on the newest version for the task\'s own agent', async () => {
+        const artifactId = await savedArtifact();
+        const relay = vi.fn(async () => 'sent' as const);
+        const context: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'task_agent', relayArtifactNotes: relay };
+
+        const answer = await handleArtifactNotes({ artifactId, notes: '  Option 2, with the badge in green  ' }, context);
+        expect(answer.success).toBe(true);
+        expect(relay).toHaveBeenCalledWith(expect.objectContaining({ id: task.id }), { artifactId, version: 2, notes: 'Option 2, with the badge in green' });
+        expect(answer.data).toEqual({ artifactId, version: 2, arrival: 'sent' });
+        expect(answer).not.toHaveProperty('routing');
+
+        relay.mockResolvedValueOnce('starting' as never);
+        const onOlder = await handleArtifactNotes({ artifactId, version: 1, notes: 'Go back to this one' }, context);
+        expect(onOlder.data).toEqual({ artifactId, version: 1, arrival: 'starting' });
+      });
+
+      it('refuses a Design agent, a task with none set, an outside caller with no evaluation, and a version that is not there', async () => {
+        const artifactId = await savedArtifact();
+        const relay = vi.fn(async () => 'sent' as const);
+        const base: CommandContext = { ...makeContext(db, projectPath, task.id), relayArtifactNotes: relay };
+
+        expect((await handleArtifactNotes({ artifactId, notes: 'x' }, { ...base, designRole: 'drawer' })).error).toBe(DESIGN_SEND_REFUSALS.fromDesignAgent);
+        expect((await handleArtifactNotes({ artifactId, notes: 'x' }, { ...base, designRole: 'unset' })).error).toBe(DESIGN_SEND_REFUSALS.noneSet);
+        expect((await handleArtifactNotes({ artifactId, notes: 'x' }, { ...base, designRole: undefined })).error).toBe(DESIGN_SEND_REFUSALS.noneSet);
+        const outside: CommandContext = { ...base, callerTaskId: undefined, designRole: 'outside' };
+        expect((await handleArtifactNotes({ artifactId, notes: 'x' }, outside)).error).toBe(DESIGN_SEND_REFUSALS.noTask);
+        expect((await handleArtifactNotes({ artifactId, notes: 'x', taskId: task.id }, outside)).error).toBe(DESIGN_SEND_REFUSALS.notYourTask(task.display_id));
+
+        const taskAgent: CommandContext = { ...base, designRole: 'task_agent' };
+        expect((await handleArtifactNotes({ artifactId, notes: '   ' }, taskAgent)).error).toContain('Pass notes');
+        expect((await handleArtifactNotes({ artifactId, notes: 'x', version: 9 }, taskAgent)).error).toContain('has no v9');
+        expect((await handleArtifactNotes({ artifactId, notes: 'x', version: '2' }, taskAgent)).error).toContain('version number');
+        expect(relay).not.toHaveBeenCalled();
+      });
+
+      it('relays for an outside caller that says it is measuring a design run, and logs each use', async () => {
+        const artifactId = await savedArtifact();
+        const relay = vi.fn(async () => 'sent' as const);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+          const outside: CommandContext = { ...makeContext(db, projectPath, undefined), designRole: 'outside', callerSessionId: 'eval-session-1', relayArtifactNotes: relay };
+          const answer = await handleArtifactNotes({ artifactId, notes: 'Option 1', taskId: task.id, forEvaluation: true }, outside);
+          expect(answer.success).toBe(true);
+          expect(relay).toHaveBeenCalledTimes(1);
+          expect(log).toHaveBeenCalledWith(expect.stringContaining(`outside notes relay for evaluation (task #${task.display_id}, session eval-ses)`));
+        } finally {
+          log.mockRestore();
+        }
+      });
+
+      it('answers the relay\'s refusal as an error, and a connection with no relay as one too', async () => {
+        const artifactId = await savedArtifact();
+        const refusing: CommandContext = {
+          ...makeContext(db, projectPath, task.id),
+          designRole: 'task_agent',
+          relayArtifactNotes: vi.fn(async () => { throw new RefusalError(DESIGN_SEND_REFUSALS.inToDo(task.display_id)); }),
+        };
+        expect((await handleArtifactNotes({ artifactId, notes: 'Option 1' }, refusing)).error).toBe(DESIGN_SEND_REFUSALS.inToDo(task.display_id));
+        const noRelay: CommandContext = { ...makeContext(db, projectPath, task.id), designRole: 'task_agent' };
+        expect((await handleArtifactNotes({ artifactId, notes: 'Option 1' }, noRelay)).success).toBe(false);
+      });
+    });
+
+    it('tells the task\'s agent when the Design agent saves a new version after the task left v1\'s column, and only then', async () => {
+      const lanes = new SwimlaneRepository(db).list();
+      const nextLane = lanes.find((lane) => lane.role !== 'todo' && lane.role !== 'done' && lane.id !== task.swimlane_id);
+      if (!nextLane) throw new Error('A second agent column was not seeded');
+      const notify = vi.fn();
+      let turnStartedAt = 1000;
+      const drawer: CommandContext = {
+        ...makeContext(db, projectPath, task.id), designRole: 'drawer', notifyTaskAgentOfEdit: notify,
+        callerSessionId: 'design-session', getSessionTurnStartedAt: () => turnStartedAt,
+      };
+
+      const first = await handleArtifactSave({ path: writeCanvas('lane-1', 'Pricing'), name: 'Pricing page' }, drawer);
+      const artifactId = (first.data as { artifactId: string }).artifactId;
+      turnStartedAt = 2000;
+      await handleArtifactSave({ path: writeCanvas('lane-2', 'Pricing v2'), artifactId }, drawer);
+      // Still in v1's column: the task's agent reads the new version when it gets there.
+      expect(notify).not.toHaveBeenCalled();
+
+      db.prepare('UPDATE tasks SET swimlane_id = ? WHERE id = ?').run(nextLane.id, task.id);
+      await store().addPendingPrompt(task.id, artifactId, ['Option 2, please']);
+      turnStartedAt = 3000;
+      await handleArtifactSave({ path: writeCanvas('lane-3', 'Pricing v3'), artifactId }, drawer);
+      expect(notify).toHaveBeenCalledTimes(1);
+      const [notifiedTask, note] = notify.mock.calls[0] as [Task, string];
+      expect(notifiedTask.swimlane_id).toBe(nextLane.id);
+      expect(note).toContain(`The Design agent saved v3 of "Pricing page" while this task is in ${nextLane.name}.`);
+      expect(note).toContain('The owner\'s note behind it:\n<owner_note>\nOption 2, please\n</owner_note>');
+      expect(note).toContain('kangentic_artifact_read');
+
+      // A save over the same turn's version is the same build, and another caller's save is its own.
+      await handleArtifactSave({ path: writeCanvas('lane-3b', 'Pricing v3 again'), artifactId }, drawer);
+      await handleArtifactSave({ path: writeCanvas('lane-4', 'Pricing v4'), artifactId }, { ...drawer, designRole: 'task_agent', callerSessionId: undefined });
+      expect(notify).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -813,9 +1330,9 @@ describe('local artifact MCP handlers', () => {
       expect(drawer.message).not.toContain('Read tool');
 
       vi.mocked(artifactPicture).mockResolvedValueOnce(picture);
-      const orchestrator = await handleArtifactPicture({ artifactId }, { ...base, designRole: 'orchestrator' });
-      expect(orchestrator.picture).toBeUndefined();
-      expect(orchestrator.message).toContain('Read it with your own Read tool');
+      const taskAgent = await handleArtifactPicture({ artifactId }, { ...base, designRole: 'task_agent' });
+      expect(taskAgent.picture).toBeUndefined();
+      expect(taskAgent.message).toContain('Read it with your own Read tool');
     });
 
     it('reads and pictures an Original saved from a claude.ai canvas board by board', async () => {
@@ -1000,6 +1517,18 @@ describe('local artifact MCP handlers', () => {
         drawFrom([]);
         await handleArtifactPicture({ path: folder, file: 'boards/pricing.html' }, context);
         expect(served?.manifest).toEqual({ boards: [{ file: 'boards/pricing.html', title: 'Pricing', width: 1280 }] });
+      });
+
+      // A picture that loads no sheet shows the board unframed, which is not what a save keeps (#1488).
+      it('serves the canvas sheet to a board that links it, from a folder that holds none', async () => {
+        const context: CommandContext = { ...makeContext(db, projectPath, task.id), savePicture: vi.fn(delivered) };
+        const folder = writeCanvas('framed', 'Pricing');
+        fs.writeFileSync(path.join(folder, 'boards', 'pricing.html'), '<link rel="stylesheet" href="kangentic-canvas.css"><h1>Pricing</h1>');
+        drawFrom(['boards/kangentic-canvas.css']);
+
+        expect((await handleArtifactPicture({ path: folder }, context)).success).toBe(true);
+
+        expect(served?.files['boards/kangentic-canvas.css']).toContain('.kng-board');
       });
 
       it('pictures a folder of loose HTML files only by file, and names them when none is picked', async () => {

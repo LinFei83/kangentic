@@ -20,7 +20,7 @@ sources:
 
 ## kangentic_list_tasks
 
-List tasks, optionally filtered by column. Tasks come back in board order (top to bottom within each column).
+List tasks, optionally filtered by column. Tasks come back in board order (top to bottom within each column). A task with an agent prints its state beside the column, as `[Design, agent running]` (#1501): `agent running`, `agent starting`, `agent queued`, `agent paused` or `no agent`. A task in To Do or Done, where no agent runs, prints the column alone. The state is read from the live sessions, never from `task.session_id`, and comes back in `data` as `agentState` (`running`, `starting`, `queued`, `suspended` or `none`), which a To Do or Done task leaves out.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -46,7 +46,7 @@ filtered and count-free and cannot answer that.
 
 ## kangentic_find_task
 
-Find a task or backlog item by display ID, UUID, branch name, title keyword, or PR number. Returns matching board tasks (with full `branch_name`, `worktree_path`, PR info) and any matching backlog items. A task with [artifacts](../artifacts.md) prints an Artifacts block under its description: each link with its name, its platform, and who added it (the user, an agent, a publish, or detection).
+Find a task or backlog item by display ID, UUID, branch name, title keyword, or PR number. Returns matching board tasks (with full `branch_name`, `worktree_path`, PR info) and any matching backlog items. Each task's line prints its agent's state beside the column, as `kangentic_list_tasks` does, so a caller about to change a task sees whose plan it changes. `kangentic_get_current_task`, read by the task's own agent, does not. A task with [artifacts](../artifacts.md) prints an Artifacts block under its description: each link with its name, its platform, and who added it (the user, an agent, a publish, or detection).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -86,7 +86,7 @@ The handler (`src/main/agent/commands/task-report-commands.ts`) calls the view's
 - **Commits.** The commits the index links to the task, newest first, at most 100, with `commitCount`. Both are null when the index is off or could not be read.
 - **Changes.** Each changed file from git, biggest change first, with status, lines added and removed, and `binary`, at most 200 with `fileCount`. `totals` is set only when one span of history holds the whole change, which is when the view's header strip prefers it. A git failure costs this section only. `changes` is then null and `changesError` says why.
 - **Summary state.** Whether a summary is written (with its text), pending, switched off, or not readable because indexing is off.
-- **Activity.** `activity` is `{ activeMs, waitingMs, approvalMs }`: the time the task's agents worked, the time they waited on you, and the part of that wait spent on an approval, from the activity-interval ledger over the task's span. It is null for a task with no recorded interval. It sits beside the `TaskReportWire` fields rather than in them, so the phone's guard drops it and the protocol is unchanged. The view's per-band timeline is left out, since a long task has hundreds of bands.
+- **Activity.** `activity` is `{ activeMs, waitingMs, approvalMs }`: the time the task's agents worked, the time they waited on you, and the part of that wait spent on an approval, from the activity-interval ledger over the task's span. A Design agent's time is left out. It is null for a task with no recorded interval. It sits beside the `TaskReportWire` fields rather than in them, so the phone's guard drops it and the protocol is unchanged. The view's per-band timeline is left out, since a long task has hundreds of bands.
 - **Agents.** `agents` is the Usage tab's Agents rows (#1453): one per agent that spent, `kind` `main`, `isolated` or `design`, each with its model, effort, conversation count, input, output and cache read tokens, tool calls and cost. `agentsTotal` sums them, and the costs add up to the summary's cost. `agentTokenSource` says where Main's and Isolated's tokens came from: `ledger` (the turn ledger) or `sessions` (each conversation's session totals, with no cache read, when indexing is off or the ledger holds no turn of the task yet). The Design row's tokens are null. Like `activity`, these sit beside the `TaskReportWire` fields.
 
 The turn ledger itself is left out. An unknown task returns an error naming the id.

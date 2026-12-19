@@ -149,14 +149,19 @@ export const MOBILE_EXCLUDED_BOARD_TOOLS: ReadonlySet<string> = new Set([
   // list or read answers with folders there, none of which a phone can open.
   // A picture is a file written there too, an open moves a desktop window's
   // view, and a rename or delete acts on artifacts a phone has no screen for.
+  // A kit capture reads the desktop's Browser pane and writes into the drawing folder.
+  // A notes relay is the task's own agent passing the owner's words on, and a
+  // phone is never that agent.
   'artifact_save',
   'artifact_original',
+  'artifact_kit',
   'artifact_list',
   'artifact_read',
   'artifact_picture',
   'artifact_rename',
   'artifact_delete',
   'artifact_open',
+  'artifact_notes',
 ]);
 
 /** True only for a `commandHandlers` key that is both classified here and not on the exclusion list. */

@@ -9,6 +9,7 @@ import type {
   BoardColumnConfig,
   BoardConfig,
   BoardProfile,
+  BoardServeConfig,
   ShortcutConfig,
 } from '../../shared/types';
 import type { BoardPromptEntry } from '../../shared/board/board-prompts';
@@ -29,6 +30,7 @@ import {
   BoardConfigUnreadableError,
   isNewerFileFormat,
   newerFormatReason,
+  readServeConfig,
 } from './board-config/config-helpers';
 import { fileHoldsUnreadableAutomations } from './board-config/apply-automations';
 import {
@@ -1179,6 +1181,20 @@ export class BoardConfigManager {
     if (typeof script !== 'string') return null;
     const trimmed = script.trim();
     return trimmed === '' ? null : trimmed;
+  }
+
+  // --- Serve command ---
+
+  /**
+   * The project's serve command (`serve` in kangentic.json, which
+   * `kangentic.local.json` replaces whole), or null when there is none. Read like
+   * the Stop script, by path, since a Design agent can start in a project that is
+   * not the active one. Anything but an object with a non-empty `command` and
+   * `url` reads as none.
+   */
+  getServeForPath(projectPath: string): BoardServeConfig | null {
+    const config = this.getEffectiveConfigForPath(projectPath) ?? this.loadLocalOverridesForPath(projectPath);
+    return readServeConfig(config?.serve);
   }
 
   /**

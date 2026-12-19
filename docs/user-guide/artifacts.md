@@ -8,6 +8,7 @@ sources:
   - resource: src/renderer/components/artifacts/publish-toasts.ts
   - resource: src/renderer/stores/local-artifacts-store.ts
   - resource: src/main/artifacts/design-agent.ts
+  - resource: src/main/design-serve/design-serve.ts
   - resource: src/main/artifacts/first-design-agent.ts
   - resource: src/shared/artifacts/design-guide.ts
 ---
@@ -22,8 +23,12 @@ the web until you press **Publish**.
 
 ## Open the view
 
-Click **Artifacts** in the task window's header, left of Search. Click it again to go back to the
-terminal. The artifacts pill on a board card opens a page or a canvas straight in the view, and opens
+Click **Artifacts** in the task window's header, left of Search, or press Ctrl+Shift+O (Cmd+Shift+O
+on a Mac). The view rises over the terminal. To go back, click **Agent** at the top right of the
+view, press the shortcut again, or click the header button: the view slides down and the terminal
+is ready under it, scrollback and all. Agent carries the task agent's own mark in grey, so you can
+see whether it is working, waiting for you or idle. A project switch or a reopened window shows the
+view without the slide. The artifacts pill on a board card opens a page or a canvas straight in the view, and opens
 a link in your default browser. A To Do task opens on its form, and the same button is in the form's
 title bar.
 
@@ -99,11 +104,19 @@ A canvas is a column of boards that share one left edge.
 | Go to 100% | Ctrl+0, or click the percentage |
 | Fill the view with the widest board | **Fit width** |
 | See every board at once | **Fit view** |
-| Use a board: click its buttons, play its video | **Play** on the board, or double-click it |
+| Use a board: click its buttons, play its video | **Play** on the tab at the board's top right, or double-click it |
 | Go back to the overview | The button at the left of the artifact's name, or the mouse's back button |
 
 On a Mac, use Cmd for Ctrl. Fit width and Fit view stay on as the window changes size, until you pan or zoom. The overview
-pans and zooms the same way.
+pans and zooms the same way. A fitted canvas keeps clear of the controls at the top and bottom, and on
+a board taller than the view, the Copy and Play tab stays at the top of the part you can see.
+Hovering Play, or tabbing to it, shows what it does: Click and type in this board. A board keeps its
+own motion, a spinner or a pulse, before and after Play.
+
+Every board with options says **Open** or **Resolved** beside its title, at the same size at any
+zoom. Resolved, with a check, means you picked one of its options and the agent marked the pick; Open
+means the decision is still yours to make. A settled board sits at the end of the canvas, Current
+beside your pick, so what is left to decide is at the top.
 
 Click the artifact's name for **Open in default browser** and **Delete**. Delete removes the Original
 and every version.
@@ -119,6 +132,10 @@ The toolbar at the bottom left has two tools. Press 1 or 2 to switch between the
 Each mark gets a number and a field beside it. Type the note and press Enter to add it. Shift+Enter
 starts a new line, and Escape drops the mark. Click a number to open its note again. Click the lit
 tool to turn it off, and dragging moves the canvas.
+
+Play turns the lit tool off, so the board takes your clicks. Turn Draw or Select back on to mark the
+playing board where it is, without leaving it, and turn the tool off again to go on using it. Escape
+stops the board.
 
 The field at the bottom is for the artifact as a whole. Paste or drop pictures into it, and each
 becomes a note of its own. Your notes stack above the field, and a click on one moves the view to its
@@ -141,8 +158,11 @@ Original while it is built.
 
 ## The Design agent
 
+The app calls it the **Designer**: the settings card, the bar under the message field and the
+toasts all use that name. Agents still read it as the Design agent.
+
 Without a Design agent, your notes go to the task's own agent. With one, they go to a second agent
-that only draws, so the task's agent keeps coding. Pick it in **Settings > Artifacts > Design agent**,
+that only draws, so the task's agent keeps coding. Pick it in **Settings > Artifacts > Designer**,
 or with **Choose agent** in the view when the task has no agent at all. A new install starts with Claude
 here if Claude Code is installed when you add your first project. For a project on an SSH host, it must be
 installed on that host. Pick **Task's agent** there to have the task's own agent draw.
@@ -163,11 +183,33 @@ installed on that host. Pick **Task's agent** there to have the task's own agent
 
 While it works, the task's card shows it working.
 
+### A served build for the Design agent
+
+A project can name a serve command in `kangentic.json` (`serve`, in
+[board config](../settings/board-config.md#serve)). When a task's Design agent starts, Kangentic runs
+that command in the task's worktree on a port it reserves for the task, waits up to 5 minutes for the
+port to listen, and opens the task's Browser pane on the page behind the terminal. No window comes to
+the front. The Design agent then captures the real page with `kangentic_artifact_kit`, and the build
+the capture comes from is keyed by the worktree's commit, plus a hash of its uncommitted changes when
+it has any.
+
+- The command runs in a hidden shell. It takes no agent slot, and it never makes the task read as
+  working or holds an On agent turn end automation. Its processes carry the task's tag, so moving the
+  task to Done stops what it left running.
+- It stops when the task leaves the column it started in, when the Design agent ends, and when
+  Kangentic quits. The next message to the Design agent starts it again.
+- When the command exits before the port listens, the next brief tells the Design agent its exit code
+  and last 20 lines of output at once, without waiting out the 5 minutes, and asks it to draw Current
+  from a screenshot. The next message to the Design agent runs the command again, so a fix to
+  `kangentic.json` takes effect without a restart. A project with no serve command gets that
+  screenshot line in every brief.
+
 ### How it lays out a canvas
 
 **Settings > Artifacts > Design guide** holds the text every drawing agent gets. The default asks for:
 
 - the real screen, with each change drawn in place
+- each board drawn real, from the app's own styles, unless its options differ in which screens or steps exist: then it is a gray wireframe, marked with a **Wireframe** chip beside its title, and the option you pick is drawn real in the next version
 - one board per decision, with today's screen headed Current and its options beside it: one when the answer is clear, two or three when there are real alternatives, up to five
 - a code for every option: A1, A2, A3 on the first board, B1, B2 on the next, so you can answer "A2"
 - one option marked **Recommended**
@@ -193,16 +235,20 @@ started from.
 A note sent from an older version starts from that version's files. The result is still saved as the
 newest.
 
+You can also give your pick or notes to the task's own agent in its terminal. It passes your words to
+the Design agent as a note on the version you mean, and **Prompt** shows "Sent by the task's agent"
+under each note it passed on.
+
 ## Copy a picture
 
-**Copy** on a board's title row puts that board on the clipboard as a picture, at its own size. To
+**Copy** on the tab at a board's top right puts that board on the clipboard as a picture, at its own size. To
 copy part of one, pick it with Select, right-click it and choose **Copy image**. A card in the
 overview and a card in the Timeline have Copy image on a right-click too.
 
 ## Publish
 
-**Publish** puts the version on screen on the web, through the Design agent. It shows only when the
-Design agent is one that can publish, which today is Claude. A PDF version has no Publish, because a
+**Publish** puts the version on screen on the web, through the Designer. It shows only when the
+Designer is one that can publish, which today is Claude. A PDF version has no Publish, because a
 published page cannot show a PDF.
 
 It reads **Publishing v4** while the agent works, which can take half a minute, and you can leave
@@ -232,12 +278,12 @@ and the agent. Closing that window closes the task.
 | A send fails | Your notes come back to the list. Read the reason in the toast, then send again |
 | A picture stays in the message box | It could not reach the host, or the agent has not started. Send again once it runs |
 | "Publish" fails | The toast gives the reason and has **Retry**. The bar at the bottom opens the agent's terminal, where it may have said more |
-| No Publish button | Set the Design agent to Claude in Settings > Artifacts |
+| No Publish button | Set the Designer to Claude in Settings > Artifacts |
 | A link opens the real page instead of a copy | You can't open it as you are signed in. Sign in or switch accounts there, then press Escape |
 | A copied page shows a sign-in page | Press Play, sign in, and press Escape |
 | claude.ai did not show its boards in time | The earlier copy stays. Open the overview to copy it again |
 | A Markdown artifact from claude.ai opens the real page and saves no copy | That kind cannot be copied. Save its text as a `.md` file and drop the file in |
-| The Design agent has stopped to ask something | Click the bar under the message field and answer in its terminal |
+| The Designer has stopped to ask something | Click the bar under the message field and answer in its terminal |
 
 ## More
 

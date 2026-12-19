@@ -92,6 +92,12 @@ msgstr "Přidáno {age}"
 msgid "Added from {origin}"
 msgstr "Přidáno z {origin}"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
+#, fuzzy
+msgctxt "the task agent button in the Artifacts view"
+msgid "Agent"
+msgstr "Agent"
+
 #: src/renderer/components/artifacts/view/FloatingPill.tsx
 #, fuzzy
 msgid "All artifacts"
@@ -156,6 +162,10 @@ msgstr "Nástroje plátna"
 #, fuzzy
 msgid "Choose agent"
 msgstr "Vybrat agenta"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Click and type in this board"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
@@ -281,8 +291,8 @@ msgstr "Odstranit v{versionNumber}"
 
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
-msgid "Design agent"
-msgstr "Agent Design"
+msgid "Designer"
+msgstr "Návrhář"
 
 #: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
 #, fuzzy
@@ -340,6 +350,7 @@ msgstr "Uloženo pro dalšího agenta"
 msgid "Hotkey"
 msgstr "Klávesová zkratka"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Idle"
@@ -396,6 +407,7 @@ msgstr "Živě"
 msgid "Message about {artifactName}"
 msgstr "Zpráva k {artifactName}"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Needs you"
@@ -426,6 +438,11 @@ msgstr "Bez promptu"
 msgid "No versions"
 msgstr "Žádné verze"
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
+#, fuzzy
+msgid "Not running"
+msgstr "Neběží"
+
 #: src/renderer/components/artifacts/view/MarkNoteField.tsx
 #, fuzzy
 msgid "Note {number}"
@@ -435,6 +452,11 @@ msgstr "Poznámka {number}"
 #, fuzzy
 msgid "Notes"
 msgstr "Poznámky"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "design decision not yet settled"
+msgid "Open"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -589,6 +611,11 @@ msgstr "Obnovit přiblížení na 100 %"
 msgid "Resize the agent drawer"
 msgstr "Změnit velikost panelu agenta"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "design decision settled"
+msgid "Resolved"
+msgstr ""
+
 #: src/renderer/components/artifacts/publish-toasts.ts
 #, fuzzy
 msgid "Retry"
@@ -602,8 +629,8 @@ msgstr "Vybrat"
 
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
 #, fuzzy
-msgid "Send a message to the Design agent"
-msgstr "Odeslat zprávu agentovi Design"
+msgid "Send a message to the Designer"
+msgstr "Odeslat zprávu návrháři"
 
 #: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
 #, fuzzy
@@ -624,6 +651,10 @@ msgstr "Odeslat poznámky agentovi"
 #, fuzzy
 msgid "Sending"
 msgstr "Odesílání"
+
+#: src/renderer/components/artifacts/view/ArtifactTimeline.tsx
+msgid "Sent by the task's agent"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -687,13 +718,13 @@ msgstr "Zobrazení Artefakty"
 
 #: src/renderer/components/artifacts/publish-toasts.ts
 #, fuzzy
-msgid "The Design agent finished without a link."
-msgstr "Agent Design skončil bez odkazu."
+msgid "The Designer finished without a link."
+msgstr "Návrhář skončil bez odkazu."
 
 #: src/renderer/components/artifacts/publish-toasts.ts
 #, fuzzy
-msgid "The Design agent stopped before it published."
-msgstr "Agent Design se zastavil dříve, než publikoval."
+msgid "The Designer stopped before it published."
+msgstr "Návrhář se zastavil dříve, než publikoval."
 
 #: src/renderer/components/artifacts/view/use-artifact-picture-menu.ts
 #, fuzzy
@@ -774,11 +805,17 @@ msgstr "Video"
 msgid "What should change here?"
 msgstr "Co se tu má změnit?"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
+msgid "Wireframe"
+msgstr "Drátěný model"
+
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
 msgid "Without leaving the canvas."
 msgstr "Bez opuštění plátna."
 
+#: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Working"

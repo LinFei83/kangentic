@@ -1131,13 +1131,13 @@ msgid "Description"
 msgstr "Description"
 
 #: src/renderer/components/settings/settings-registry.ts
-msgid "Design agent"
-msgstr "Design agent"
-
-#: src/renderer/components/settings/settings-registry.ts
 #: src/renderer/components/settings/tabs/ArtifactsTab.tsx
 msgid "Design guide"
 msgstr "Design guide"
+
+#: src/renderer/components/settings/settings-registry.ts
+msgid "Designer"
+msgstr "Designer"
 
 #: src/renderer/components/settings/settings-registry.ts
 msgid "Designs from the Artifacts view's notes in the background, and unset leaves that to the task's own agent."
@@ -3523,8 +3523,8 @@ msgid "When a database write had to wait, a range for how long a background writ
 msgstr "When a database write had to wait, a range for how long a background write held the database"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "When a Design agent publish gets no link or a resume is turned down, the agent and a fixed reason (never the link or the conversation)"
-msgstr "When a Design agent publish gets no link or a resume is turned down, the agent and a fixed reason (never the link or the conversation)"
+msgid "When a Designer publish gets no link or a resume is turned down, the agent and a fixed reason (never the link or the conversation)"
+msgstr "When a Designer publish gets no link or a resume is turned down, the agent and a fixed reason (never the link or the conversation)"
 
 #: src/renderer/components/settings/settings-registry.ts
 msgid "When a plan finishes and the task auto-moves"
@@ -3650,8 +3650,8 @@ msgid "Wipe cookies, localStorage, IndexedDB, service workers, and HTTP/auth cac
 msgstr "Wipe cookies, localStorage, IndexedDB, service workers, and HTTP/auth caches for the Kangentic browser. Saved URLs are kept."
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "With an error on a Mac, whether App Nap was held off"
-msgstr "With an error on a Mac, whether App Nap was held off"
+msgid "With an error on a Mac, whether App Nap was held off and how hot the computer ran"
+msgstr "With an error on a Mac, whether App Nap was held off and how hot the computer ran"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "With an error, the app's state as fixed ranges: time running, time since the computer woke, which window it came from, whether the window was showing or focused, how long since it was last focused, and whether the processor was slowed"

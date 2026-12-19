@@ -14,11 +14,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
-  CANVAS_MANIFEST_FILE, MAX_BOARD_TITLE_LENGTH, MAX_BOARD_WIDTH, MIN_BOARD_WIDTH, PAGE_ENTRY_FILE, isSafeRelativeFile,
+  CANVAS_MANIFEST_FILE, MAX_BOARD_TITLE_LENGTH, MAX_BOARD_WIDTH, MIN_BOARD_WIDTH, PAGE_ENTRY_FILE, boardLetter, isSafeRelativeFile, pickedOption,
   type CanvasBoard, type CanvasManifest,
 } from '../../../shared/artifacts/canvas-manifest';
 import { MAX_ARTIFACT_VERSION_BYTES, UNNAMED_ORIGINAL, cleanArtifactName, isLocalArtifactId, latestVersion } from '../../../shared/artifacts/local-artifacts';
-import type { LocalArtifact, Swimlane, Task } from '../../../shared/types';
+import type { LocalArtifact, LocalArtifactVersion, Swimlane, Task } from '../../../shared/types';
 import { TaskRepository } from '../../db/repositories/task-repository';
 import { SwimlaneRepository } from '../../db/repositories/swimlane-repository';
 import { HostTransferError, readHostBytes } from '../../remote/host-transfer';
@@ -30,15 +30,25 @@ import { readHostSource, readLocalSource } from '../../artifacts/local/artifact-
 import { listedBoards } from '../../artifacts/local/canvas-manifest-file';
 import { READABLE_COPY_FILE } from '../../artifacts/local/file-originals';
 import { LocalArtifactRefusal, checkVersionFiles, type ArtifactFileInput, type LocalArtifactStore } from '../../artifacts/local/local-artifact-store';
-import { artifactStoreFor, drawingsFsFor, hostUnavailableRefusal, localArtifactEvents, refreshLocalArtifactIndex, type ArtifactPlace } from '../../artifacts/local/local-artifact-service';
+import {
+  FRAGMENT_NAME, chooseKitToCopy, copiedKitAnswer, copyKitInto, isAncestorOfHead, kitAnswer, kitStylesBytes, listKitRecords, originKitKey,
+  withKitLock, withoutUnusedKit, writeDesignKit, type KitKey, type KitPick, type KitSource,
+} from '../../artifacts/local/design-kit';
+import { NO_SERVE_LINE, hasServeCommand, servedBuildFor, servedBuilds, type ServedBuild } from '../../design-serve/design-serve';
+import type { ArtifactNotesRelayOutcome } from '../../artifacts/local/artifact-notes-relay';
+import { MAX_KIT_FRAGMENTS } from '../../artifacts/local/page-serializer';
+import { artifactStoreFor, designKitFsFor, hostUnavailableRefusal, localArtifactEvents, refreshLocalArtifactIndex, taskDrawingsFor, type ArtifactPlace } from '../../artifacts/local/local-artifact-service';
 import { buildTurnOf, buildVersionFor, noteBuildSave } from '../../artifacts/local/artifact-builds';
 import { artifactServerKey, runningArtifactServer } from '../../artifacts/local/artifact-server';
 import { removeArtifactParts, servedViewerUrl, withOneOffViewerUrl, type ArtifactRemoval } from '../../artifacts/local/artifact-actions';
 import { artifactPicture, draftPicture, type DrawnPicture, PictureCaptureFailed, PictureSelectorMiss, type PictureTarget } from '../../artifacts/local/artifact-still';
 import { shownPicture } from '../../artifacts/local/shown-picture';
-import { READ_ROUTING_LINE, artifactRoutingLine } from '../../artifacts/design-roles';
+import { withCanvasSheet, writeTaskCanvasSheet } from '../../artifacts/local/canvas-sheet';
+import { DESIGN_SEND_REFUSALS, artifactRoutingLine, notesRelayReply, readRoutingLine, routesDesigns } from '../../artifacts/design-roles';
+import { RefusalError } from '../../../shared/error-reporting/refusal';
 import { createChokepointReporter } from '../../analytics/handled-report';
 import { resolveTask } from './task-resolver';
+import { buildDesignSaveNote } from './task-edit-note';
 import type { CommandContext, CommandResponse } from './types';
 
 const artifactToolsReporter = createChokepointReporter('artifact_tools');
@@ -91,6 +101,20 @@ function storeOf(context: CommandContext): LocalArtifactStore {
 }
 
 /**
+ * The canvas sheet in the task's drawing folder (#1488), so any agent that draws, with a Design
+ * agent or not, finds the framing the guide names. A failure costs the agent its framing, not its
+ * call: a save or a picture adds the sheet to the files it reads anyway (`withCanvasSheet`).
+ */
+async function placeCanvasSheet(context: CommandContext, task: Task): Promise<void> {
+  try {
+    await writeTaskCanvasSheet(placeOf(context), task);
+  } catch (error) {
+    // report-warning: the save, Original or kit the call is for still goes ahead, and nothing shows the owner a failure
+    artifactToolsReporter.report(error, { tags: { stage: 'canvas_sheet' }, level: 'warning' });
+  }
+}
+
+/**
  * The version a call names: a number the artifact holds, "original" when it has one, or the
  * newest (the Original before any version) when it names none.
  */
@@ -135,6 +159,45 @@ function laneOf(context: CommandContext, task: Task): Swimlane | null {
 function versionLine(artifact: LocalArtifact): string {
   const versions = artifact.versions.map((version) => `v${version.number} (${version.bytes} bytes, ${version.savedAt})`).join(', ');
   return versions === '' ? 'no versions yet' : versions;
+}
+
+/** How long a note runs in a list before it is cut. A read prints it whole. */
+const LISTED_NOTE_CHARS = 80;
+
+const RELAYED_MARK = ' (from the task\'s agent)';
+
+/** The notes a version took, each with its sender's mark when the task's agent relayed it. */
+function versionNotes(version: LocalArtifactVersion): Array<{ text: string; relayed: boolean }> {
+  return (version.prompt ?? []).map((text, index) => ({ text: text.trim(), relayed: version.promptFrom?.[index] === 'task_agent' }));
+}
+
+/** A note cut to the list's length, on a word where one is near. */
+function cutNote(text: string): string {
+  const flat = text.replace(/\s+/g, ' ');
+  if (flat.length <= LISTED_NOTE_CHARS) return flat;
+  const cut = flat.slice(0, LISTED_NOTE_CHARS);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > LISTED_NOTE_CHARS / 2 ? cut.slice(0, space) : cut).trimEnd()}...`;
+}
+
+/** The versions as a list prints them: each with the owner's notes behind it, cut short. */
+function listedVersionLine(artifact: LocalArtifact): string {
+  if (artifact.versions.length === 0) return 'no versions yet';
+  return artifact.versions.map((version) => {
+    const notes = versionNotes(version).map((note) => `"${cutNote(note.text)}"${note.relayed ? RELAYED_MARK : ''}`);
+    const noted = notes.length === 0 ? '' : `, notes ${notes.join(', ')}`;
+    return `v${version.number} (${version.bytes} bytes, ${version.savedAt}${noted})`;
+  }).join(', ');
+}
+
+/** The notes a read prints whole, under the version they made. Empty when it took none. */
+function readNoteLines(version: LocalArtifactVersion | undefined): string[] {
+  const notes = version ? versionNotes(version) : [];
+  if (!version || notes.length === 0) return [];
+  return [
+    `The owner's notes behind v${version.number}:`,
+    ...notes.map((note, index) => `${index + 1}. ${note.text}${note.relayed ? RELAYED_MARK : ''}`),
+  ];
 }
 
 /** The folder a version's files are in, as the agent names it. */
@@ -191,6 +254,38 @@ function longCardNameRefusal(name: string | null): string | null {
   return `"${name}" is too long for the card. Name it in ${CARD_NAME_WORDS}, ${MAX_CARD_NAME_LENGTH} characters at most. The page keeps its own heading.`;
 }
 
+/**
+ * A new version the Design agent saved after the task left the column v1 was drawn in, as a
+ * sign-off moves it on (#1495): the task's agent already planned from the version it read, so it
+ * hears about this one, with the owner's notes behind it. Nothing for a replace, a first version,
+ * another caller, or a v1 saved before columns were recorded. A failure is reported, never thrown
+ * into the save, which already happened.
+ */
+function noteSaveAfterLaneMoved(
+  context: CommandContext,
+  tasks: TaskRepository,
+  taskId: string,
+  saved: Awaited<ReturnType<LocalArtifactStore['saveVersion']>>,
+): void {
+  if (context.designRole !== 'drawer' || saved.created || saved.replaced) return;
+  try {
+    const drawnIn = saved.artifact.versions.find((version) => version.number === 1)?.savedInLane;
+    if (!drawnIn) return;
+    const current = tasks.getById(taskId);
+    if (!current || current.swimlane_id === drawnIn || !context.notifyTaskAgentOfEdit) return;
+    const version = saved.artifact.versions.find((entry) => entry.number === saved.version);
+    const note = buildDesignSaveNote({
+      version: saved.version,
+      artifactName: saved.artifact.name,
+      column: laneOf(context, current)?.name ?? 'another column',
+      ownerNotes: version?.prompt ?? [],
+    });
+    context.notifyTaskAgentOfEdit(current, note);
+  } catch (error) {
+    artifactToolsReporter.report(error, { tags: { stage: 'save_after_lane_moved' } });
+  }
+}
+
 export async function handleArtifactSave(params: Record<string, unknown>, context: CommandContext): Promise<CommandResponse> {
   const sourcePath = typeof params.path === 'string' ? params.path.trim() : '';
   if (sourcePath === '') return { success: false, error: 'Pass path: an .html file or any other single file, or a folder holding a canvas.json or an index.html.' };
@@ -212,16 +307,18 @@ export async function handleArtifactSave(params: Record<string, unknown>, contex
   return answering(context, async () => {
     const store = storeOf(context);
     const paths = agentPathsOf(context);
-    const files = await filesAtAgentPath(context, sourcePath);
+    // A board that links the canvas sheet keeps it, from whatever folder it is saved (#1488).
+    const files = withoutUnusedKit(withCanvasSheet(await filesAtAgentPath(context, sourcePath)));
     // One build is one version (#1370 [47]): a save in the turn that already saved
     // this artifact replaces that turn's version.
     const turn = buildTurnOf(context.callerSessionId, (sessionId) => context.getSessionTurnStartedAt?.(sessionId) ?? null);
     // Read once the save has its turn: notes that reach the agent during the copy close the build.
     const replaceVersion = artifactId ? () => buildVersionFor(context.projectId, task.id, artifactId, turn) : undefined;
-    const saved = await store.saveVersion({ taskId: task.id, artifactId, name, files, replaceVersion });
+    const saved = await store.saveVersion({ taskId: task.id, artifactId, name, files, replaceVersion, savedInLane: task.swimlane_id });
     noteBuildSave(context.projectId, task.id, saved.artifact.id, turn, saved.version);
     if (saved.replaced) runningArtifactServer()?.forgetVersion(artifactServerKey(context.projectId, task.id, saved.artifact.id), saved.version);
     await announceSave(store, context, tasks, task.id, { artifactId: saved.artifact.id, version: saved.version, created: saved.created });
+    noteSaveAfterLaneMoved(context, tasks, task.id, saved);
     const what = saved.artifact.kind === 'canvas' ? 'canvas' : 'page';
     const lead = saved.created
       ? `Saved "${saved.artifact.name}" as a new ${what}, v1 (artifact ${saved.artifact.id}).`
@@ -289,9 +386,8 @@ async function captureBoardInto(
   const title = (given ?? captured.name).slice(0, MAX_BOARD_TITLE_LENGTH);
   const fileName = boardFileName(title);
   const page = capturedPageOf(captured);
-  // host-value-ok: drawingsFsFor maps the folder to the host's through agentPaths.
-  const drawings = drawingsFsFor(placeOf(context), agentRunFolderFor(task, context.getProjectPath()));
-  const folder = drawings.join(drawings.root, task.id);
+  // taskDrawingsFor maps the folder to the host's through agentPaths.
+  const { drawings, folder } = taskDrawingsFor(placeOf(context), task);
   const taken = (await drawings.listDir(folder))?.some((entry) => entry.name.toLowerCase() === fileName) ?? false;
   if (taken) {
     return { success: false, error: `The drawing folder already has ${fileName}. Pass name: a different short title for this screen.` };
@@ -335,7 +431,12 @@ export async function handleArtifactOriginal(params: Record<string, unknown>, co
   const { task, tasks } = resolved;
 
   return answering(context, async () => {
-    if (intoArtifact) return captureBoardInto(params, context, task, captured!);
+    if (intoArtifact) {
+      const answer = await captureBoardInto(params, context, task, captured!);
+      // Only beside a capture that landed: a refused one writes nothing in the drawing folder.
+      if (answer.success) await placeCanvasSheet(context, task);
+      return answer;
+    }
     const store = storeOf(context);
     const paths = agentPathsOf(context);
     const source: OriginalInput = sourcePath !== ''
@@ -348,6 +449,7 @@ export async function handleArtifactOriginal(params: Record<string, unknown>, co
     if (tooLong) return { success: false, error: given ? tooLong : `${tooLong} Pass name.` };
     const artifact = await store.saveOriginal({ ...source, taskId: task.id, name });
     await announceSave(store, context, tasks, task.id, { artifactId: artifact.id, version: null, created: true });
+    await placeCanvasSheet(context, task);
     const folder = folderForAgent(store, context, task.id, artifact.id, 'original');
     const drawingFolder = paths.toAgent(drawingFolderFor(task, context.getProjectPath()));
     return {
@@ -360,6 +462,99 @@ export async function handleArtifactOriginal(params: Record<string, unknown>, co
       routing: 'savedDesign',
     };
   });
+}
+
+/**
+ * The page in the agent's Browser pane, captured into the project's design kit and copied into the
+ * task's drawing folder (#1488). The answer is an index of the files, never their contents.
+ */
+export async function handleArtifactKit(params: Record<string, unknown>, context: CommandContext): Promise<CommandResponse> {
+  const captured = context.capturedKit;
+  const resolved = taskOf(params, context);
+  if ('success' in resolved) return resolved;
+  const { task } = resolved;
+  const picks = Array.isArray(params.picks) ? params.picks.filter((pick): pick is KitPick => (
+    typeof pick === 'object' && pick !== null && typeof (pick as KitPick).name === 'string' && typeof (pick as KitPick).selector === 'string'
+  )) : [];
+  // The registration checks these too, with the agent's own words; a name here becomes a file name.
+  if (picks.length > MAX_KIT_FRAGMENTS) return { success: false, error: `Name at most ${MAX_KIT_FRAGMENTS} fragments in one capture.` };
+  const badName = picks.find((pick) => !FRAGMENT_NAME.test(pick.name));
+  if (badName) return { success: false, error: `"${badName.name}" is not a fragment name. Use lowercase letters, digits and dashes, like "task-card".` };
+
+  return answering(context, async () => {
+    const place = placeOf(context);
+    const kitFs = designKitFsFor(place);
+    const paths = agentPathsOf(context);
+    // A build that failed to start may never have read its worktree, so it keys nothing. Every
+    // other build has read it: only a failed one carries an empty key.
+    const servedNow = servedBuildFor(task.id);
+    const served = servedNow && servedNow.state !== 'failed' ? servedNow : null;
+    // A host fs already names host paths; a local one is this computer's, the agent's own.
+    const agentFolder = (drawings: { location: string }, folder: string): string => (drawings.location === 'host' ? folder : paths.toAgent(folder));
+    if (!captured || !captured.ok) {
+      if (served?.state === 'starting') {
+        return { success: false, error: `Kangentic is still starting this task's serve command at ${served.url}. Call kangentic_artifact_kit again once the page loads in your Browser pane.` };
+      }
+      // host-value-ok: the checkout is read through gitAt, which runs a remote project's git on its host.
+      const checkout = agentRunFolderFor(task, context.getProjectPath());
+      const copied = await withKitLock(kitFs, async () => {
+        const choice = await chooseKitToCopy(await listKitRecords(kitFs), served?.buildKey ?? null, (commit) => isAncestorOfHead(checkout, commit));
+        if (!choice) return null;
+        const taskDrawings = taskDrawingsFor(place, task);
+        await copyKitInto(kitFs, choice.record.key, taskDrawings.drawings, taskDrawings.folder);
+        return { choice, stylesBytes: await kitStylesBytes(kitFs, choice.record.key), ...taskDrawings };
+      });
+      if (!copied) {
+        // host-value-ok: only asks whether the project's board config names a serve command.
+        const noServe = !hasServeCommand(context.getProjectPath());
+        // The same words the brief carries, and why no page was read when the pane said so.
+        const error = noServe
+          ? `${NO_SERVE_LINE}${captured?.detail ? ` ${captured.detail}` : ''}`
+          : (captured?.detail ?? 'Open the app\'s page in your Browser pane first.');
+        return { success: false, error };
+      }
+      await writeTaskCanvasSheet(place, task);
+      const drawingFolder = agentFolder(copied.drawings, copied.folder);
+      return {
+        success: true,
+        message: copiedKitAnswer(copied.choice, drawingFolder, copied.stylesBytes),
+        data: { drawingFolder, captured: false, kit: copied.choice.record.key, onBranch: copied.choice.onBranch, location: paths.location },
+      };
+    }
+    const { key, source } = kitKeyFor(captured.url, task.id, served);
+    const [{ result, drawings, folder }] = await Promise.all([
+      withKitLock(kitFs, async () => {
+        const written = await writeDesignKit(kitFs, { url: captured.url, kit: captured.kit, picks }, key);
+        const taskDrawings = taskDrawingsFor(place, task);
+        await copyKitInto(kitFs, key.key, taskDrawings.drawings, taskDrawings.folder);
+        return { result: written, ...taskDrawings };
+      }),
+      writeTaskCanvasSheet(place, task),
+    ]);
+    const drawingFolder = agentFolder(drawings, folder);
+    return {
+      success: true,
+      message: kitAnswer(result, drawingFolder, source),
+      data: { drawingFolder, url: captured.url, captured: true, kit: key.key, location: paths.location },
+    };
+  });
+}
+
+const originOf = (url: string): string | null => (URL.canParse(url) ? new URL(url).origin : null);
+
+/**
+ * Where a capture is filed: under the build Kangentic serves for this task when the page is
+ * that server's, under another task's served build when it is that one's, else under its origin.
+ */
+function kitKeyFor(url: string, taskId: string, served: ServedBuild | null): { key: KitKey; source: KitSource } {
+  const origin = originOf(url);
+  const buildKey = (build: ServedBuild): KitKey => ({ key: build.buildKey, build: { commit: build.commit, dirty: build.dirty } });
+  if (served && origin !== null && originOf(served.url) === origin) {
+    return { key: buildKey(served), source: { kind: 'served', startedAt: served.startedAt } };
+  }
+  const other = origin === null ? undefined : servedBuilds().find((build) => build.taskId !== taskId && originOf(build.url) === origin);
+  if (other) return { key: buildKey(other), source: { kind: 'other-task' } };
+  return { key: { key: originKitKey(url), build: null }, source: { kind: 'origin' } };
 }
 
 /**
@@ -411,7 +606,7 @@ export async function handleArtifactList(params: Record<string, unknown>, contex
     const kinds = await Promise.all(artifacts.map((artifact) => shownKind(store, artifact)));
     const lines = artifacts.map((artifact, index) => {
       const original = artifact.original ? ` Original: ${artifact.original.kind}${artifact.original.url ? ` from ${artifact.original.url}` : ''}.` : '';
-      return `- ${artifact.id}: "${artifact.name}" (${kinds[index]}), ${versionLine(artifact)}.${original}`;
+      return `- ${artifact.id}: "${artifact.name}" (${kinds[index]}), ${listedVersionLine(artifact)}.${original}`;
     });
     return {
       success: true,
@@ -458,16 +653,73 @@ export async function handleArtifactRead(params: Record<string, unknown>, contex
         lines.push(`${READABLE_COPY_FILE} beside it is a readable copy of a file you cannot read as it is.`);
       }
     }
+    if (version !== 'original') lines.push(...readNoteLines(artifact.versions.find((entry) => entry.number === version)));
     // Where the task has a Design agent, a change to what was read is its work, not the reader's.
-    const sendsChanges = context.designRole === 'orchestrator';
-    lines.push(sendsChanges
-      ? READ_ROUTING_LINE
-      : 'Copy the folder somewhere of your own to change it, then save the result with kangentic_artifact_save and this artifactId. A saved version never changes.');
+    const readRouting = readRoutingLine(context.designRole);
+    lines.push(readRouting
+      ?? 'Copy the folder somewhere of your own to change it, then save the result with kangentic_artifact_save and this artifactId. A saved version never changes.');
     return {
       success: true,
       message: lines.join('\n'),
       data: { artifactId: artifact.id, version, folder, location: agentPathsOf(context).location },
-      routing: sendsChanges ? 'own' : undefined,
+      routing: readRouting !== null ? 'own' : undefined,
+    };
+  });
+}
+
+/** The longest relay the tool takes, the Artifacts view's own cap on one note. */
+const MAX_RELAYED_NOTES_CHARS = 4_000;
+
+/**
+ * kangentic_artifact_notes (#1495): the task's own agent relays the owner's pick or notes on one
+ * saved version to its Design agent, through the Artifacts view's Send. Who may relay is decided
+ * here, in the order the design send decides it (`steering-tools.ts`); whether the Design agent
+ * can take it, by the relay itself (`artifact-notes-relay.ts`).
+ */
+export async function handleArtifactNotes(params: Record<string, unknown>, context: CommandContext): Promise<CommandResponse> {
+  const role = context.designRole;
+  if (role === 'drawer') return { success: false, error: DESIGN_SEND_REFUSALS.fromDesignAgent };
+  if (role !== 'task_agent' && role !== 'outside') return { success: false, error: DESIGN_SEND_REFUSALS.noneSet };
+  const notes = typeof params.notes === 'string' ? params.notes.trim() : '';
+  if (notes === '') return { success: false, error: 'Pass notes: the owner\'s words about the version, as they wrote them.' };
+  if (notes.length > MAX_RELAYED_NOTES_CHARS) return { success: false, error: `The notes are ${notes.length} characters; a relay holds at most ${MAX_RELAYED_NOTES_CHARS}. Send the rest in a second call.` };
+  const forEvaluation = params.forEvaluation === true;
+  const named = typeof params.taskId === 'string' && params.taskId.trim() !== '';
+  if (role === 'outside' && !named) return { success: false, error: DESIGN_SEND_REFUSALS.noTask };
+
+  const resolved = taskOf(params, context);
+  if ('success' in resolved) return resolved;
+  const { task } = resolved;
+  const notOwnTask = role === 'outside' || task.id !== context.callerTaskId;
+  if (notOwnTask && !forEvaluation) return { success: false, error: DESIGN_SEND_REFUSALS.notYourTask(task.display_id) };
+  // Counted when a design run is measured, as the design send's evaluation path is.
+  if (notOwnTask) console.log(`[DESIGN-AGENT] outside notes relay for evaluation (task #${task.display_id}, session ${(context.callerSessionId ?? 'none').slice(0, 8)})`);
+
+  return answering(context, async () => {
+    const found = await namedArtifact(params, storeOf(context), task);
+    if ('success' in found) return found;
+    const { artifact } = found;
+    if (params.version !== undefined && params.version !== null && typeof params.version !== 'number') {
+      return { success: false, error: 'Pass version as a version number. Omit it for the latest version.' };
+    }
+    const asked = typeof params.version === 'number' ? params.version : latestVersion(artifact);
+    if (asked === null) return { success: false, error: `"${artifact.name}" has no saved version yet, so there is nothing to relay notes on.` };
+    if (!artifact.versions.some((entry) => entry.number === asked)) {
+      return { success: false, error: `"${artifact.name}" has no v${asked}. It has ${versionLine(artifact)}.` };
+    }
+    if (!context.relayArtifactNotes) return { success: false, error: 'This connection cannot reach a Design agent.' };
+    let outcome: ArtifactNotesRelayOutcome;
+    try {
+      outcome = await context.relayArtifactNotes(task, { artifactId: artifact.id, version: asked, notes });
+    } catch (error) {
+      if (error instanceof RefusalError) return { success: false, error: error.message };
+      throw error;
+    }
+    return {
+      success: true,
+      message: notesRelayReply(task.display_id, asked, artifact.name, outcome === 'starting'),
+      data: { artifactId: artifact.id, version: asked, arrival: outcome },
+      routing: 'own',
     };
   });
 }
@@ -485,11 +737,34 @@ async function namedArtifact(
   return { artifact };
 }
 
-/** A canvas's boards as a read lists them. */
+/** An option label's code, like the B of "B1 Copy the saved kit". */
+const OPTION_CODE_LETTERS = /^([A-Z]+)\d/;
+
+/**
+ * The letter a board's options are coded by. The guide moves a settled board to the end of the
+ * canvas and it keeps its letter, so a board's place does not give it: its options' labels do.
+ * The place is the fallback for options whose labels carry no code.
+ */
+function decisionLetterOf(board: CanvasBoard, boardIndex: number): string {
+  const coded = board.options?.[0]?.label.trim().match(OPTION_CODE_LETTERS);
+  return coded ? coded[1] : boardLetter(boardIndex);
+}
+
+/** A decision board's state: settled with the owner's pick, or open with its options. Empty for a board with no options. */
+function decisionState(board: CanvasBoard, boardIndex: number): string {
+  if (!board.options || board.options.length === 0) return '';
+  const letter = decisionLetterOf(board, boardIndex);
+  const picked = pickedOption(board);
+  if (picked) return `. Board ${letter}, settled: picked "${picked.option.label.trim()}"`;
+  const options = board.options.map((option) => `"${option.label.trim()}"${option.recommended ? ' (recommended)' : ''}`);
+  return `. Board ${letter}, open: ${options.join(', ')}`;
+}
+
+/** A canvas's boards as a read lists them, each decision board open or settled with its pick. */
 function boardLines(boards: readonly CanvasBoard[]): string[] {
   return [
     `${CANVAS_MANIFEST_FILE} lists ${boards.length} boards:`,
-    ...boards.map((board) => `- ${board.file}: "${board.title}", ${board.width}px wide`),
+    ...boards.map((board, index) => `- ${board.file}: "${board.title}", ${board.width}px wide${decisionState(board, index)}`),
   ];
 }
 
@@ -606,7 +881,7 @@ async function pictured(context: CommandContext, subject: PictureSubject, target
   const png = image.toPNG();
   const delivered = await savePicture(png);
   const size = image.getSize();
-  const shown = context.designRole === 'orchestrator' ? null : shownPicture(image, png, agentPathsOf(context).hostId !== null);
+  const shown = routesDesigns(context.designRole) ? null : shownPicture(image, png, agentPathsOf(context).hostId !== null);
   const look = !shown
     ? 'Read it with your own Read tool, or copy it where you need it.'
     : shown.width === size.width
@@ -657,7 +932,8 @@ async function draftPictureOf(
   target: PictureTarget | undefined,
   savePicture: NonNullable<CommandContext['savePicture']>,
 ): Promise<CommandResponse> {
-  const files = await filesAtAgentPath(context, sourcePath);
+  // Pictured as a save would keep it, the canvas sheet included where a board links it.
+  const files = withoutUnusedKit(withCanvasSheet(await filesAtAgentPath(context, sourcePath)));
   const byPath = new Map(files.map((file) => [file.path, file]));
   const manifestFile = byPath.get(CANVAS_MANIFEST_FILE);
   const listed = listedBoards(manifestFile && 'bytes' in manifestFile ? manifestFile.bytes : null);

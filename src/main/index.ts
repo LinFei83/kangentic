@@ -41,6 +41,7 @@ import { startMcpHttpServer, type McpHttpServerHandle } from './agent/mcp-http-s
 import { ARTIFACT_VIEWER_FOLDER, closeArtifactServer, configureArtifactServer } from './artifacts/local/artifact-server';
 import { setMcpRelayServer } from './pty/readers/wsl-mcp-relay';
 import { holdTaskMessage } from './held-messages/held-messages';
+import { resumeTaskForAgent } from './ipc/handlers/session-resume-for-agent';
 import { designAgentGateway } from './artifacts/design-agent-send';
 import { recordMcpServerStartFailure } from './agent/mcp-server-start-failure';
 import { readBrowserAutomationConfig } from './browser/browser-automation-config';
@@ -68,7 +69,7 @@ import { classifyTaskAcrossOpenProjects, createHostMemoryCensus, createHostMemor
 import { crashNoticeHolder } from './analytics/crash-notice';
 import { initUsageAnalytics, trackUpdateOutcome } from './analytics/usage';
 import { initRunUptimeTracking, checkpointRunUptime, recordRunExit, previousRunLaunchProps, previousRunLastAliveAt, previousRunLogLine, peekPreviousRun, RUN_UPTIME_CHECKPOINT_INTERVAL_MS } from './analytics/run-uptime';
-import { setAppNapActivitySource, setRunStateSource } from './analytics/run-state-tags';
+import { registerThermalStateSource, setAppNapActivitySource, setRunStateSource } from './analytics/run-state-tags';
 import { noteAppBlur, noteAppFocus } from './analytics/focus-clock';
 import { createAppNapActivity, importKoffiForAppNap } from './platform/app-nap-activity';
 import { AppNapHolder, attachToSessionManager } from './platform/app-nap-holder';
@@ -1241,6 +1242,8 @@ const appNapActivity = createAppNapActivity({
   reporter: appNapReporter,
 });
 setAppNapActivitySource(() => appNapActivity.state());
+// macOS: the thermal state, read when an event is sent (Sentry DESKTOP-83).
+registerThermalStateSource(powerMonitor, process.platform);
 let appNapHolder: AppNapHolder | null = null;
 let activateAllProjectsTimer: ReturnType<typeof setTimeout> | null = null;
 let mcpServerHandle: McpHttpServerHandle | null = null;
@@ -2131,7 +2134,9 @@ app.whenReady().then(async () => {
     // notifier above.
     if (!globalDbFailureReported && !isReported(error)) {
       globalDbFailureReported = true;
-      reportHandledError(error, { source: 'global_db_read', operation });
+      // `database` sends a busy report at once: a Quit in the dialog below
+      // would drop one held for the holder context (SQLITE_BUSY_REPORT_DELAY_MS).
+      reportHandledError(error, { source: 'global_db_read', operation, database: 'global' });
     }
     // mainWindow is read at CALL time, not registration time: this runs before
     // createWindow, so it is still null here and holds the real window by the
@@ -2251,6 +2256,7 @@ app.whenReady().then(async () => {
           sessionManager: ctx.sessionManager,
           terminalSubmit: ctx.terminalSubmit,
           holdTaskMessage: (input) => holdTaskMessage(ctx, input),
+          resumeTask: (input) => resumeTaskForAgent(ctx, input),
           designAgent: designAgentGateway(ctx),
         };
       },

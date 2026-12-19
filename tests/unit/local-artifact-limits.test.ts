@@ -9,8 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ABANDONED_STAGING_MS, isInsideRoot, localArtifactFs, mapInBatches, stagingName } from '../../src/main/artifacts/local/artifact-fs';
+import { listedBoards } from '../../src/main/artifacts/local/canvas-manifest-file';
 import { LocalArtifactRefusal, LocalArtifactStore, checkVersionFiles } from '../../src/main/artifacts/local/local-artifact-store';
-import { isSafeRelativeFile, parseCanvasManifest } from '../../src/shared/artifacts/canvas-manifest';
+import { isSafeRelativeFile, parseCanvasManifest, pickedOption } from '../../src/shared/artifacts/canvas-manifest';
 import {
   MAX_ARTIFACT_FILES,
   MAX_ARTIFACT_FILE_BYTES,
@@ -521,6 +522,19 @@ describe('parseCanvasManifest', () => {
     expect(parseCanvasManifest(text([{ ...board, options: twoRecommended }]))).toMatchObject({ error: expect.stringContaining('more than one') });
   });
 
+  it('keeps the owner\'s pick on a settled board, and refuses two picks or a pick that is not true or false', () => {
+    const settled = parseCanvasManifest(text([{ ...board, options: [{ label: 'B1', recommended: true, picked: true }] }, { ...board, file: 'b.html', options: [{ label: 'C1' }, { label: 'C2', picked: false }] }]));
+    if (!('manifest' in settled)) throw new Error(settled.error);
+    expect(settled.manifest.boards[0].options).toEqual([{ label: 'B1', recommended: true, picked: true }]);
+    expect(pickedOption(settled.manifest.boards[0])).toEqual({ option: { label: 'B1', recommended: true, picked: true }, index: 0 });
+    // false is never written back, so an open board reads the same however it was spelled.
+    expect(settled.manifest.boards[1].options).toEqual([{ label: 'C1' }, { label: 'C2' }]);
+    expect(pickedOption(settled.manifest.boards[1])).toBeNull();
+    const twoPicked = [{ label: 'One', picked: true }, { label: 'Two', picked: true }];
+    expect(parseCanvasManifest(text([{ ...board, options: twoPicked }]))).toMatchObject({ error: expect.stringContaining('more than one option picked') });
+    expect(parseCanvasManifest(text([{ ...board, options: [{ label: 'One', picked: 'yes' }] }]))).toMatchObject({ error: expect.stringContaining('picked must be true or false') });
+  });
+
   it('returns trimmed titles and labels', () => {
     const parsed = parseCanvasManifest(text([{ ...board, title: '  Pricing  ', options: [{ label: '  Option 1 ', recommended: true }] }]));
     expect('manifest' in parsed && parsed.manifest.boards[0]).toEqual({
@@ -529,6 +543,29 @@ describe('parseCanvasManifest', () => {
       width: 800,
       options: [{ label: 'Option 1', recommended: true }],
     });
+  });
+
+  it('keeps a wireframe board, drops "real" as the default, and refuses any other fidelity', () => {
+    const wireframe = parseCanvasManifest(text([{ ...board, fidelity: 'wireframe' }]));
+    expect('manifest' in wireframe && wireframe.manifest.boards[0]).toEqual({ file: 'a.html', title: 'A', width: 800, fidelity: 'wireframe' });
+    const real = parseCanvasManifest(text([{ ...board, fidelity: 'real' }]));
+    expect('manifest' in real && real.manifest.boards[0]).toEqual({ file: 'a.html', title: 'A', width: 800 });
+    expect(parseCanvasManifest(text([{ ...board, fidelity: 'medium' }]))).toMatchObject({ error: 'boards[0].fidelity must be "wireframe" or "real".' });
+    expect(parseCanvasManifest(text([{ ...board, fidelity: true }]))).toMatchObject({ error: expect.stringContaining('fidelity') });
+  });
+});
+
+describe('listedBoards fidelity', () => {
+  it('keeps "wireframe" on a board it lists and leaves it off a "real" one', () => {
+    const manifest = {
+      boards: [
+        { file: 'a.html', title: 'A', width: 800, fidelity: 'wireframe' },
+        { file: 'b.html', title: 'B', width: 800, fidelity: 'real' },
+      ],
+    };
+    const boards = listedBoards(Buffer.from(JSON.stringify(manifest)));
+    expect(boards.map((listed) => listed.fidelity)).toEqual(['wireframe', undefined]);
+    expect('fidelity' in boards[1]).toBe(false);
   });
 });
 

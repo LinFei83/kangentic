@@ -48,6 +48,7 @@ import {
   reportPtyPortFailure,
   reportSessionIdCaptureOutcome,
   reportSessionLaunchFailure,
+  reportStalledStart,
   resetLaunchReports,
   stoppedBeforeShellsUsualLine,
 } from '../../src/main/pty/agent-launch-report';
@@ -1110,6 +1111,14 @@ describe('reportSessionLaunchFailure', () => {
     it('reads the head shim for an abandoned launch too', async () => {
       const tags = await sentShimTags({ agentCliPath: wrapper.shimPath() }, 'abandoned');
       expect(tags).toMatchObject({ output_class: 'no_such_file', batch_shim: 'target_missing', shim_target: 'missing' });
+    });
+
+    // A Design agent's start that stalled behind a .cmd head whose target is gone reads the shim as an abandoned launch does.
+    it('reads the head shim for a stalled start too', async () => {
+      const target = session({ shell: 'pwsh', agentCliPath: wrapper.shimPath() });
+      reportStalledStart(target, async () => CMD_PATH_NOT_FOUND, false);
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_class: 'no_such_file', batch_shim: 'target_missing', shim_target: 'missing' });
     });
   });
 
@@ -3014,6 +3023,27 @@ describe('the session id capture reports', () => {
     it('sends no folder_trust for an agent that does not say', async () => {
       await settle({ agentName: 'antigravity' }, late);
       expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('folder_trust');
+    });
+  });
+
+  // Sentry DESKTOP-3A on 0.73.1: an OpenCode with no id could not say which major's plugin it was
+  // given, so an OpenCode 2 run on OpenCode 1's wiring read the same as a plugin that failed.
+  describe('a late capture says which major\'s activity plugin the spawn wired', () => {
+    it.each(['1', '2', 'none'] as const)('sends plugin_major %s', async (pluginMajor) => {
+      await settle({ agentName: 'opencode', pluginMajor }, late);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ plugin_major: pluginMajor });
+    });
+
+    it('sends other, never the raw value, for a stamp that is none of the words', async () => {
+      const bogus = '/home/dev/plugin.mjs' as unknown as '1';
+      await settle({ agentName: 'opencode', pluginMajor: bogus }, late);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ plugin_major: 'other' });
+      expect(JSON.stringify(reportHandledError.mock.calls[0][1])).not.toContain('plugin.mjs');
+    });
+
+    it('sends no plugin_major for an agent that does not say', async () => {
+      await settle({ agentName: 'codex' }, late);
+      expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('plugin_major');
     });
   });
 
@@ -5134,6 +5164,48 @@ describe('the session id capture reports', () => {
         } finally {
           warn.mockRestore();
         }
+      });
+
+      // Sentry DESKTOP-4C on 0.73.1: Codex confirmed it trusts Kangentic's hooks, so the
+      // review that held the id listed the user's own hooks, which the user answered.
+      describe('a hooks review', () => {
+        const hooksReviewScreen = '\x1b[?1049h\x1b[2;3HHooks need review\x1b[3;3H2 hooks are new or changed.\x1b[4;3HHooks can run outside the sandbox after you trust them.\x1b[5;3H› 1. Review hooks\x1b[6;3H  2. Trust all and continue';
+        const countedBehindScreen = (): unknown[][] => vi.mocked(trackEvent).mock.calls.filter(
+          ([name, properties]) => name === 'app_error' && (properties as Record<string, unknown>).reason === 'id_behind_user_screen',
+        );
+
+        it('is counted once per agent and screen, and sends nothing, when Codex confirmed Kangentic\'s hooks', async () => {
+          vi.mocked(trackEvent).mockClear();
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+          try {
+            for (const id of ['session-hooks-1-long-id', 'session-hooks-2-long-id']) {
+              const confirmed = session({ resuming: false, ...codexSession, id, hookTrust: 'confirmed' });
+              noteSessionIdCaptureWindowPassed(confirmed, null, null, null, { readOutput: async () => hooksReviewScreen });
+              reportSessionIdCaptureOutcome(confirmed.id, lateByHook, 'running');
+              await flushReportChain();
+            }
+            expect(reportHandledError).not.toHaveBeenCalled();
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/waited on a hooks_review screen/));
+            expect(countedBehindScreen()).toEqual([['app_error', {
+              source: 'agent_session_id',
+              message: 'An agent session id waited behind a startup screen its user answers',
+              reason: 'id_behind_user_screen',
+              agent: 'codex',
+              startup_screen: 'hooks_review',
+              platform: process.platform,
+            }]]);
+          } finally {
+            warn.mockRestore();
+          }
+        });
+
+        it('still sends when Codex did not confirm Kangentic\'s hooks, since our own trust did not take', async () => {
+          vi.mocked(trackEvent).mockClear();
+          await settle({ ...codexSession, hookTrust: 'not_confirmed' }, lateByHook, null, { readOutput: async () => hooksReviewScreen });
+          expect(reportHandledError).toHaveBeenCalledTimes(1);
+          expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_class: 'startup_screen', startup_screen: 'hooks_review' });
+          expect(countedBehindScreen()).toEqual([]);
+        });
       });
 
       it('still sends a Claude trust prompt, which Kangentic\'s own trust write exists to stop', async () => {

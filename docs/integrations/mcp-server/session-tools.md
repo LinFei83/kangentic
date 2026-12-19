@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Session tools
-description: "MCP tools for inspecting and steering agent sessions: list_sessions, get_transcript formats and views, session files, events and activity intervals, send_session_message delivery modes, held messages and loop guards, mark_background_service, get_shell_output, switch_account, and reserve_dev_ports and check_dev_ports."
+description: "MCP tools for inspecting and steering agent sessions: list_sessions, get_transcript formats and views, session files, events and activity intervals, send_session_message delivery modes, resume_task, wait_for_turn, held messages and loop guards, mark_background_service, get_shell_output, switch_account, and reserve_dev_ports and check_dev_ports."
 tags: [mcp, sessions, transcript, steering]
 sources:
   - resource: src/main/agent/mcp-http/session-tools.ts
@@ -10,6 +10,10 @@ sources:
   - resource: src/main/agent/mcp-http/background-shell-tools.ts
   - resource: src/main/agent/mcp-http/shell-pane-tools.ts
   - resource: src/main/agent/mcp-http/session-send.ts
+  - resource: src/main/ipc/handlers/session-resume-for-agent.ts
+  - resource: src/main/automations/turn-end/owners-call.ts
+  - resource: src/main/agent/mcp-http/turn-wait-tools.ts
+  - resource: src/main/agent/mcp-http/turn-wait.ts
   - resource: src/main/agent/commands/analytics-commands.ts
   - resource: src/main/agent/commands/inspect-commands.ts
   - resource: src/main/agent/commands/handoff-commands.ts
@@ -109,19 +113,22 @@ Identify the task with `taskId`; `sessionId` is optional. Given together, the se
 
 **Held for the task's next agent.** When the task has no running agent (paused, exited, still queued for a concurrency slot, or never started), the message is held instead of refused, and the tool replies:
 
-> Held for task #412: no agent is running on it. It goes out when an agent starts or resumes there, and is cleared if the task moves to Done, To Do or Backlog, or is archived or deleted.
+> Held for task #412: no agent is running on it. It goes out when an agent starts or resumes there, and is cleared if the task moves to Done, To Do or Backlog, or is archived or deleted. Opening the task resumes a paused agent without sending it. If the owner wants it delivered now, call kangentic_resume_task for task #412: it resumes the paused agent with this message in its opening message.
+
+The answer names the resume because opening a task does not deliver: an open resumes an idle-paused agent with nothing sent, and held messages then wait for its next turn end, so looking at a task never spends a paid turn. A sender that goes on to send the same text to the now-running agent leaves the held copy to go out as a duplicate. `kangentic_resume_task` delivers the held copy instead.
 
 A held message goes into the opening message of the next agent that starts or resumes on the task, after the column's own message, whatever its `deliverWhen`. A task in Done holds nothing and the send is refused, since the move out of Done sends the agent no messages. A held message to the caller's own task is refused as a self-send, a held message is at most 20,000 characters (the cap a `kangentic_move_task` message has), and each task takes at most 30 held messages per rolling 5 minutes. A send the task refuses takes no slot of that window. How and when a held message is delivered: [Held messages](../../architecture/sessions/held-messages.md).
 
 **To the task's Design agent (`agent: "design"`).** A task has a second agent when Settings > Artifacts names a Design agent: it draws the task's designs, and may be a different agent and model from the one that writes the code. `agent: "design"` sends the message to it, so a task's own agent asks for a design and never draws it. The two are told apart by session, never by an agent's name or model, and [Design routing](design-routing.md) holds the rule and how its wording was measured.
 
+- **Only from the task's own agent (#1501).** The agent that plans a task is the one that briefs its Design agent. A send from anyone else, a Command Terminal, a client with no session or another task's agent, is refused with the call to make instead: `agent: "task"` and that task's `taskId`, written as a request for the task's agent to brief its Design agent (`DESIGN_SEND_REFUSALS.notYourTask`). `forEvaluation: true` lifts this one refusal, for test and evaluation runs only, and logs each use as `[DESIGN-AGENT] outside send for evaluation`. It never lifts the no-Design-agent, To Do, Done or Design agent refusals.
 - **The target.** `taskId` may be left out, which means the caller's own task. A `taskId` of `"null"`, `"undefined"`, `"none"` or nothing counts as left out, since a model sometimes writes the word for a field it means to omit. This is the one send a task's agent makes about its own task, so the self-send refusal does not apply. A call that leaves `taskId` out but names another project in `project` is refused, because the caller's own task is not in that project. `sessionId` is refused, since a task has one Design agent and Kangentic finds it.
 - **A Design agent that is not running is started.** The call answers at once with "Task #412's Design agent is starting, and gets your message when it is at its input box." The message goes in when the agent is there. It is never held for a later agent, and never reaches the task's own agent. A start that fails after the answer writes a `failed` row with its reason. One that meets a screen only a person can answer, such as a sign-in or a folder trust prompt, fails as "The Design agent is waiting for an answer in its terminal.", and the Artifacts view shows the agent's bar so the owner can answer it (`Session.startStalled`).
 - **A running one gets it now**, through the same paste, guards and `deliverWhen` as any send. The answer says what happens next: the Design agent draws, the owner reviews in the task's Artifacts view, and the caller does not wait for it or check on it.
 - **The one message that is not delivered exactly as written.** Kangentic puts one line about the Design agent's job ahead of each message, and its [design guide](../../user-guide/artifacts.md#how-it-lays-out-a-canvas) ahead of the first message a conversation gets, as a note from the Artifacts view carries them. The stored `message` is still the sender's own words.
 - **In order.** A brief and a note from the Artifacts view go through one queue per task, so two never mix in the agent's prompt. Every open build of the task is closed first, so a save that answers the brief makes a new version.
-- **Refused, with what to do,** when no Design agent is set, and when the task is in To Do or Done, where no Design agent starts.
-- **One way.** A Design agent's own send is refused, to its task's agent, to any other agent and to a Design agent. It only draws, and the owner reads its canvas in the Artifacts view.
+- **Refused, with what to do,** in this order: when no Design agent is set, when the caller is not the task's own agent (the first bullet above, which `forEvaluation` lifts), and when the task is in To Do or Done, where no Design agent starts.
+- **One way.** A Design agent's own send is refused, whoever it is addressed to. It only draws, and the owner reads its canvas in the Artifacts view.
 - **The record.** A Design agent's session has no `sessions` row, so the attempt is recorded against the task with `agent: "design"` and no `session_id`. Read it with `kangentic_get_session_messages_sent` by `taskId`.
 
 A send that starts a Design agent takes a slot of a 30 per rolling 5 minutes window for that task's Design agent, so a loop cannot start one over and over.
@@ -140,7 +147,7 @@ A deferred (`"idle"`) delivery that later fails is not reported back - the tool 
 |----------|---------|------------------|
 | `delivered` | Handed to the session's input | Yes |
 | `queued` | Held for the next idle transition, then delivered | Yes |
-| `refused` | A guard rejected it (self-send, target at a permission prompt, cross-project session id, hop-depth backstop, rate limit); `error` carries which | No |
+| `refused` | A guard rejected it (self-send, target at a permission prompt, target not accepting input because it has no live PTY, cross-project session id, hop-depth backstop, rate limit); `error` carries which | No |
 | `failed` | Delivery was attempted and threw (e.g. `no-submission-evidence`), or a `queued` message's target exited before it could flush, or a held message's delivery began and did not finish; `error` carries the detail | **Unknown** - the paste engine can fail with the text half-committed; an exited target produced no turn |
 | `held` | The task had no running agent; the message waits for its next one, with no `session_id` yet | Not yet |
 | `delivered_from_hold` | A held message the task's next agent got, in its opening message; `session_id` is that agent's | Yes |
@@ -169,14 +176,49 @@ Every refusal comes back as a normal tool result with `isError: true` and text e
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `taskId` | string | No | Task ID (numeric display ID like `"42"` or full UUID). The message goes to that task's running agent, or is held for its next one. With `agent: "design"` it may be left out to mean the caller's own task. |
-| `agent` | string | No | Which of the task's agents gets the message. `"task"` (default) is its own agent, the one that writes its code. `"design"` is its Design agent, which draws its designs: it is started if it is not running, and the message is never held. |
+| `taskId` | string | No | Task ID (numeric display ID like `"42"` or full UUID). The message goes to that task's running agent, or is held for its next one. A task's own agent may leave it out with `agent: "design"`, which means its own task. |
+| `agent` | string | No | Which of the task's agents gets the message. `"task"` (default) is its own agent, the one that writes its code. `"design"` is its Design agent, which draws its designs: it is started if it is not running, and the message is never held. Only the task's own agent may send to it. |
+| `forEvaluation` | boolean | No | Test and evaluation runs only. With `agent: "design"`, lets a session outside the task send straight to its Design agent. Each use is logged. |
 | `sessionId` | string | No | Kangentic session UUID (the `sessions.id` column). With `taskId` it must be that task's session; alone, it names the task through its session. Refused with `agent: "design"`. |
 | `message` | string | Yes | The message to deliver. Write it as a self-contained prompt: it lands in a session that cannot see your conversation. |
 | `deliverWhen` | string | No | For a running agent only. `"now"` (default) delivers immediately, like a human typing mid-turn - a busy agent picks it up when its current turn ends. `"idle"` holds the message until the target finishes its turn. A held message ignores it. |
 | `project` | string | No | Project selector (name or UUID). Defaults to the URL-path project. |
 
 At least one of `taskId` and `sessionId` is required, except with `agent: "design"` from a task's own agent. Returns `status` (`"delivered"` or `"queued"`), the resolved `sessionId`, the target's `targetActivity` at send time, and the `hopDepth` of this steer chain. `"queued"` is returned only for `deliverWhen: "idle"` against a busy target; if the target is already idle, `"idle"` delivers immediately rather than waiting for a transition that would never come. A held message returns the "Held for task #N" text above instead.
+
+## kangentic_resume_task
+
+Resume a task's paused agent now, the way the owner's Resume button does, with a message in its opening message. It goes through `resumeTaskSession` (`src/main/ipc/handlers/session-resume.ts`), the path the desktop's Resume and a phone's start of a paused task take, from `resumeTaskForAgent` (`src/main/ipc/handlers/session-resume-for-agent.ts`). A remote project's agent resumes on its host.
+
+**The message is held first, then the resume claims it.** The resume folds every message held for the task, this one included, into its opening message, so each is delivered once and `kangentic_get_session_messages_sent` shows it as `delivered_from_hold`. A message held earlier by `kangentic_send_session_message` rides the same opening. The hold is the send's own: the 20,000-character cap and the 30 per rolling 5 minutes window apply. Without `message`, the resume opens on what is already held.
+
+**Only on the owner's request.** A Command Terminal's call, a client's outside Kangentic (no caller session), or one made in a turn the owner started, read from the caller's transcript. The test is the one `kangentic_move_task` uses for a move the owner asked for (`isOwnersCall`, `src/main/automations/turn-end/owners-call.ts`). Another task's agent acting on its own is refused, so no agent wakes a task the owner paused. A Design agent and a session resuming its own task are refused.
+
+**Refused before anything is held**, each with the call to make:
+
+- The task is in To Do or Done, or archived: a move (`kangentic_move_task`).
+- The task has no paused agent, because its agent never started or ended. Starting one is a move into a column that starts an agent.
+- The task is in a paused workflow: `kangentic_resume_workflow` first. The desktop's Resume lets a person bring one task of a paused workflow back by hand; an agent may not.
+- A workflow recovery is about to start the task's agent, and owns that start.
+
+**What the answer says:**
+
+| Outcome | Answer |
+|---------|--------|
+| Resumed | The agent is back, with the held messages in its opening message. |
+| Queued | The column is at its agent limit, so the start waits for a slot. The message rides it. |
+| Already starting | A resume or start is under way (a Resume click, a phone, a workflow). It is not cancelled: the message rides its opening, or, if that opening was already sent, goes to the agent once it is up and idle, as a send to it would. That holds for an open's resume too, which otherwise keeps held messages back until a turn ends. |
+| Cancelled | A Pause, a move or another resume took the task over. The message stays held. |
+| Failed | The resume's own error. The message stays held, and the board shows the failed start. |
+| Already running | The message is delivered to the running agent as `kangentic_send_session_message` would, with that tool's answer. |
+
+A refusal and a failure come back with `isError: true`. The answers are `resumeTaskReply` in `steering-tools.ts`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `taskId` | string | Yes | Task ID (numeric display ID or full UUID) of the task whose paused agent to resume. |
+| `message` | string | No | A message for the resumed agent, delivered verbatim in its opening message after any message already held for the task. |
+| `project` | string | No | Project selector (name or UUID). Defaults to the URL-path project. |
 
 ## kangentic_get_session_messages_sent
 
@@ -257,11 +299,14 @@ On a remote project this file is built on this computer from what the host relay
 
 ## kangentic_get_activity_intervals
 
-Read the durable activity-disposition history for a task or session: every span the agent spent `'active'` (working on its own) or `'idle'` (needing the user - covering both the `idle` and `permission` engine states) since Kangentic started tracking it. This SURVIVES app restarts and session end - it is written the moment the activity engine commits a transition, independent of the in-memory engine state and of `events.jsonl` (which records raw hook events, not committed transitions, and is not reliably retained). Use it to answer "how long has this task been waiting on me" or "how much of this session was the agent actually working vs blocked on approval/input". Provide either `taskId` (every session the task has ever accumulated - a resume creates a new session row) or `sessionId` (one session only).
+Read the durable activity-disposition history for a task, its Design agent, or a session: every span the agent spent `'active'` (working on its own) or `'idle'` (needing the user - covering both the `idle` and `permission` engine states) since Kangentic started tracking it. This SURVIVES app restarts and session end - it is written the moment the activity engine commits a transition, independent of the in-memory engine state and of `events.jsonl` (which records raw hook events, not committed transitions, and is not reliably retained). Use it to answer "how long has this task been waiting on me" or "how much of this session was the agent actually working vs blocked on approval/input". Provide either `taskId` (every session the task has ever accumulated - a resume creates a new session row) or `sessionId` (one session only).
+
+A task's Design agent is recorded too, under the task's own id with `agent: "design"`, and `taskId` returns only one of the two agents: its own by default, its Design agent with `agent: "design"`. When the task's own agent has no rows and its Design agent does, the answer says to pass `agent: "design"`. A Design agent's time stays out of the Usage page's Avg Active tile and out of the task report. A `sessionId` reads that session's rows whichever agent it is. A Command Terminal and a workflow's own agent are not recorded.
 
 Response shape:
 
-- `intervals` - raw rows (`id`, `sessionId`, `taskId`, `disposition`, `state`, `previousState`, `enterTrigger`, `exitTrigger`, `startedMs`, `startedAt`, `endedMs`, `endedAt`, `durationMs`, `recordedAt`, `reasonKind`), oldest first. `startedAt`/`endedAt` are UTC ISO 8601 mirrors of `startedMs`/`endedMs` (stored, not computed on read) - `endedAt` is `null` exactly when `endedMs` is. `reasonKind` says what kept the session in that state: an `active` row with `background-shell` is time the agent's turn was over and only a command it left running held the session; `null` on rows from before the field.
+- `agent` - which of the task's agents the rows are, when the call named a task.
+- `intervals` - raw rows (`id`, `sessionId`, `taskId`, `agent`, `disposition`, `state`, `previousState`, `enterTrigger`, `exitTrigger`, `startedMs`, `startedAt`, `endedMs`, `endedAt`, `durationMs`, `recordedAt`, `reasonKind`), oldest first. `startedAt`/`endedAt` are UTC ISO 8601 mirrors of `startedMs`/`endedMs` (stored, not computed on read) - `endedAt` is `null` exactly when `endedMs` is. `reasonKind` says what kept the session in that state: an `active` row with `background-shell` is time the agent's turn was over and only a command it left running held the session; `null` on rows from before the field.
 - `totals` - `{ activeMs, idleMs }`, summing `durationMs` across CLOSED intervals only.
 - `openIntervals` - intervals still in progress (`durationMs` is `null` until closed), each with its `reasonKind`, `startedAt` and a `liveElapsedMs` computed at read time so a still-parked task is not silently excluded from an elapsed-time answer.
 
@@ -269,7 +314,44 @@ Response shape:
 |-----------|------|----------|-------------|
 | `taskId` | string | No | Task ID. Returns intervals across every session the task has ever had. |
 | `sessionId` | string | No | Kangentic session UUID (the `sessions.id` column). Returns intervals for that session only. |
+| `agent` | string | No | Which of the task's agents to read. `"task"` (default) is its own agent. `"design"` is its Design agent, and `taskId` may then be left out to mean the caller's own task. |
 | `project` | string | No | Project selector (name or UUID). Defaults to the URL-path project. |
+
+## kangentic_wait_for_turn
+
+Wait until a task's agent, or its Design agent, finishes its turn, and say how it ended. An agent that sent work to another one with `kangentic_send_session_message` calls this instead of polling saves, transcripts or `kangentic_list_sessions`, none of which say whether the agent is still working. A Command Terminal that judged a Design agent's progress by its saves reported it "still mid-pass" when the saves had nothing to say about its turn, which is why the tool exists (#1497).
+
+It reads main's activity engine and changes nothing. The engine runs on the hook records a remote host relays, so the tool works on an SSH project as on a local one. While an SSH link is down the engine holds the last state, so the wait times out instead of reading the drop as the end of a turn.
+
+The answer is about a turn, not a state. An agent that is idle may not have started on the message just sent. A send to a Design agent that is not up returns at once while the agent starts, and a `deliverWhen: "idle"` send is held for the next idle. The wait answers `idle` only when all three hold:
+
+- A turn ended at or after `since`.
+- That turn ended after the Enter of the last message pasted into the agent.
+- No message is still on its way to the agent: a start in progress, a send held for idle, or a paste still queued.
+
+The Enter check covers the moment between a paste and the agent showing as working. In that moment the agent still reads idle with nothing pending, and its previous turn's end would otherwise pass. The wait times from the Enter, not from the paste's proof of submission, because that proof can come after a short turn has already ended.
+
+With `since` left out, the wait uses the time the caller's newest message to that agent went in. It takes the earlier of that message's `session_messages_sent` row and the Enter of the last paste into the running session. The row is written once the paste proved it submitted, which can be after the turn it started has begun or even ended, so the Enter is the better time while the agent still runs. When a later message from someone else went in, the row is the earlier one. With no row from the caller, it is the call's own start. So "send, then wait" catches a turn that ended before the wait began, and an agent that never started a turn keeps the wait going.
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `idle` | A turn ended at or after `since`, and nothing is on its way to the agent. |
+| `permission` | The agent waits on a question or an approval from the owner. Returned whenever it began, since waiting longer cannot change it. |
+| `exited` | The session the wait saw exited or was removed. |
+| `not_running` | No session runs and none is starting. |
+| `timeout` | None of the above within `timeoutMs`. Call again to keep waiting. A cancelled request also ends as `timeout`. |
+
+One call waits at most 45 s, the ceiling `kangentic_browser_wait` measured against Claude Code's MCP client (a 60 s call came back as the client's own timeout). A caller cannot wait on its own session, whose turn cannot end while it sits in the call. The wait also ends when the client cancels the request.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `taskId` | string | No | Task ID (numeric display ID or full UUID). Required for the task's own agent. With `agent: "design"` it may be left out to mean the caller's own task. |
+| `agent` | string | No | `"task"` (default) is the task's own agent. `"design"` is its Design agent. |
+| `since` | number | No | Epoch milliseconds. Only a turn that ends at or after it counts. |
+| `timeoutMs` | number | No | Longest wait in milliseconds. Default 30000, at most 45000. |
+| `project` | string | No | Project selector (name or UUID). Defaults to the URL-path project. |
+
+Returns a short answer in words, then a JSON block: `outcome`, `state` (the engine state at the answer, or `null` with no session), `sessionId`, `turnEndedAt` (UTC ISO 8601, or `null`), `turnStarted` (whether a turn began at or after `since`), `pendingSends` and `waitedMs`.
 
 ## kangentic_reserve_dev_ports
 
@@ -288,8 +370,12 @@ port has been probed as genuinely free, not merely unclaimed. Fewer ports than r
 range ran out - fall back to the project's own configured ports for the rest.
 
 Reservations persist for the life of the task, so a restart reuses the same ports. They are released
-when the task (or its project) is deleted, and those are the only two release paths - nothing
-reclaims in the background, so a range that fills up stays full.
+when the task (or its project) is deleted, and those are the only two release paths for a port an
+agent reserves - nothing reclaims in the background, so a range that fills up stays full. The one
+other lease is the Design agent's served build (the `serve` command in `kangentic.json`, #1495). It
+is held under its own key, `design-serve:<task id>`, so it never shows as one of the task's ports or
+fills its `{{port}}`, and it is released when the server's session ends: the card leaves the column
+the server started in, or the Design agent ends.
 
 The ledger spans every project in ONE Kangentic instance, not the machine: it lives in the global
 database, whose path honours `KANGENTIC_DATA_DIR`, so a `/preview` keeps its own. The bind probe is

@@ -13,7 +13,8 @@ import { claudeArtifactFrame } from '../../src/main/artifacts/local/claude-artif
 import { originalFromClaudeCanvas } from '../../src/main/artifacts/local/claude-canvas-original';
 import { checkClaudeShell } from '../../src/main/artifacts/local/claude-shell-check';
 import type { ArtifactFileInput } from '../../src/main/artifacts/local/local-artifact-store';
-import { SERIALIZE_PAGE_SCRIPT, savedFrame } from '../../src/main/artifacts/local/page-serializer';
+import { HARNESS_STYLE_ATTRIBUTE } from '../../src/shared/artifacts/harness-marker';
+import { SERIALIZE_PAGE_SCRIPT, isSerializedPage, kitFromPage, savedFrame, serializeKitScript } from '../../src/main/artifacts/local/page-serializer';
 
 const SITE = 'https://canvas.test/';
 const CONTENT = 'https://content.test/app/';
@@ -254,7 +255,10 @@ test('a saved page keeps the pictures and fonts its styles draw with, and leaves
   });
   await page.goto(SITE);
   await page.evaluate(() => document.fonts.ready);
-  const widthOf = () => page.locator('.hero').evaluate((hero) => {
+  // Only a listed picture is kept, and a background can still be on its way.
+  await page.waitForFunction((addresses) => addresses.every((address) => performance.getEntriesByName(address).length > 0),
+    ['hero', 'tile', 'inline'].map((name) => `${SITE}static/img/${name}.svg`));
+  const widthOf =() => page.locator('.hero').evaluate((hero) => {
     const range = document.createRange();
     range.selectNodeContents(hero.firstChild ?? hero);
     return range.getBoundingClientRect().width;
@@ -311,6 +315,204 @@ test('a saved page keeps the pictures and fonts its styles draw with, and leaves
   expect(Math.abs(await widthOf() - liveWidth)).toBeLessThan(0.5);
   expect(await page.evaluate(() => document.fonts.check('40px Sample'))).toBe(true);
   expect(stray.filter((address) => !address.endsWith('/favicon.ico'))).toEqual([]);
+});
+
+test('a design kit keeps the picked parts, only the attributes a sheet names, and draws as the page did from its own files (#1488)', async ({ page }) => {
+  const picture = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="rgb(2,0,0)"/></svg>');
+  const files: Record<string, { type: string; body: string | Buffer }> = {
+    [SITE]: {
+      type: 'text/html', body: `<!doctype html><link rel="stylesheet" href="/app.css">
+        <ul><li class="card" data-testid="card" data-state="open" aria-selected="true"><b>Fix login</b> <i>today</i></li></ul>
+        <img class="logo" src="/logo.svg">`,
+    },
+    [`${SITE}app.css`]: { type: 'text/css', body: '.card{height:30px;background:url(img/card.svg)}.card[data-state="open"]{color:rgb(9,8,7)}' },
+    [`${SITE}img/card.svg`]: { type: 'image/svg+xml', body: picture },
+    [`${SITE}logo.svg`]: { type: 'image/svg+xml', body: picture },
+  };
+  await page.route('**/*', (route) => {
+    const file = files[route.request().url()];
+    return file ? route.fulfill({ contentType: file.type, body: file.body }) : route.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(SITE);
+  // The capture keeps a styled picture only once the browser lists it as loaded, and a background can still be on its way.
+  await page.waitForFunction((address) => performance.getEntriesByName(address).length > 0, `${SITE}img/card.svg`);
+  const read: unknown = await page.evaluate(serializeKitScript(['[data-testid=card]', '.nothing']));
+  if (!isSerializedPage(read)) throw new Error('The kit script returned no page');
+  const jar = {
+    fetch: async (address: string) => {
+      const file = files[address];
+      return file ? new Response(file.body as BodyInit, { headers: { 'content-type': file.type } }) : new Response('', { status: 404 });
+    },
+  } as unknown as Session;
+  const kit = await kitFromPage(jar, read);
+
+  // Matched before the attributes were thinned; data-state stays because the sheet styles on it.
+  expect(kit.fragments[1]).toBeNull();
+  const card = kit.fragments[0] ?? '';
+  expect(card).toContain('data-state="open"');
+  expect(card).not.toContain('data-testid');
+  expect(card).not.toContain('aria-selected');
+  expect(card).not.toContain('data-kng-fragment');
+  // A break inside every tag and none in the text, so the space between the two words stays one.
+  expect(card.replace(/\n(\/?>)/g, '$1')).toBe('<li class="card" data-state="open"><b>Fix login</b> <i>today</i></li>');
+  const [asset] = [...kit.assets.keys()];
+  expect(asset).toMatch(/^[0-9a-f]{16}\.svg$/);
+  // The kit's stylesheet is the page's own sheets, one after the other, as writeDesignKit files them.
+  const kitStyles = kit.sheets.join('\n');
+  expect(kitStyles).toContain(`url("assets/${asset}")`);
+  expect(kit.page).toContain('<link rel="stylesheet" href="kit/styles.css"\n>');
+  expect(kit.page).toContain(`src="kit/assets/${asset}"`);
+
+  // The kit as a drawing folder serves it: a board drawn from its markup looks like the page.
+  const kitFiles: Record<string, { type: string; body: string | Buffer }> = {
+    'https://kit.test/board.html': { type: 'text/html', body: kit.page },
+    'https://kit.test/kit/styles.css': { type: 'text/css', body: kitStyles },
+    ...Object.fromEntries([...kit.assets].map(([name, bytes]) => [`https://kit.test/kit/assets/${name}`, { type: 'image/svg+xml', body: bytes }])),
+  };
+  await page.unroute('**/*');
+  await page.route('**/*', (route) => {
+    const file = kitFiles[route.request().url()];
+    return file ? route.fulfill({ contentType: file.type, body: file.body }) : route.abort();
+  });
+  await page.goto('https://kit.test/board.html');
+  const drawn = await page.locator('.card').evaluate((element) => ({
+    color: getComputedStyle(element).color,
+    background: getComputedStyle(element).backgroundImage,
+    text: element.textContent,
+  }));
+  expect(drawn).toEqual({ color: 'rgb(9, 8, 7)', background: `url("https://kit.test/kit/assets/${asset}")`, text: 'Fix login today' });
+  await expect(page.locator('.logo')).toHaveJSProperty('naturalWidth', 8);
+});
+
+/** Serves `files`, loads the first address and returns the kit read from it, the way main reads a page it picks from. */
+async function kitOfServedPage(
+  page: Page,
+  files: Record<string, { type: string; body: string }>,
+  entry: string,
+  selectors: readonly string[],
+): Promise<Awaited<ReturnType<typeof kitFromPage>>> {
+  await page.route('**/*', (route) => {
+    const file = files[route.request().url()];
+    return file ? route.fulfill({ contentType: file.type, body: file.body }) : route.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(entry);
+  const read: unknown = await page.evaluate(serializeKitScript(selectors));
+  if (!isSerializedPage(read)) throw new Error('The kit script returned no page');
+  const jar = {
+    fetch: async (address: string) => {
+      const file = files[address];
+      return file ? new Response(file.body, { headers: { 'content-type': file.type } }) : new Response('', { status: 404 });
+    },
+  } as unknown as Session;
+  return kitFromPage(jar, read);
+}
+
+const PICKED_PAGE = (head: string): string => `<!doctype html>${head}<ul><li class="card" data-state="open" aria-selected="true">Fix login</li></ul>`;
+
+test('a design kit asks for at most 20 picked parts, and a selector that is not valid or matches twice does not break the rest (#1488)', async ({ page }) => {
+  const kit = await kitOfServedPage(page, { [SITE]: { type: 'text/html', body: PICKED_PAGE('') } }, SITE, [
+    ...Array.from({ length: 25 }, () => '.card'),
+  ]);
+  expect(kit.fragments).toHaveLength(20);
+
+  await page.unroute('**/*');
+  const mixed = await kitOfServedPage(page, { [SITE]: { type: 'text/html', body: PICKED_PAGE('') } }, SITE, ['[', '.card', 'li[data-state]']);
+  // The invalid selector is only its own pick's null, and the capture still returned the page.
+  expect(mixed.fragments[0]).toBeNull();
+  expect(mixed.page).toContain('Fix login');
+  // Two picks of one element both get its markup.
+  expect(mixed.fragments[1]).toContain('Fix login');
+  expect(mixed.fragments[2]).toContain('Fix login');
+});
+
+test('a design kit keeps every data and aria attribute while a sheet of another site cannot be read, and drops the ones no readable sheet names (#1488)', async ({ page }) => {
+  const OTHER = 'https://cdn.test/';
+  const sheet = { type: 'text/css', body: '.card{height:30px}' };
+  // The other origin sends no CORS header, so the page cannot read its rules.
+  const crossOrigin = await kitOfServedPage(page, {
+    [SITE]: { type: 'text/html', body: PICKED_PAGE(`<link rel="stylesheet" href="${OTHER}site.css">`) },
+    [`${OTHER}site.css`]: sheet,
+  }, SITE, ['.card']);
+  expect(crossOrigin.fragments[0]).toContain('data-state="open"');
+  expect(crossOrigin.fragments[0]).toContain('aria-selected="true"');
+
+  await page.unroute('**/*');
+  const sameOrigin = await kitOfServedPage(page, {
+    [SITE]: { type: 'text/html', body: PICKED_PAGE('<link rel="stylesheet" href="/site.css">') },
+    [`${SITE}site.css`]: sheet,
+  }, SITE, ['.card']);
+  expect(sameOrigin.fragments[0]).not.toContain('data-state');
+  expect(sameOrigin.fragments[0]).not.toContain('aria-selected');
+});
+
+test('a design kit leaves out the styles and elements a page\'s harness marks, and keeps the app\'s own (#1495)', async ({ page }) => {
+  const kit = await kitOfServedPage(page, {
+    [SITE]: {
+      type: 'text/html',
+      body: `<!doctype html>
+        <style ${HARNESS_STYLE_ATTRIBUTE}>*, *::before, *::after { animation: none !important; transition: none !important; }</style>
+        <style>.card { color: rgb(9, 8, 7); }</style>
+        <div ${HARNESS_STYLE_ATTRIBUTE}>Harness badge</div>
+        <ul><li class="card">Fix login</li></ul>`,
+    },
+  }, SITE, ['.card']);
+
+  const styles = kit.sheets.join('\n');
+  expect(styles).toContain('.card');
+  expect(styles).toContain('rgb(9, 8, 7)');
+  expect(styles).not.toContain('animation');
+  expect(styles).not.toContain('transition');
+  // Neither the marked element nor the attribute is in the markup an agent reads.
+  expect(kit.page).toContain('Fix login');
+  expect(kit.page).not.toContain(HARNESS_STYLE_ATTRIBUTE);
+  expect(kit.page).not.toContain('Harness badge');
+  expect(kit.fragments[0]).toContain('Fix login');
+});
+
+test('a design kit waits for a picture and a font still on their way, and keeps both as files (#1495)', async ({ page }) => {
+  const picture = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="rgb(2,0,0)"/></svg>');
+  const font = fs.readFileSync(path.join(__dirname, '..', '..', 'demo', 'fonts', 'symbols-noto-sans-symbols-symbols.woff2'));
+  // Held well under the script's own wait, and long enough that the capture starts while both are still loading.
+  const HELD_MS = 1500;
+  const files: Record<string, { type: string; body: string | Buffer; delay: boolean }> = {
+    [SITE]: {
+      type: 'text/html', delay: false,
+      // A sheet that loads at once, so the browser's list of loaded files is not empty (an empty one is read as untrustworthy and keeps every file).
+      body: `<!doctype html><link rel="stylesheet" href="/quick.css"><style>@font-face{font-family:Held;src:url(/held.woff2) format("woff2")} body{font-family:Held,sans-serif}</style>
+        <p>Text in the held font</p><img class="logo" src="/held.svg" width="8" height="8">`,
+    },
+    [`${SITE}quick.css`]: { type: 'text/css', body: 'p{margin:0}', delay: false },
+    [`${SITE}held.svg`]: { type: 'image/svg+xml', body: picture, delay: true },
+    [`${SITE}held.woff2`]: { type: 'font/woff2', body: font, delay: true },
+  };
+  await page.route('**/*', async (route) => {
+    const file = files[route.request().url()];
+    if (!file) return route.fulfill({ status: 404, body: '' });
+    if (file.delay) await new Promise((resolve) => { setTimeout(resolve, HELD_MS); });
+    return route.fulfill({ contentType: file.type, body: file.body });
+  });
+  // Not the load event, which waits for the picture: the capture has to do the waiting.
+  await page.goto(SITE, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.fonts.status === 'loading' && !document.images[0]?.complete);
+
+  const read: unknown = await page.evaluate(serializeKitScript([]));
+  if (!isSerializedPage(read)) throw new Error('The kit script returned no page');
+  const jar = {
+    fetch: async (address: string) => {
+      const file = files[address];
+      return file ? new Response(file.body as BodyInit, { headers: { 'content-type': file.type } }) : new Response('', { status: 404 });
+    },
+  } as unknown as Session;
+  const kit = await kitFromPage(jar, read);
+
+  const names = [...kit.assets.keys()];
+  expect(names.filter((name) => name.endsWith('.woff2'))).toHaveLength(1);
+  expect(names.filter((name) => name.endsWith('.svg'))).toHaveLength(1);
+  const styles = kit.sheets.join('\n');
+  expect(styles).toMatch(/url\("assets\/[0-9a-f]{16}\.woff2"\)/);
+  expect(styles).not.toContain('data:,');
+  expect(kit.page).toMatch(/src="kit\/assets\/[0-9a-f]{16}\.svg"/);
+  expect(kit.page).not.toContain('data:,');
 });
 
 test('the page script lists the files the page loaded, and answers null once the browser\'s own list cannot be trusted', async ({ page }) => {

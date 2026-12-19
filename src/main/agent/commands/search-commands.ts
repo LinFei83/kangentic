@@ -12,6 +12,7 @@ import { taskKnowledgeFor } from './task-knowledge-lines';
 import { formatArtifactLines } from './artifact-params';
 import { sliceKeepingPairs } from '../shared/slice-keeping-pairs';
 import { agentPathsOf, type AgentPaths } from '../../remote/host-paths';
+import { agentCanRun, columnWithAgentState, type TaskAgentState } from './task-edit-note';
 
 /** What follows a path in a message when it is not on this computer. Nothing for a local project, whose message never changes. */
 function hostNote(paths: AgentPaths): string {
@@ -28,9 +29,14 @@ function worktreeFields(task: Task, paths: AgentPaths): { worktreePath: string |
   };
 }
 
-/** One matched task as the task reads print it. */
-function taskLine(task: Task, column: string, paths: AgentPaths): string {
-  const parts = [`"${task.title}" [${column}]`];
+/**
+ * One matched task as the task reads print it. `agentState` goes beside the
+ * column when the read knows it (#1501), so a caller sees whose plan it is
+ * about to change: find_task passes it, and get_current_task, read by the
+ * task's own agent, does not.
+ */
+function taskLine(task: Task, column: string, paths: AgentPaths, agentState?: TaskAgentState): string {
+  const parts = [`"${task.title}" [${columnWithAgentState(column, agentState)}]`];
   if (task.branch_name) parts.push(`branch: ${task.branch_name}`);
   if (task.base_branch) parts.push(`base: ${task.base_branch}`);
   if (task.worktree_path) parts.push(`worktree: ${paths.toAgent(task.worktree_path)}${hostNote(paths)}`);
@@ -319,6 +325,7 @@ export const handleFindTask: CommandHandler = async (
   sections.push(`Found ${totalHits} match(es):`);
 
   const doneLaneIds = new Set(allSwimlanes.filter((swimlane) => swimlane.role === 'done').map((swimlane) => swimlane.id));
+  const swimlaneRoleById = new Map(allSwimlanes.map((swimlane) => [swimlane.id, swimlane.role]));
   const knowledge = await taskKnowledgeFor(
     context.readTaskKnowledge,
     taskMatches.map((task) => ({ id: task.id, finished: task.archived_at !== null || doneLaneIds.has(task.swimlane_id) })),
@@ -329,7 +336,9 @@ export const handleFindTask: CommandHandler = async (
     const descriptionChars = descriptionCharsFor(taskMatches.length);
     const lines = taskMatches.map((task) => {
       const column = task.archived_at !== null ? 'Done' : (swimlaneMap.get(task.swimlane_id) ?? 'Unknown');
-      return [taskLine(task, column, paths), ...taskDescriptionLines(task, descriptionChars), ...taskIssueLines(task), ...taskArtifactLines(task), ...(knowledge.linesByTask.get(task.id) ?? [])].join('\n');
+      const role = swimlaneRoleById.get(task.swimlane_id) ?? null;
+      const agentState = agentCanRun(task, role) ? context.readTaskAgentState?.(task, role) : undefined;
+      return [taskLine(task, column, paths, agentState), ...taskDescriptionLines(task, descriptionChars), ...taskIssueLines(task), ...taskArtifactLines(task), ...(knowledge.linesByTask.get(task.id) ?? [])].join('\n');
     });
     sections.push(lines.join('\n'));
   }

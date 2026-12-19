@@ -28,6 +28,8 @@ sources:
     title: a move to Done or To Do clears held messages
   - resource: src/main/ipc/helpers/exit-message-carry.ts
     title: an exit message held for a restarted agent's resume
+  - resource: src/main/held-messages/task-edit-note-delivery.ts
+    title: a note about another agent's edit, held for a task's paused agent
   - resource: src/main/ipc/handlers/task-archive.ts
     title: an unarchive into To Do clears held messages
   - resource: src/main/db/repositories/task-repository.ts
@@ -56,6 +58,9 @@ call it.
   coordinator's own check, so the two cannot disagree. A send with `agent: "design"` never holds:
   the task's Design agent is started for it, and a brief held for the task's next agent would reach
   the agent that must not draw.
+- **`kangentic_resume_task`** with a `message`: it holds the message through the same path first,
+  then the resume claims it with every other message held for the task
+  ([Session tools](../../integrations/mcp-server/session-tools.md#kangentic_resume_task)).
 - **A Move to column message** (`deliverMessageAfterMove`), or `kangentic_move_task`'s `message`,
   for a column where no agent runs, whose agent exits before its turn ends, whose turn has not
   ended within the hour the delivery waits, or whose session ended under a delivery that failed.
@@ -103,6 +108,15 @@ call it.
   is live would paste the message into it once its turn settles. The run reads "Held: ... the message goes in its resume
   prompt.", and a hold that fails rewrites that detail
   ([Command injection](../automations/command-injection.md#the-exit-path-is-rung-2-only-and-it-is-awaited)).
+- **A note about another agent's edit to the task** (#1501). When an agent's
+  `kangentic_update_task` changes another task's description or adds attachments, the task's agent
+  is told (`deliverTaskEditNote`, `src/main/held-messages/task-edit-note-delivery.ts`), since a
+  resume never sends the description again. A running agent gets it pasted after its turn, and a
+  paste that never reached the agent is held. A paused, starting or queued agent gets it held for
+  its next start, with no `sentToSession`. A task whose agent never started holds nothing: its first
+  agent reads the description itself. A task in To Do, Done or archived gets no note at all, so the
+  rule below that lets a To Do task hold does not apply to this producer
+  ([Task tools](../../integrations/mcp-server/task-tools.md#kangentic_update_task)).
 
 A task in Done (or archived) holds nothing and the hold is refused: the move into Done clears what
 is held, and the move out of Done is a recovery move that sends the agent no messages, so a message
@@ -168,7 +182,8 @@ below for a replayed queued resume (pinned by `tests/unit/spawn-entry-point-pari
   message: behind an `immediate` one that is not a slash command they ride the new agent's opening
   and commit once its session runs, or settle from the one delivery that types what the command
   line could not carry.
-- **`resumeTaskSession`** (the Resume button, the phone's resume of a paused task) claims them and
+- **`resumeTaskSession`** (the Resume button, the phone's resume of a paused task, and an agent's
+  `kangentic_resume_task` at the owner's request) claims them and
   composes them with the prompt the Resume carries, or makes them a plain Resume's whole opening
   message.
 - **A plain idle resume** (opening a task the idle timeout paused, see

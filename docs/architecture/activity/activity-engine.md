@@ -297,7 +297,7 @@ that only waited counts. They travel together because this ledger covers FEWER s
 `usage_history` does - per-interval recording shipped later - so the average is over the sessions
 with coverage, never over the Sessions count.
 
-The completed task view reads the same ledger for one task (`getForTask`, from `readTaskReport`).
+The completed task view reads the same ledger for one task (`getForTask`, from `readTaskReport`), its own agent's rows only.
 `assembleTaskReport` clips the closed intervals to the task's span and cuts them at each move, so
 every band names the column it ran in. Active is an `'active'` interval and waiting an `'idle'` one.
 An approval is an idle interval whose `state` is `permission`. Because a `permission` to `idle`
@@ -307,6 +307,21 @@ session beside the main one), the band that started first keeps the overlap, so 
 counts once and the Route legend adds up to the lane drawn above it. A run's own row keeps its
 session's full time. A task with no closed interval (one from before
 2026-07-23) reports `activity: null`, and the view falls back to Agent runtime.
+
+The recorder skips transient sessions (a Command Terminal, a workflow's own agent) with one
+exception: a task's Design agent (#1497). It runs transient under a made-up task id, so its rows
+are written under the real task's id (`session.designAgentFor`) with `agent = 'design'`, and every
+other row carries `agent = 'task'`. `getForTask` reads one agent at a time and `getActivityTotals`
+reads only `'task'` rows, so a Design agent's time reaches neither the Usage page nor the task
+report; `kangentic_get_activity_intervals` reads it with `agent: "design"`. A Design agent's end
+removes its registry row before its exit lands, so the `session-removed` edge is what closes its
+open interval.
+
+`kangentic_wait_for_turn` (`src/main/agent/mcp-http/turn-wait.ts`) reads the live engine rather
+than this ledger: the activity cache for the state, and the transition ring in
+`getActivityStatsSnapshot` for when the last turn ended, so an agent idle since before the caller's
+message does not read as finished. See
+[Session tools](../../integrations/mcp-server/session-tools.md#kangentic_wait_for_turn).
 
 A quit or a crash leaves the interval it was in open (`ended_ms IS NULL`). Overnight, such rows
 read as agents still waiting hours after their sessions had ended. So the first open of a project

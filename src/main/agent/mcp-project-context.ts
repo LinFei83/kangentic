@@ -5,7 +5,6 @@
  * agent tool call mutates the board.
  */
 import { IPC } from '../../shared/ipc-channels';
-import { isCommandTerminalSession } from '../../shared/sessions/session-owner';
 import { agentSessionCap } from '../../shared/agent/agent-session-cap';
 import { getProjectDb } from '../db/database';
 import { autoSpawnForTask, reapTaskLeftovers } from '../ipc/helpers';
@@ -19,13 +18,15 @@ import { resolveOwnerApproval } from '../running-work-approval/owner-approval';
 import { readRunGroups } from '../ipc/helpers/column-run-groups';
 import { resolveEffectiveBaseBranch } from '../ipc/helpers/task-git';
 import { deliverMessageAfterMove } from '../automations/turn-end/deliver-message';
-import { turnStartedByOwner } from '../automations/turn-end/owner-turn';
+import { isOwnersCall } from '../automations/turn-end/owners-call';
 import { runAutomationAgain } from '../ipc/helpers/automation-run-again';
 import { readTaskReport } from '../ipc/helpers/task-report';
 import { readTaskChanges } from '../ipc/handlers/git-diff';
 import { waitForChurnRead } from '../ipc/handlers/git-stats-capture';
 import { applyTaskSettingsToLiveSession } from '../ipc/handlers/task-runtime-override';
 import { withTaskLock } from '../ipc/task-lifecycle-lock';
+import { deliverTaskEditNote, taskAgentState } from '../held-messages/task-edit-note-delivery';
+import { relayArtifactNotes } from '../artifacts/local/artifact-notes-relay';
 import { WorktreeManager, prepareWorktreeForRemoval } from '../git/worktree-manager';
 import { sendToRenderer } from '../ipc/send-to-renderer';
 import { applyProjectBoardPromptChange, readProjectPromptFiles } from '../board-prompts/prompt-store';
@@ -237,6 +238,17 @@ export function buildCommandContextForProject(
       });
     },
 
+    // Whether the task has an agent, beside its column in the task reads (#1501).
+    readTaskAgentState: (task, role) => taskAgentState(ipcContext, projectId, task, role),
+
+    // Another agent changed this task's description or attachments (#1501): its
+    // own agent hears about it after its turn, or at its next start.
+    notifyTaskAgentOfEdit: (task, note) => deliverTaskEditNote(ipcContext, projectId, task, note),
+
+    // The owner's words on a saved version, relayed by the task's agent (#1495): the Artifacts
+    // view's own Send, so the Design agent gets the version's files and the note shows on it.
+    relayArtifactNotes: (task, relay) => relayArtifactNotes(ipcContext, projectId, task, relay),
+
     onTaskDeleted: (task, sessionIds) => {
       // Kill any live PTY for the task. The exit promise is captured BETWEEN the
       // kill and the remove: awaitExit resolves at once for a row that is gone,
@@ -318,27 +330,11 @@ export function buildCommandContextForProject(
     // purely to recover a title for the toast.
     onTaskMove: async (input, options) => {
       const message = options?.message?.trim();
-      // Whether the owner asked for this move, decided from the session the
-      // call came from, never from anything the agent passed. A Command
-      // Terminal's move is the owner's, as a drag is (#1150): asking one is the
-      // usual way the owner moves a task from a terminal. So is a call with no
-      // caller session: every agent Kangentic starts names its session in its
-      // MCP URL (`appendCallerSession`), so an unnamed caller is a client the
-      // owner runs outside Kangentic. Any other session's move is the owner's
-      // when the owner started its turn, read from its transcript. That read
-      // starts now and the move awaits it once it has registered
+      // Whether the owner asked for this move (`isOwnersCall`). A transcript
+      // read starts now and the move awaits it once it has registered
       // (`handleTaskMove`), so a newer move of the task still supersedes this
       // one during the read.
-      const callerSessionId = options?.callerSessionId;
-      let ownerRequested: Promise<boolean>;
-      if (!callerSessionId) {
-        ownerRequested = Promise.resolve(true);
-      } else {
-        const callerSession = ipcContext.sessionManager.getSession(callerSessionId);
-        ownerRequested = callerSession !== undefined && isCommandTerminalSession(callerSession)
-          ? Promise.resolve(true)
-          : turnStartedByOwner(ipcContext.sessionManager, callerSessionId);
-      }
+      const ownerRequested = isOwnersCall(ipcContext.sessionManager, options?.callerSessionId);
       const moveOptions = {
         ...(options?.moverIsTaskAgent ? { moverIsTaskAgent: true } : {}),
         ...(options?.moverSessionId ? { moverSessionId: options.moverSessionId } : {}),

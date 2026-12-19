@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { BoardPromptChange, BoardPromptChangeResult, BoardPromptFiles } from '../../../shared/board/board-prompts';
-import type { AutomationRunAgainResult, BoardProfile, GitTaskChangesResult, SessionSummary, Task, TaskMoveInput, TaskReport, Swimlane } from '../../../shared/types';
+import type { AutomationRunAgainResult, BoardProfile, GitTaskChangesResult, SessionSummary, Task, TaskMoveInput, TaskReport, Swimlane, SwimlaneRole } from '../../../shared/types';
 import type { RunGroupOf } from '../../../shared/sessions/column-run-order';
 import type { ApprovalTask, OwnerApproval } from '../../running-work-approval/owner-approval';
 import type { PRResolveOptions } from '../../pr/shared/pr-connector';
@@ -9,9 +9,12 @@ import type { TaskReportReadOptions } from '../../ipc/helpers/task-report';
 import type { AgentPaths } from '../../remote/host-paths';
 import type { HostAccess } from '../../remote/host-transfer';
 import type { OriginalInput } from '../../artifacts/local/artifact-originals';
+import type { PageKit } from '../../artifacts/local/page-serializer';
 import type { DesignRole } from '../../artifacts/design-roles';
+import type { ArtifactNotesRelayInput, ArtifactNotesRelayOutcome } from '../../artifacts/local/artifact-notes-relay';
 import type { DeliveredCapture } from '../mcp-http/browser-capture-file';
 import type { PreparedAttachments } from './attachment-input';
+import type { TaskAgentState } from './task-edit-note';
 
 /** What `CommandContext.readAgentSlots` reports: this computer's agent slots, all projects. */
 export interface AgentSlotsReading {
@@ -137,6 +140,29 @@ export interface CommandContext {
    */
   onTaskSettingsChanged?: (task: Task, changed: { model: boolean; effort: boolean }) => void;
   /**
+   * Whether the task has an agent, read from the live registry first and its
+   * session records after (`task-edit-note-delivery.ts`). The task reads print
+   * it beside the column. `role` is the role of the task's column, which the
+   * reads already hold, so a list reads no column per task. Optional because
+   * test suites hand-build a context; absent prints nothing.
+   */
+  readTaskAgentState?: (task: Task, role: SwimlaneRole | null) => TaskAgentState;
+  /**
+   * Another session changed this task's description or attachments (#1501):
+   * tell the task's agent. A running agent gets `note` once its turn ends, one
+   * that ran before gets it held for its next start, and a task whose agent
+   * never started gets nothing. Returns the state it routed by, for the
+   * update's answer. Optional for the same reason as `onTaskSettingsChanged`.
+   */
+  notifyTaskAgentOfEdit?: (task: Task, note: string) => TaskAgentState;
+  /**
+   * Relay the owner's words about one saved version to the task's Design agent
+   * (#1495, `kangentic_artifact_notes`), through the Artifacts view's Send path
+   * (`artifact-notes-relay.ts`). Rejects with a `RefusalError` naming why it
+   * cannot go. Optional because test suites hand-build a context.
+   */
+  relayArtifactNotes?: (task: Task, relay: ArtifactNotesRelayInput) => Promise<ArtifactNotesRelayOutcome>;
+  /**
    * Tear down a task whose rows are gone or going. `sessionIds` are its session
    * records', read before they were deleted: nothing else names its session
    * folders once they are (`removeSessionFolders`).
@@ -183,8 +209,9 @@ export interface CommandContext {
   callerKind?: 'agent';
   /**
    * Who draws a design for this caller (`artifacts/design-roles.ts`), set by the
-   * artifact tools' registration from the calling session. An `orchestrator`'s
-   * answers end on the line that sends a design to the task's Design agent.
+   * artifact tools' registration from the calling session. A `task_agent`'s
+   * answers end on the line that sends a design to the task's Design agent, and
+   * an `outside` caller's on the line that sends it to the task's own agent.
    * Unset for the phone, which gets no such line.
    */
   designRole?: DesignRole;
@@ -232,6 +259,12 @@ export interface CommandContext {
    * never a parameter: an agent cannot name what its own pane shows.
    */
   capturedOriginal?: OriginalInput;
+  /**
+   * The page open in the caller's Browser pane, read into a design kit by the
+   * `kangentic_artifact_kit` registration before its handler runs, or why it
+   * could not be read. Like `capturedOriginal`, never a parameter.
+   */
+  capturedKit?: { ok: true; url: string; kit: PageKit } | { ok: false; detail: string };
   /**
    * Where `kangentic_artifact_picture` writes its PNG: the caller's capture folder inside its
    * working directory, copied to the host for a remote project. Set by that registration only.

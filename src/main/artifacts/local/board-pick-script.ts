@@ -1,12 +1,63 @@
 /**
- * The script a board pick runs in a board's frame (#1370 [17], [79]). Kept apart from the IPC
- * side, with no Electron import, so a browser test can run it against real layout.
+ * The script a board pick runs in a board's frame (#1370 [17], [79]), and the check its answer
+ * passes. Kept apart from the IPC side, with no Electron import, so a browser test can run it
+ * against real layout and the web demo picks with it too (demo/board-pick.ts).
  */
+import type { ArtifactPickedElement } from '../../../shared/artifacts/artifact-viewer-protocol';
 
 /** How much of an element a box must hold for Box to pick it: all of it, give or take an edge. */
 export const BOX_HOLDS_SHARE = 0.9;
 /** The most elements one box names. */
 export const MAX_BOX_ELEMENTS = 12;
+/** The longest selector one element may come back with. A box names up to `MAX_BOX_ELEMENTS` of them in one. */
+const MAX_SELECTOR_CHARACTERS = 500;
+
+/** A pick's arguments once checked: a point, or a box's top left corner and its size. */
+export interface PickRequest {
+  webContentsId: number;
+  frameUrl: string;
+  x: number;
+  y: number;
+  box: { width: number; height: number } | null;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * The renderer's pick arguments checked, or the reason they are refused, which main throws as a
+ * refusal and the web demo as an error. A width and height come together or not at all.
+ */
+export function checkedPickRequest(
+  webContentsId: unknown,
+  frameUrl: unknown,
+  x: unknown,
+  y: unknown,
+  width?: unknown,
+  height?: unknown,
+): { request: PickRequest } | { refused: string } {
+  if (typeof webContentsId !== 'number' || !Number.isInteger(webContentsId)) return { refused: 'That is not a page.' };
+  if (typeof frameUrl !== 'string' || !isFiniteNumber(x) || !isFiniteNumber(y)) return { refused: 'That is not a point on a board.' };
+  const sized = (value: unknown): value is number => isFiniteNumber(value) && value > 0;
+  const absent = (value: unknown) => value === undefined || value === null;
+  if (!(absent(width) && absent(height)) && !(sized(width) && sized(height))) return { refused: 'That is not a box on a board.' };
+  const box = sized(width) && sized(height) ? { width, height } : null;
+  return { request: { webContentsId, frameUrl, x, y, box } };
+}
+
+/** What the board's frame answered, when it is an element the pick can mark. */
+export function isPicked(value: unknown): value is ArtifactPickedElement {
+  if (typeof value !== 'object' || value === null) return false;
+  const picked = value as Record<string, unknown>;
+  const rect = picked.rect as Record<string, unknown> | undefined;
+  return typeof picked.selector === 'string'
+    && picked.selector.length > 0
+    && picked.selector.length <= MAX_SELECTOR_CHARACTERS * MAX_BOX_ELEMENTS
+    && typeof picked.text === 'string'
+    && typeof rect === 'object' && rect !== null
+    && [rect.x, rect.y, rect.width, rect.height].every((part) => typeof part === 'number' && Number.isFinite(part));
+}
 
 /**
  * Runs in the board frame. A point names the element at it. A box names the outermost elements

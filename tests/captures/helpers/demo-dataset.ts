@@ -33,7 +33,7 @@ import archivedRunsFixture from '../fixtures/demo/archived/runs.json';
 import historyFixture from '../fixtures/demo/archived/history.json';
 import knowledgeGraphFixture from '../fixtures/demo/graph/knowledge-graph.json';
 import dictationRecordingFixture from '../fixtures/demo/dictation/settings-search.json';
-import subscriptionsLayoutArtifactFixture from '../fixtures/demo/artifacts/xkm7atxbccy4/artifact.json';
+import subscriptionsLayoutArtifactFixture from '../fixtures/demo/artifacts/elz8laqg1362/artifact.json';
 import { summarizeLocalArtifact } from '../../../src/shared/artifacts/local-artifacts';
 
 export interface DemoScrollbackMap {
@@ -753,9 +753,12 @@ export const DEMO_SCENE_SESSIONS: DemoSession[] = [
   { id: SESSION_REDIS_EXPIRE, taskId: TASK_REDIS_EXPIRE, projectId: PROJECT_REDIS, agent: 'claude', status: 'running', activity: 'thinking', liveTailMs: 10000, startedMinutesAgo: 1, model: DEMO_HOST_AGENT_MODELS.claude.model, effort: 'medium', permissionMode: 'acceptEdits', contextPercent: 8, contextWindowSize: DEMO_HOST_AGENT_MODELS.claude.contextWindowSize, costUsd: 0.18, durationMinutes: 1, peek: ['Bash git log --oneline -15 -- src/expire.c', 'Read src/expire.c'], events: [{ minutesAgo: 0.2, tool: 'Bash', detail: 'git log --oneline -15 -- src/expire.c' }, { minutesAgo: 0.1, tool: 'Read', detail: 'src/expire.c' }] },
   { id: SESSION_VALIDATE, taskId: TASK_VALIDATE, projectId: PROJECT_CONTOSO, agent: 'claude', status: 'running', activity: 'thinking', liveTailMs: 11438, startedMinutesAgo: 3, model: { id: 'claude-opus-5-5', displayName: 'Opus 5.5 (1M)' }, effort: 'high', permissionMode: 'acceptEdits', contextPercent: 7, contextWindowSize: 1000000, costUsd: 0.64, durationMinutes: 3, peek: ['Merge: no automations.'], events: [{ minutesAgo: 1.4, tool: 'Bash', detail: 'npm test' }, { minutesAgo: 0.1, tool: 'kangentic_get_current_task', detail: '#68' }, { minutesAgo: 0.1, tool: 'kangentic_list_columns', detail: 'contoso-web' }], rateLimits: true },
   // The recording stops on the save's result (the manifest's stopWhen) with the turn still going, as
-  // Validate's stops on its move, so the session is working; its numbers are the recording's last
-  // status line (89,558 tokens of context, a minute and a half in).
-  { id: SESSION_SUBSCRIPTIONS_LAYOUT, taskId: TASK_SUBSCRIPTIONS_LAYOUT, projectId: PROJECT_CONTOSO, agent: 'claude', status: 'running', activity: 'thinking', startedMinutesAgo: 2, model: { id: 'claude-opus-5-5', displayName: 'Opus 5.5 (1M)' }, effort: 'high', permissionMode: 'acceptEdits', contextPercent: 9, contextWindowSize: 1000000, costUsd: 0.58, durationMinutes: 2, peek: ['anywhere. Pass artifactId xkm7atxbccy4 to save the next version.', '✽ Transmuting… (1m 29s · ↓ 11.2k tokens · thinking with high effort)'], events: [{ minutesAgo: 1.6, tool: 'kangentic_get_current_task', detail: '#69' }, { minutesAgo: 0.6, tool: 'Write', detail: 'subscriptions-layout/boards/table.html' }, { minutesAgo: 0.2, tool: 'Write', detail: 'subscriptions-layout/boards/cards.html' }, { minutesAgo: 0.05, tool: 'kangentic_artifact_save', detail: 'Subscriptions layout' }] },
+  // Validate's stops on its move, so the session is working. It ran on Fable 5.2 at medium effort,
+  // as the CLI's banner reads and the transcript names claude-fable-5-2, with its 1M window. Its
+  // context is the recording's last status line (69,132 tokens, a minute in), its cost the
+  // transcript's usage up to the save at Fable 5.2's published prices, and its events the
+  // recording's own calls, timed back from where it was cut.
+  { id: SESSION_SUBSCRIPTIONS_LAYOUT, taskId: TASK_SUBSCRIPTIONS_LAYOUT, projectId: PROJECT_CONTOSO, agent: 'claude', status: 'running', activity: 'thinking', startedMinutesAgo: 1, model: { id: 'claude-fable-5-2', displayName: 'Fable 5.2 (1M)' }, effort: 'medium', permissionMode: 'acceptEdits', contextPercent: 7, contextWindowSize: 1000000, costUsd: 1.05, durationMinutes: 1, peek: ['You saved a design yourself. From here, send every change to it to the task\'s Design agent: k...', '✻ Meandering… (1m 6s · ↓ 8.1k tokens)'], events: [{ minutesAgo: 1.0, tool: 'kangentic_get_current_task', detail: '#69' }, { minutesAgo: 0.4, tool: 'Write', detail: 'design/subscriptions-layout/table.html' }, { minutesAgo: 0.1, tool: 'Write', detail: 'design/subscriptions-layout/cards.html' }, { minutesAgo: 0.02, tool: 'kangentic_artifact_save', detail: 'Subscriptions layout' }] },
 ];
 
 /** Every task the build carries: the sample install's, then the scene-only rows. */
@@ -2197,10 +2200,13 @@ export function buildDemoPreConfig(options: {
       // receiving a note from the Browser pane (send-<sessionId>.json) rests where that recording's
       // Send starts: the conversation resumed, finished, and waiting at its prompt. A still paints
       // that frame and a live terminal holds it, frozen there as a paused session's is, so a Send
-      // plays on from exactly what the visitor sees (playSend).
+      // plays on from exactly what the visitor sees (playSend). A session the matrix recorded
+      // receiving notes from the Artifacts view (manifest artifactSends, the one a scene plays)
+      // rests the same way, and its send names the artifact (send.artifactId).
       var sendRests = {};
       data.sessions.forEach(function (session) {
         var send = recordings && recordings.sends ? recordings.sends[session.id] : null;
+        if (!send && recordings && recordings.artifactSends) send = recordings.artifactSends[session.id] || null;
         if (!send || session.activity !== 'idle' || !replays[session.id] || !sendFrames[session.id]) return;
         scrollback[session.id] = sendFrames[session.id];
         replays[session.id] = { file: send.file, grid: gridOf(send), startedAt: null, tail: 0, projectId: session.projectId, frozenElapsedMs: send.atMs };
@@ -2334,6 +2340,7 @@ export function buildDemoPreConfig(options: {
         if (!cellScaleStyle) {
           cellScaleStyle = document.createElement('style');
           cellScaleStyle.setAttribute('data-demo-style', '');
+          cellScaleStyle.setAttribute('data-kangentic-harness', '');
           cellScaleStyle.setAttribute('data-demo-cell-scale', '');
           document.head.appendChild(cellScaleStyle);
         }
@@ -4788,9 +4795,42 @@ export function buildDemoPreConfig(options: {
       window.electronAPI.browser.captureAndSend = function (input) {
         var answer = originalCaptureAndSend.apply(this, arguments);
         var rest = input ? sendRests[input.sessionId] : null;
-        if (!live || !rest || replays[input.sessionId] !== rest.entry || !sameNote(input.note, rest.send.note)) return answer;
+        if (!live || !rest || rest.send.artifactId || replays[input.sessionId] !== rest.entry || !sameNote(input.note, rest.send.note)) return answer;
         return answer.then(function (result) {
           return playSend(input.sessionId, rest).then(function () { return result; });
+        });
+      };
+      // ---- notes sent from the Artifacts view ------------------------------------------------
+      // Send, as main runs it (artifact-delivery.ts): the notes pasted into the task's running
+      // agent, answered 'sent' once it took them, and the view showing the build. Here the
+      // recording of exactly that plays on from the frame the session rests on, for the notes it
+      // was recorded with: the visitor's notes put through main's own checks and formatter must
+      // come out as the note block the recording pasted (demo/artifact-send.ts). Any other notes
+      // are refused with the reason, since no agent here could answer them, and the view keeps
+      // them. A Send on a task with no recorded one is refused the same way, where the mock would
+      // answer that a next agent holds it. A frame that plays nothing (a still, the capture rig) goes to the
+      // mock, which keeps what was sent for the rig to read.
+      var NO_AGENT_FOR_NOTE = 'The demo has no agent to answer this note.';
+      function artifactSendRestOf(taskId) {
+        var session = data.sessions.find(function (candidate) {
+          var rest = sendRests[candidate.id];
+          return candidate.taskId === taskId && !!rest && !!rest.send.artifactId;
+        });
+        return session ? session.id : null;
+      }
+      var originalArtifactSend = window.electronAPI.localArtifacts.send;
+      window.electronAPI.localArtifacts.send = function (taskId) {
+        if (!live) return originalArtifactSend.apply(this, arguments);
+        var sessionId = artifactSendRestOf(taskId);
+        if (!sessionId) return Promise.reject(new Error(NO_AGENT_FOR_NOTE));
+        var input = arguments[1];
+        var rest = sendRests[sessionId];
+        var matches = window.__demoSendsRecordedNotes;
+        // A Send already playing has an agent at work on it, which is not the recording's agent at rest.
+        if (replays[sessionId] !== rest.entry || typeof matches !== 'function') return Promise.reject(new Error(NO_AGENT_FOR_NOTE));
+        return matches(input, rest.send).then(function (recorded) {
+          if (!recorded || replays[sessionId] !== rest.entry) throw new Error(NO_AGENT_FOR_NOTE);
+          return playSend(sessionId, rest).then(function () { return { outcome: 'sent', sessionId: sessionId }; });
         });
       };
       function monitorPeekOf(sessionId) {
@@ -4827,7 +4867,7 @@ export function buildDemoPreConfig(options: {
             if (terminalShows(sessionId)) repaintSession(sessionId, entry, mountedGeometry[sessionId]);
             else scheduleSessionClock(sessionId, entry, {});
           }, function (error) {
-            console.error('[demo] the browser send recording for ' + sessionId + ' did not load', error);
+            console.error('[demo] the send recording for ' + sessionId + ' did not load', error);
             settleSendCall(play);
           });
         });
@@ -4866,6 +4906,10 @@ export function buildDemoPreConfig(options: {
         });
         at(recordingEndMs(recording), function () {
           if (recording.peek && recording.peek.length) setMonitorPeek(sessionId, recording.peek);
+          // An artifact send's recording was cut on its reply's save, so the version lands here, as
+          // main announces it. The turn's end was never recorded, so the build stays shown and the
+          // session working: no build-ended is sent for a moment nobody saw.
+          if (send.lands && window.__mockAgentSavesVersion) window.__mockAgentSavesVersion(entry.projectId, send.lands);
           if (endedOnItsOwn(recording)) finishSession(sessionId);
         });
       }
@@ -4887,6 +4931,11 @@ export function buildDemoPreConfig(options: {
           mockState.messageTrailCache[sessionId] = play.trailBefore;
           if (window.__mockFireMessageTrail) window.__mockFireMessageTrail(sessionId, play.trailBefore.slice(), rest.entry.projectId);
           setMonitorPeek(sessionId, play.peekBefore);
+          // An artifact send also takes back the version its reply saved, and the build it started:
+          // the turn that read the notes is gone, as when main sees it end.
+          var sent = rest.send;
+          if (sent.rests && window.__mockRestoreArtifact) window.__mockRestoreArtifact(rest.entry.projectId, sent.rests);
+          if (sent.rests && window.__mockEndArtifactBuild) window.__mockEndArtifactBuild({ projectId: rest.entry.projectId, taskId: sent.rests.taskId, artifactId: sent.artifactId, sessionId: sessionId });
           settleSendCall(play);
         });
       }

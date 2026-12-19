@@ -68,11 +68,14 @@ import { releaseCommandHold } from '../pty/lifecycle/adapter-lifecycle';
 import { reportPreflightFailure } from '../pty/agent-launch-report';
 import { AGENT_READY_CEILING_MS } from '../pty/lifecycle/agent-output-tracker';
 import { OPENING_INPUT_WAIT_MS } from '../automations/turn-end/agent-message-delivery';
+import { ensureDesignServe, registerDesignServe, stopDesignServe, stopDesignServesOfProject } from '../design-serve/design-serve';
 import { worktreeSkipBeforeBase } from '../git/worktree-manager';
 import { getProjectRepos } from '../ipc/helpers/project-repos';
 import { sessionOutputPaths } from '../transition-engine/session-paths';
 import { workflowMemoryGate } from '../workflows/workflow-memory-gate';
 import { drawingFolderFor } from './drawing-folder';
+import { writeTaskCanvasSheet } from './local/canvas-sheet';
+import { artifactPlaceFor } from './local/local-artifact-service';
 import {
   canResumeDesignAgentConversation,
   designAgentReporter,
@@ -193,6 +196,16 @@ export function designAgentIsUp(context: IpcContext, taskId: string): boolean {
   return !starting.has(taskId) && liveDesignAgentOf(context, taskId) !== undefined;
 }
 
+/** The task's running Design agent's session id, or null when none runs (#1497). */
+export function liveDesignAgentSessionId(context: IpcContext, taskId: string): string | null {
+  return liveDesignAgentOf(context, taskId)?.id ?? null;
+}
+
+/** Whether a start of the task's Design agent is on its way. */
+export function designAgentStarting(taskId: string): boolean {
+  return starting.has(taskId);
+}
+
 /** What asked for a Design agent's start: a message from the task's agent, or the Artifacts view. */
 export type DesignAgentStarter = 'send' | 'view';
 
@@ -224,6 +237,8 @@ export async function designAgentSessionFor(context: IpcContext, projectId: stri
     }
     // An end for good may have begun during the reads above: its session is going, and nothing starts.
     if (stopping.has(taskId)) throw new RefusalError(ENDED_WHILE_STARTING);
+    // A task that left the column its served build started in comes back to one here (#1495).
+    void ensureDesignServe(projectId, taskId);
     return handOver(context, live.id);
   }
   if (stopping.has(taskId)) throw new RefusalError(ENDED_WHILE_STARTING);
@@ -239,6 +254,9 @@ function beginStart(context: IpcContext, projectId: string, taskId: string, star
     .then((sessionId) => {
       // From the ask to its input box: what a pre-warm would save a first brief (#1449).
       console.log(`[DESIGN-AGENT] started by ${startedBy} in ${Date.now() - beganAt} ms (task ${taskId.slice(0, 8)}, session ${sessionId.slice(0, 8)})`);
+      // The project's serve command, in the folder the agent started in, so it draws from the real page (#1495).
+      // Not awaited: the server may take minutes, and its line in each brief says where it stands.
+      if (!stopping.has(taskId)) void ensureDesignServe(projectId, taskId);
       return handOver(context, sessionId);
     })
     .catch((error: unknown) => {
@@ -375,6 +393,8 @@ function mayEndClosed(context: IpcContext, sessionId: string): boolean {
 
 /** Keep a task's Design agent conversation up to date, and end the ones nobody uses. Registered once per run. */
 export function registerDesignAgentLifecycle(context: IpcContext): void {
+  // The served build a Design agent captures from (#1495): its seams, and its session's exit and output.
+  registerDesignServe(context);
   const record = (sessionId: string): void => recordConversation(context, sessionId);
   // Its first message, and an id it reports later or moves to (a `/clear`).
   context.sessionManager.on('session-changed', record);
@@ -559,6 +579,12 @@ async function launchDesignAgent(
     await context.remoteHosting.hostService.endSessionsLeftRunning(project.remote.hostId, new Set([projectId]), { onlySessionIds: new Set([resumed.sessionId]) });
   }
 
+  // The canvas framing, in the drawing folder before the agent's first board, so a canvas drawn
+  // as wireframes alone finds it too (#1488). Not awaited: a slow host never holds the start.
+  writeTaskCanvasSheet(artifactPlaceFor(project.path), task).catch((error: unknown) => {
+    // report-warning: the agent still starts, and its first save or picture adds the sheet to what it reads
+    designAgentReporter.report(error, { tags: { stage: 'canvas_sheet' }, level: 'warning' });
+  });
   const shell = shellForTarget(cliTarget) ?? await context.sessionManager.getShell();
   const permissionMode = designAgentPermission(choice.permissionMode, adapter.permissions, adapter.defaultPermission);
   const designTaskId = uuidv4();
@@ -595,11 +621,13 @@ async function launchDesignAgent(
       // Names its session, which the MCP server answers as the task it designs for.
       mcpServerUrl: appendCallerSession(context.mcpServerHandle.urlForProject(projectId), sessionId),
       mcpServerToken: context.mcpServerHandle.token,
-      // Unset, the adapter's own picks for drawing (Claude: Opus at medium), else the CLI's defaults.
+      // Unset, the adapter's own picks for drawing (`designModel`, `designEffort`), else the CLI's defaults.
       model: choice.model ?? adapter.designModel ?? undefined,
       effort: startedEffort ?? undefined,
       ...(adapter.takesSystemPrompt ? { systemPrompt: DESIGN_AGENT_PROMPT } : {}),
       editFolders: [drawingFolderFor(task, project.path)],
+      // Kangentic picks this agent's mode, so its bypass warning is not the user's to answer (DESKTOP-2J).
+      skipBypassWarning: permissionMode === 'bypassPermissions',
       cliTarget,
       account: cliTarget ? null : await resolveSpawnAccount(adapter.name, undefined, resumed?.accountId, resumed ? { agentSessionId: resumed.agentSessionId, cwd } : undefined),
     };
@@ -708,10 +736,15 @@ async function launchDesignAgent(
         if (resumed) throw new ResumeFailedError(adapter.name, 'exited', cliTarget?.kind ?? 'local');
         throw exitedAsItStarted();
       }
+      // A shell that ended while that looked answers false there, and is no stall waiting on the person.
+      const afterLook = context.sessionManager.getSession(session.id);
+      if (!afterLook || afterLook.status === 'exited') throw exitedAsItStarted();
       if (!atInput) {
         // A sign-in or a trust prompt, most often. It stays up, and its bar shows, for the person to answer.
         stalled = true;
         context.sessionManager.setStartStalled(session.id, true);
+        // A refusal reaches no report, so the stall is judged now, on the screen it stopped at (DESKTOP-2J).
+        context.sessionManager.noteDesignAgentStalledAtStart(session.id, warmed.has(taskId));
         throw new RefusalError(START_WAITS_ON_YOU);
       }
       return session.id;
@@ -764,6 +797,8 @@ export async function endDesignAgentSession(context: IpcContext, sessionId: stri
   } finally {
     if (ending.get(taskId) === exited) ending.delete(taskId);
   }
+  // The served build goes with the last Design agent of its task, never with one a new start replaces.
+  if (!starting.has(taskId) && !liveDesignAgentOf(context, taskId)) await stopDesignServe(taskId);
   const project = context.projectRepo.getById(session.projectId);
   if (!project) return;
   removeSessionFolder(path.join(resolveProjectRoot(project.path), '.kangentic', 'sessions', sessionId));
@@ -784,7 +819,10 @@ export async function endDesignAgentFor(context: IpcContext, projectId: string |
 async function stopDesignAgentsOf(context: IpcContext, taskId: string): Promise<void> {
   stopping.set(taskId, (stopping.get(taskId) ?? 0) + 1);
   try {
-    if (!designedTasks.has(taskId)) return;
+    if (!designedTasks.has(taskId)) {
+      await stopDesignServe(taskId);
+      return;
+    }
     const inFlight = starting.get(taskId);
     if (inFlight) {
       startAborts.get(taskId)?.abort();
@@ -792,6 +830,8 @@ async function stopDesignAgentsOf(context: IpcContext, taskId: string): Promise<
       await inFlight.catch(() => undefined);
     }
     await Promise.all(designAgentSessionsOf(context, taskId).map((session) => endDesignAgentSession(context, session.id)));
+    // After the agents, since a start that settled during the wait may have begun one (#1495).
+    await stopDesignServe(taskId);
     if (!starting.has(taskId)) designedTasks.delete(taskId);
   } finally {
     const remaining = (stopping.get(taskId) ?? 1) - 1;
@@ -803,5 +843,6 @@ async function stopDesignAgentsOf(context: IpcContext, taskId: string): Promise<
 /** Every Design agent of a project, for its delete, hide or relocate. Each task keeps its conversation. */
 export async function endDesignAgentsOfProject(context: IpcContext, projectId: string): Promise<void> {
   const taskIds = [...designedTasks].filter(([, designedProjectId]) => designedProjectId === projectId).map(([taskId]) => taskId);
-  await Promise.all(taskIds.map((taskId) => stopDesignAgentsOf(context, taskId)));
+  // Every served build of the project too, whether or not its task is still in `designedTasks`.
+  await Promise.all([...taskIds.map((taskId) => stopDesignAgentsOf(context, taskId)), stopDesignServesOfProject(projectId)]);
 }

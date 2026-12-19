@@ -1,6 +1,6 @@
 import { msg } from '@lingui/core/runtime-macro';
 import { translateText } from '../../../i18n/main-i18n';
-import { identifyOpenCodeUserSetupFailure } from './startup-failure';
+import { describeOpenCodeStartupFailure, identifyOpenCodeUserSetupFailure } from './startup-failure';
 import type { UserSetupMatch } from '../../../../shared/error-reporting/user-configuration-error';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,12 +40,16 @@ import { startCliCleanup } from '../../shared/cli-print';
 import { runCliPrintAnswer, forwardStreamLines, ANSWER_STREAM_OUTPUT_BUDGET } from '../../shared/cli-answer';
 import { SharedFolderHolds } from '../../shared/shared-folder-holds';
 import { extractOpenCodeAnswer, openCodeAnswerEvents, openCodeSessionId } from './answer-stream';
-import { activityPluginRoot, installsActivityPlugin, openCodeKangenticMcpEntry, openCodeModelFromCommand } from './command-builder';
+import { activityPluginRoot, installsActivityPlugin, openCodeKangenticMcpEntry, openCodeModelFromCommand, runsActivityPlugin } from './command-builder';
+import { RefusalError } from '../../../../shared/error-reporting/refusal';
 import {
   isOpenCodeV2,
   OPENCODE_REMOTE_NEEDS_SERVER_FLAG,
+  OPENCODE_VERSION_UNREADABLE,
+  openCodeMajorVersion,
   openCodeHasArchivedRun,
   openCodeHasServerFlag,
+  openCodeSpawnWiresV2,
   openCodeTakesNewSessionId,
 } from './version';
 import { mintOpenCodeSessionId } from './session-id';
@@ -84,6 +88,7 @@ import type {
   RemoteTranscriptSnapshot,
   ResolvedExecutionTarget,
   SessionIdCreation,
+  SpawnPluginMajor,
   StoredCliTarget,
   TranscriptEntry,
   TranscriptToolCounts,
@@ -134,6 +139,12 @@ const LABELED_SESSION_ID_REGEX = new RegExp(
   'i',
 );
 const ANSI_ESCAPE_REGEX = /\x1b\[[0-9;?]*[a-zA-Z]/g;
+
+/** The first line of a probe's text, trimmed and cut short, for a refusal the card shows. */
+function firstLineOf(text: string): string {
+  const line = text.split(/\r?\n/).map((part) => part.trim()).find((part) => part.length > 0) ?? '';
+  return line.length > 160 ? `${line.slice(0, 157)}...` : line;
+}
 
 /** One host's OpenCode binary: the key its version is kept under. */
 function hostVersionKey(place: SshCliPlace): string {
@@ -349,6 +360,9 @@ export class OpenCodeAdapter implements AgentAdapter {
   // Project delete still removes it (`removeHooks` with no session id).
   private readonly hookHolds = new SharedFolderHolds();
 
+  /** Which major's plugin each built command wired, by `ptySessionId`, until the spawn takes it (`takeSpawnPluginMajor`). */
+  private readonly spawnPluginMajor = new Map<string, SpawnPluginMajor>();
+
   // Keyed by spawn cwd, populated in buildCommand whenever a spawn resolves
   // to remote mode. Lets parseTranscript / locateSessionHistoryFile /
   // sessionId.fromFilesystem branch to the remote server without any
@@ -363,6 +377,8 @@ export class OpenCodeAdapter implements AgentAdapter {
   // `opencode --version` on each SSH host, by host and binary, read by `ensureTrust` before a spawn.
   // A host's CLI is never detected here, so the builders' choice of OpenCode 1 or 2 flags comes from this.
   private readonly hostVersions = new Map<string, string>();
+  /** Why a host's last `opencode --version` gave no version, by the same key, for a remote-mode spawn's refusal. */
+  private readonly hostVersionFailures = new Map<string, string>();
 
   // Remote servers whose last transcript came from the OpenCode 2 message route,
   // by URL. Read only where no CLI was detected (`parseRemoteTranscript`).
@@ -418,6 +434,11 @@ export class OpenCodeAdapter implements AgentAdapter {
     return identifyOpenCodeUserSetupFailure(finalOutput);
   }
 
+  /** See `startup-failure.ts`. */
+  describeStartupFailure(finalOutput: string, exitCode: number): string | null {
+    return describeOpenCodeStartupFailure(finalOutput, exitCode);
+  }
+
   async detect(overridePath?: string | null, options?: DetectOptions): Promise<AgentInfo> {
     return this.detector.detect(overridePath, options);
   }
@@ -426,6 +447,7 @@ export class OpenCodeAdapter implements AgentAdapter {
     this.detector.invalidateCache();
     forgetDistroOpenCodeVersions();
     this.hostVersions.clear();
+    this.hostVersionFailures.clear();
     // The CLI at the path may be another one now, so its list is read again,
     // but kept as the fallback a failed read answers with.
     this.modelInventory.markStale();
@@ -506,14 +528,38 @@ export class OpenCodeAdapter implements AgentAdapter {
         { timeout: 15_000, maxBuffer: 64 * 1024 },
       );
       const version = stdout.split(/\r?\n/).map((line) => line.trim()).find((line) => /\d+\.\d+/.test(line));
-      if (version) this.hostVersions.set(key, version);
+      if (version) {
+        this.hostVersions.set(key, version);
+        this.hostVersionFailures.delete(key);
+      } else {
+        this.hostVersionFailures.set(key, 'opencode --version on the host printed no version.');
+      }
     } catch (error) {
-      // The spawn goes on with OpenCode 1's command line; a host with no `opencode` fails it with its own words.
-      console.warn(`[opencode] Could not read the host's OpenCode version: ${error instanceof Error ? error.message : String(error)}`);
+      // report-ok: a host that gave no version is an expected outcome with its own path: the spawn that
+      // asked is wired as OpenCode 2, and a remote-mode one refuses with this line (`unreadableVersionRefusal`).
+      const line = firstLineOf(error instanceof Error ? error.message : String(error));
+      this.hostVersionFailures.set(key, `opencode --version on the host failed: ${line}`);
+      console.warn(`[opencode] Could not read the host's OpenCode version: ${line}`);
     }
   }
 
-  /** The version the builders choose flags by: the cached detection's, or for a host the one `ensureTrust` read. */
+  /**
+   * The refusal a remote-mode spawn gives when its CLI's version cannot be read, with what the
+   * probe saw. Any other spawn is wired as OpenCode 2 instead (`openCodeSpawnWiresV2`).
+   */
+  private unreadableVersionRefusal(cliVersion: string | null, place: CliPlace | null | undefined): RefusalError {
+    const seen = place?.kind === 'ssh'
+      ? this.hostVersionFailures.get(hostVersionKey(place)) ?? 'opencode --version on the host gave no answer.'
+      : cliVersion
+        ? `opencode --version printed: ${firstLineOf(cliVersion)}`
+        : 'Run opencode --version to check the install.';
+    return new RefusalError(`${OPENCODE_VERSION_UNREADABLE} ${seen}`);
+  }
+
+  /**
+   * The version the builders choose flags by: the cached detection's, or for a host the one
+   * `ensureTrust` read. Null, or one in a shape `version.ts` cannot read, is wired as OpenCode 2.
+   */
   private cliVersionFor(agentPath: string, place: CliPlace | null | undefined): string | null {
     return place?.kind === 'ssh'
       ? this.hostVersions.get(hostVersionKey(place)) ?? null
@@ -569,6 +615,11 @@ export class OpenCodeAdapter implements AgentAdapter {
     // Every spawn path runs `detect()` with this path just before, so the
     // version is the one of the CLI this command starts.
     const cliVersion = this.cliVersionFor(agentPath, options.cliTarget);
+    // A major that cannot be read is wired as OpenCode 2 (`openCodeSpawnWiresV2`). Remote mode
+    // alone still refuses: OpenCode 1 attaches and OpenCode 2 drives a server session, and neither is a safe guess.
+    if (options.executionTarget && openCodeMajorVersion(cliVersion) === null) {
+      throw this.unreadableVersionRefusal(cliVersion, options.cliTarget);
+    }
     const command = this.commandBuilder.buildOpenCodeCommand({
       opencodePath: agentPath,
       model,
@@ -576,6 +627,10 @@ export class OpenCodeAdapter implements AgentAdapter {
       cliVersion,
       ...rest,
     });
+    // Recorded once the build stands, so a refused build leaves no answer behind.
+    if (options.ptySessionId !== undefined) {
+      this.spawnPluginMajor.set(options.ptySessionId, runsActivityPlugin(options) ? (openCodeSpawnWiresV2(cliVersion) ? '2' : '1') : 'none');
+    }
 
     if (options.executionTarget) {
       // Remember the resolved server for this cwd so parseTranscript /
@@ -762,7 +817,15 @@ export class OpenCodeAdapter implements AgentAdapter {
    * copy may serve that folder's other sessions, and it does nothing outside a
    * Kangentic session.
    */
+  takeSpawnPluginMajor(sessionId: string): SpawnPluginMajor | null {
+    const pluginMajor = this.spawnPluginMajor.get(sessionId) ?? null;
+    this.spawnPluginMajor.delete(sessionId);
+    return pluginMajor;
+  }
+
   removeHooks(directory: string, sessionId?: string): void {
+    // A command built and never spawned leaves its answer here: forget it with the session.
+    if (sessionId !== undefined) this.spawnPluginMajor.delete(sessionId);
     if (sessionId !== undefined && !this.hookHolds.holds(sessionId)) return;
     const folder = this.hookHolds.release(sessionId, directory);
     // Null while another session on the host still needs the plugin.

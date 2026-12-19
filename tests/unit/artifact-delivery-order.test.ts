@@ -63,6 +63,23 @@ vi.mock('../../src/main/remote/host-attachments', () => ({
   },
 }));
 beforeEach(() => { remote.isRemote = false; remote.copied.length = 0; remote.failure = null; });
+// The served-build line (#1495): undefined keeps the real answer, a string or null stands in for it,
+// and the calls say what the senders asked it about.
+const serveLine = vi.hoisted(() => ({
+  answer: undefined as string | null | undefined,
+  asked: [] as Array<{ projectPath: string | null | undefined; taskId: string }>,
+}));
+vi.mock('../../src/main/design-serve/design-serve', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../src/main/design-serve/design-serve')>();
+  return {
+    ...original,
+    designServeLineFor: (projectPath: string | null | undefined, taskId: string) => {
+      serveLine.asked.push({ projectPath, taskId });
+      return serveLine.answer === undefined ? original.designServeLineFor(projectPath, taskId) : Promise.resolve(serveLine.answer);
+    },
+  };
+});
+beforeEach(() => { serveLine.answer = undefined; serveLine.asked.length = 0; });
 // The task's Design agent, as the send from its own agent finds it (#1449): whether Settings names
 // one, the session a start answers with, and the column its task sits in.
 const designAgent = vi.hoisted(() => ({
@@ -70,10 +87,14 @@ const designAgent = vi.hoisted(() => ({
   session: (): Promise<string | null> => Promise.resolve('design-session'),
   startedBy: [] as string[],
   laneRole: null as string | null,
+  /** Whether a start of the task's Design agent is on its way. */
+  starting: false,
 }));
 vi.mock('../../src/main/artifacts/design-agent', () => ({
   designAgentIsSet: () => designAgent.isSet,
   designAgentIsUp: () => false,
+  designAgentStarting: () => designAgent.starting,
+  liveDesignAgentSessionId: () => null,
   designAgentSessionFor: (_context: unknown, _projectId: string, _taskId: string, startedBy: string) => {
     designAgent.startedBy.push(startedBy);
     return designAgent.session();
@@ -90,6 +111,7 @@ beforeEach(() => {
   designAgent.session = () => Promise.resolve('design-session');
   designAgent.startedBy.length = 0;
   designAgent.laneRole = null;
+  designAgent.starting = false;
 });
 
 import fs from 'node:fs';
@@ -101,7 +123,10 @@ import { PasteSubmitError } from '../../src/main/pty/terminal-submit';
 import { pastedImageTempDir } from '../../src/main/ipc/helpers/clipboard-image';
 import { buildVersionFor, noteBuildSave } from '../../src/main/artifacts/local/artifact-builds';
 import { canvasManifestFile } from '../../src/main/artifacts/local/canvas-manifest-file';
-import { sendArtifactMessage, type ArtifactDeliveryScope } from '../../src/main/artifacts/local/artifact-delivery';
+import { localArtifactFs } from '../../src/main/artifacts/local/artifact-fs';
+import { writeDesignKit } from '../../src/main/artifacts/local/design-kit';
+import { DESIGN_KIT_FOLDER } from '../../src/main/artifacts/local/kit-folders';
+import { deliveryInFlight, inDeliveryOrder, sendArtifactMessage, type ArtifactDeliveryScope } from '../../src/main/artifacts/local/artifact-delivery';
 import { briefInFirstMessage, DESIGN_AGENT_REMINDER } from '../../src/main/artifacts/design-agent-prompt';
 import { designAgentGateway } from '../../src/main/artifacts/design-agent-send';
 import { DESIGN_SEND_REFUSALS } from '../../src/main/artifacts/design-roles';
@@ -126,6 +151,8 @@ function rig(submit: (payload: string) => Promise<void>) {
   const pasted: string[] = [];
   const context = {
     configManager: { load: () => ({ artifacts: { designGuide: config.designGuide } }) },
+    // No project row, so no design kit line: the brief tests read the guide and the sender's words.
+    projectRepo: { getById: () => undefined },
     sessionManager: { getSessionAgentName: () => undefined, getSession: () => undefined, getSessionCommandCwd: () => undefined },
     terminalSubmit: {
       submitContent: async (_sessionId: string, payload: string) => {
@@ -269,6 +296,20 @@ describe('where the noted files are', () => {
     const toTask = taskAgentRig(false);
     await sendArtifactMessage(toTask.context, { ...scopeFor('task-own', () => Promise.resolve(null)), drawingFolder }, noteOnPayment);
     expect(toTask.pasted[0]).toContain('Copy them, make the changes in the copy');
+  });
+
+  it('names the wireframe board by its place on the canvas when a real board comes first', async () => {
+    const mixed = canvasManifestFile({
+      boards: [
+        { file: 'cart.html', title: 'Cart', width: 1280 },
+        { file: 'payment.html', title: 'Payment', width: 1280, fidelity: 'wireframe' },
+      ],
+    }).bytes;
+    const { pasted, context } = taskAgentRig(false);
+    await sendArtifactMessage(context, scopeWith('task-wireframe', { readFile: async () => mixed }), noteOnPayment);
+    expect(pasted[0]).toContain('Board B "Payment" is a wireframe');
+    expect(pasted[0]).not.toContain('Board A');
+    expect(pasted[0]).not.toContain('"Cart" is a wireframe');
   });
 
   it('never stops a note when the version cannot be read', async () => {
@@ -512,8 +553,8 @@ describe('artifact delivery order', () => {
     expect(pasted).toHaveLength(0);
 
     started.resolve('session-1');
-    await settle();
-    expect(pasted).toHaveLength(1);
+    // Waited for, not one tick: the send reads the project's files before it pastes.
+    await vi.waitFor(() => expect(pasted).toHaveLength(1));
     expect(pasted[0]).toContain('first');
 
     firstPaste.resolve();
@@ -547,6 +588,29 @@ describe('artifact delivery order', () => {
     await sendArtifactMessage(context, scope, notes('bluer'));
     await expect(sendArtifactMessage(context, scope, notes('lost'))).rejects.toThrow();
     expect(steps).toEqual(['keep bluer', 'paste', 'keep lost', 'paste', 'drop lost']);
+  });
+
+  // #1495: the task's agent relays the owner's words. They are kept as the task's agent's, and never
+  // pasted as the owner's own typing.
+  it('keeps a relay\'s notes as the task\'s agent\'s, pastes them as no one\'s typing, and takes back only its own copy', async () => {
+    const steps: string[] = [];
+    const origins: Array<string | undefined> = [];
+    const { context } = rig(() => Promise.resolve());
+    Object.assign(context.terminalSubmit, {
+      submitContent: async (_sessionId: string, payload: string, submitOptions: { origin?: string }) => {
+        origins.push(submitOptions.origin);
+        if (payload.includes('lost')) throw new Error('the terminal closed');
+      },
+    });
+    const scope = scopeFor('task-1', () => Promise.resolve('session-1'));
+    scope.store.addPendingPrompt = async (_taskId, _artifactId, kept, from) => { steps.push(`keep ${kept.join()} from ${from}`); };
+    scope.store.dropPendingPrompt = async (_taskId, _artifactId, dropped, from) => { steps.push(`drop ${dropped.join()} from ${from}`); };
+
+    await sendArtifactMessage(context, scope, notes('bluer'));
+    await sendArtifactMessage(context, scope, notes('Option 2'), { from: 'task_agent' });
+    await expect(sendArtifactMessage(context, scope, notes('lost'), { from: 'task_agent' })).rejects.toThrow();
+    expect(steps).toEqual(['keep bluer from owner', 'keep Option 2 from task_agent', 'keep lost from task_agent', 'drop lost from task_agent']);
+    expect(origins).toEqual(['person', undefined, undefined]);
   });
 
   it('fixes the version the notes are on before they are pasted, so a fast answer never overwrites it', async () => {
@@ -615,8 +679,7 @@ describe('a brief from the task\'s own agent', () => {
 
     const note = sendArtifactMessage(context, scopeFor('task-mixed', () => Promise.resolve('design-session')), notes('from the view'));
     const brief = gateway.deliver({ projectId: 'project-1', taskId: 'task-mixed', message: 'Draw the settings page.' }, pasteInto(briefs));
-    await settle();
-    expect(pasted).toHaveLength(1);
+    await vi.waitFor(() => expect(pasted).toHaveLength(1));
     expect(briefs).toEqual([]);
 
     notePaste.resolve();
@@ -701,6 +764,171 @@ describe('a brief from the task\'s own agent', () => {
     designAgent.laneRole = state.laneRole;
     const { context } = rig(() => Promise.resolve());
     expect(designAgentGateway(context).refusal('project-1', 'task-asked')).toBe(sentence);
+  });
+});
+
+describe('whether a delivery is in flight', () => {
+  it('is true while a delivery runs or waits its turn, and false once it resolves', async () => {
+    const running = deferred<string>();
+    expect(deliveryInFlight('project-1', 'task-inflight')).toBe(false);
+    const delivery = inDeliveryOrder('project-1', 'task-inflight', () => running.promise);
+    expect(deliveryInFlight('project-1', 'task-inflight')).toBe(true);
+    // Per project and task: another task's or project's delivery is not this one.
+    expect(deliveryInFlight('project-1', 'task-elsewhere')).toBe(false);
+    expect(deliveryInFlight('project-2', 'task-inflight')).toBe(false);
+
+    running.resolve('done');
+    await delivery;
+    await settle();
+    expect(deliveryInFlight('project-1', 'task-inflight')).toBe(false);
+  });
+
+  it('is false again after a delivery that failed', async () => {
+    const running = deferred<string>();
+    const delivery = inDeliveryOrder('project-1', 'task-inflight-failed', () => running.promise);
+    expect(deliveryInFlight('project-1', 'task-inflight-failed')).toBe(true);
+
+    running.reject(new Error('no agent'));
+    await expect(delivery).rejects.toThrow('no agent');
+    await settle();
+    expect(deliveryInFlight('project-1', 'task-inflight-failed')).toBe(false);
+  });
+
+  it('stays true until the last queued delivery ends', async () => {
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const firstDelivery = inDeliveryOrder('project-1', 'task-inflight-queued', () => first.promise);
+    const secondDelivery = inDeliveryOrder('project-1', 'task-inflight-queued', () => second.promise);
+
+    first.resolve('first');
+    await firstDelivery;
+    await settle();
+    expect(deliveryInFlight('project-1', 'task-inflight-queued')).toBe(true);
+
+    second.resolve('second');
+    await secondDelivery;
+    await settle();
+    expect(deliveryInFlight('project-1', 'task-inflight-queued')).toBe(false);
+  });
+
+  it('makes the Design agent gateway say a send is arriving with no start under way, and not otherwise', async () => {
+    const { context } = rig(() => Promise.resolve());
+    const gateway = designAgentGateway(context);
+    expect(gateway.arriving('project-1', 'task-arriving')).toBe(false);
+
+    const running = deferred<string>();
+    const delivery = inDeliveryOrder('project-1', 'task-arriving', () => running.promise);
+    expect(designAgent.starting).toBe(false);
+    expect(gateway.arriving('project-1', 'task-arriving')).toBe(true);
+    expect(gateway.arriving('project-1', 'task-not-arriving')).toBe(false);
+
+    running.resolve('done');
+    await delivery;
+    await settle();
+    expect(gateway.arriving('project-1', 'task-arriving')).toBe(false);
+
+    designAgent.starting = true;
+    expect(gateway.arriving('project-1', 'task-arriving')).toBe(true);
+  });
+});
+
+/**
+ * A project with a design kit is named in what reaches a drawing agent (#1488). Without the line the
+ * agent captures the app again, or types its styles by hand.
+ */
+describe('a project with a design kit', () => {
+  let projectRoot: string;
+
+  beforeEach(async () => {
+    projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-delivery-kit-'));
+    await writeDesignKit(localArtifactFs(projectRoot, DESIGN_KIT_FOLDER), {
+      url: 'http://localhost:5173/board', kit: { sheets: ['.a{}'], page: '<main></main>', fragments: [], assets: new Map() }, picks: [],
+    }, { key: 'origin-localhost-5173', build: null });
+  });
+
+  afterEach(() => { fs.rmSync(projectRoot, { recursive: true, force: true }); });
+
+  const KIT_LINE = 'This project has a design kit, captured from http://localhost:5173/board';
+
+  it('is named in the notes pasted for an agent', async () => {
+    const { pasted, context } = taskAgentRig(false);
+    await sendArtifactMessage(context, { ...scopeFor('task-kit-notes', () => Promise.resolve(null)), projectPath: projectRoot }, notes('bluer'));
+    expect(pasted[0]).toContain(KIT_LINE);
+  });
+
+  it('is named in the brief a Design agent is sent, ahead of the sender\'s words', async () => {
+    const { context } = rig(() => Promise.resolve());
+    Object.assign(context.projectRepo, { getById: () => ({ id: 'project-1', path: projectRoot }) });
+    const briefs: string[] = [];
+
+    await designAgentGateway(context).deliver({ projectId: 'project-1', taskId: 'task-kit-brief', message: 'Draw the settings page.' }, async (delivery) => {
+      briefs.push(delivery.text);
+      delivery.landed();
+      return delivery.sessionId;
+    });
+
+    expect(briefs[0]).toContain(KIT_LINE);
+    expect(briefs[0].endsWith('\n\nDraw the settings page.')).toBe(true);
+  });
+});
+
+/**
+ * Where a Design agent's page to capture is served (#1495) rides the messages it is sent. What an owner
+ * loses if it goes: a Design agent that captures the app from a guessed address, or a served build the
+ * agent is never told about. A task's own agent is told nothing of it.
+ */
+describe('the served-build line in a message', () => {
+  const SERVE_LINE = 'SERVED-BUILD-SENTINEL http://127.0.0.1:7123/';
+
+  it('is in the notes pasted for a Design agent when there is one, asked for that task', async () => {
+    serveLine.answer = SERVE_LINE;
+    const { pasted, context } = rig(() => Promise.resolve());
+    await sendArtifactMessage(context, scopeFor('task-serve-notes', () => Promise.resolve('design-serve-notes')), notes('bluer'));
+    expect(pasted[0]).toContain(SERVE_LINE);
+    expect(serveLine.asked.map((ask) => ask.taskId)).toEqual(['task-serve-notes']);
+  });
+
+  it('is left out of the notes for a Design agent when there is none', async () => {
+    serveLine.answer = null;
+    const { pasted, context } = rig(() => Promise.resolve());
+    await sendArtifactMessage(context, scopeFor('task-serve-none', () => Promise.resolve('design-serve-none')), notes('bluer'));
+    expect(pasted).toHaveLength(1);
+    expect(pasted[0]).not.toContain('SERVED-BUILD-SENTINEL');
+  });
+
+  it('is never asked for, nor said, to the task\'s own agent', async () => {
+    serveLine.answer = SERVE_LINE;
+    const { pasted, context } = taskAgentRig(false);
+    await sendArtifactMessage(context, scopeFor('task-serve-own', () => Promise.resolve(null)), notes('bluer'));
+    expect(pasted[0]).not.toContain(SERVE_LINE);
+    expect(serveLine.asked).toEqual([]);
+  });
+
+  it('is in the brief a Design agent is sent when there is one, ahead of the sender\'s words', async () => {
+    serveLine.answer = SERVE_LINE;
+    const { context } = rig(() => Promise.resolve());
+    Object.assign(context.projectRepo, { getById: () => ({ id: 'project-1', path: 'project-root' }) });
+    const briefs: string[] = [];
+    await designAgentGateway(context).deliver({ projectId: 'project-1', taskId: 'task-serve-brief', message: 'Draw the settings page.' }, async (delivery) => {
+      briefs.push(delivery.text);
+      return delivery.sessionId;
+    });
+    expect(briefs[0]).toContain(SERVE_LINE);
+    expect(briefs[0].indexOf(SERVE_LINE)).toBeLessThan(briefs[0].indexOf('Draw the settings page.'));
+    expect(serveLine.asked).toEqual([{ projectPath: 'project-root', taskId: 'task-serve-brief' }]);
+  });
+
+  it('is left out of the brief when there is none', async () => {
+    serveLine.answer = null;
+    const { context } = rig(() => Promise.resolve());
+    const briefs: string[] = [];
+    await designAgentGateway(context).deliver({ projectId: 'project-1', taskId: 'task-serve-brief-none', message: 'Draw the settings page.' }, async (delivery) => {
+      briefs.push(delivery.text);
+      return delivery.sessionId;
+    });
+    expect(briefs).toHaveLength(1);
+    expect(briefs[0]).not.toContain('SERVED-BUILD-SENTINEL');
+    expect(briefs[0].endsWith('\n\nDraw the settings page.')).toBe(true);
   });
 });
 

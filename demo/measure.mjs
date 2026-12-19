@@ -15,7 +15,8 @@
  *   --dist=path[,label=path]         measure another build, or several (--heap and
  *                                    --heap-snapshot interleave them, so they run back to back);
  *                                    a build is labelled by its app version unless one is given
- *   node demo/measure.mjs --serve    only serve dist/demo and stay up for a manual look
+ *   node demo/measure.mjs --serve    only serve dist/demo and stay up for a manual look;
+ *                                    --port <n> (or --port=<n>) serves on that port, not a free one
  *   node demo/measure.mjs --geometry the grid each terminal surface fits at the 1600 by 1000
  *                                    frame, at device scale 1 and 2, against the capture
  *                                    matrix's manifest geometry; --check exits non-zero when
@@ -37,7 +38,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startDemoServer } from './static-server.mjs';
 import { HEAP_LAUNCH_ARGS, HOST_VIEWPORT, LOOP_DWELL_MS, SITE_FRAME, STILL_DWELL_MS, bootFrames, measureFramesHeap, readGcHeap } from './heap.mjs';
-import { argValue as readArgValue, numberArg, parseBuildEntries } from './measure-args.mjs';
+import { argValue as readArgValue, numberArg, parseBuildEntries, servePortArg } from './measure-args.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('@playwright/test');
@@ -47,6 +48,7 @@ const demoDir = path.dirname(fileURLToPath(import.meta.url));
 function argValue(name) {
   return readArgValue(process.argv, name);
 }
+
 
 /** The app version a build stamps into its scenes.json, which names it in a report. */
 function readBuildVersion(dir) {
@@ -666,8 +668,11 @@ async function main() {
     await heapSnapshots(BUILDS);
     return;
   }
-  const server = await startDemoServer({ distDir, port: 0 });
-  if (process.argv.includes('--serve')) {
+  const serving = process.argv.includes('--serve');
+  // Only --serve takes a fixed port: a project's serve command in kangentic.json names the one
+  // Kangentic reserved (`--port {{port}}`). Every measurement keeps a free one.
+  const server = await startDemoServer({ distDir, port: serving ? servePortArg(process.argv) : 0 });
+  if (serving) {
     console.log(`Serving ${server.url}?view=board&embed=1&still=1 (Ctrl+C to stop)`);
     await new Promise(() => {});
   }

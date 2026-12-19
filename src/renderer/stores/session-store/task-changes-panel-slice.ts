@@ -5,6 +5,7 @@ import type { ArtifactsPlace, ChangesFileGroup, ConversationTabRequest, GitDiffS
 import type { SessionStore } from './types';
 import { isViewerFit, type ViewerVersionRef } from '../../../shared/artifacts/artifact-viewer-protocol';
 import type { BrowserCrashKind } from '../../../shared/browser/browser-crash';
+import { commandTerminalBrowserOwner, isCommandTerminalBrowserOwner } from '../../../shared/browser/browser-owner';
 import { sharedModuleState } from '../hmr-store-pin';
 import { reportRendererFailure } from '../../utils/renderer-failure';
 import { EMPTY_NOTES_DRAFT, isNotesDraftEmpty, readNotesDraft, type ArtifactNotesDraft } from '../../components/artifacts/view/artifact-notes-model';
@@ -452,23 +453,22 @@ function buildDetailViewBlob(state: SessionStore, taskId: string): TaskDetailVie
 }
 
 /**
- * Prefix for the Command Terminal's per-window Changes-panel entity ids. Each
- * window/slot gets its own id (`command-terminal::slot-1`, `command-terminal::slot-2`,
- * ...) so `changesOpenTasks` and the per-entity Changes-panel state (selected
- * file, scroll, scope, viewed marks, tree width, history height) never leak
- * across windows the way a single shared id used to.
+ * A Command Terminal's Changes-panel entity id: the slot's Browser owner key
+ * (`command-terminal::<projectId>::<slot>`), so the terminal uses one key for its
+ * Changes and Browser state, the way a task uses its id for both. It names the
+ * project as well as the slot. Slot ids repeat in every project (`slot-1` exists
+ * in each), and `changesOpenTasks` and the per-entity Changes-panel state
+ * (selected file, scope, viewed marks, tree width, history height) survive a
+ * project switch, so a slot-only id opened one project's panel in another's.
  */
-const COMMAND_TERMINAL_ENTITY_PREFIX = 'command-terminal';
-
-/** Build a Command Terminal window's own Changes-panel entity id from its durable slot id. */
-export function commandTerminalChangesEntityId(slot: string): string {
-  return `${COMMAND_TERMINAL_ENTITY_PREFIX}::${slot}`;
+export function commandTerminalChangesEntityId(projectId: string, slot: string): string {
+  return commandTerminalBrowserOwner(projectId, slot);
 }
 
 /**
  * Non-task entity ids that share the Changes-panel setters (the create dialogs
  * and the Edit Columns dialog) but have no `tasks` row to persist into, plus
- * every Command Terminal window id (`command-terminal::<slot>`) and the
+ * every Command Terminal id (`command-terminal::<projectId>::<slot>`) and the
  * prefixed ids of a task's other Changes hosts: the standalone dialog
  * (`dialog-<id>`), the detached window (`popout-<id>`) and a completed task's
  * Changes tab (`completed-<id>`). They must not schedule a `detail_view_state`
@@ -482,10 +482,12 @@ const NON_TASK_DETAIL_VIEW_IDS = new Set(['new-task-dialog', 'new-backlog-task-d
 /** The prefix of a completed task's Changes tab entity id (`completed-<taskId>`). */
 export const COMPLETED_CHANGES_ENTITY_PREFIX = 'completed-';
 
-const NON_TASK_DETAIL_VIEW_PREFIXES = [`${COMMAND_TERMINAL_ENTITY_PREFIX}::`, 'dialog-', 'popout-', COMPLETED_CHANGES_ENTITY_PREFIX];
+const NON_TASK_DETAIL_VIEW_PREFIXES = ['dialog-', 'popout-', COMPLETED_CHANGES_ENTITY_PREFIX];
 
 function isNonTaskDetailViewId(entityId: string): boolean {
-  return NON_TASK_DETAIL_VIEW_IDS.has(entityId) || NON_TASK_DETAIL_VIEW_PREFIXES.some((prefix) => entityId.startsWith(prefix));
+  return NON_TASK_DETAIL_VIEW_IDS.has(entityId)
+    || isCommandTerminalBrowserOwner(entityId)
+    || NON_TASK_DETAIL_VIEW_PREFIXES.some((prefix) => entityId.startsWith(prefix));
 }
 
 /**

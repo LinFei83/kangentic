@@ -1419,6 +1419,24 @@ describe('kangentic_list_tasks - label suffix rendering', () => {
     expect(result.content[0].text).toContain('Fix the bug (#1');
     expect(result.content[0].text).not.toContain('Fix the bug [');
   });
+
+  // #1501: the agent state sits beside the column so a caller sees whose plan an edit changes.
+  it.each([
+    ['suspended', '- [Design, agent paused] Task'],
+    ['none', '- [Design, no agent] Task'],
+    [undefined, '- [Design] Task'],
+  ])('prints agent state %s beside the column', async (agentState, expected) => {
+    mockRunHandler.mockResolvedValueOnce({
+      success: true,
+      data: [
+        { id: 'task-1', displayId: 1, title: 'Task', description: '', column: 'Design', position: 0, labels: [], agentState },
+      ],
+    });
+
+    const result = await server.getHandler('kangentic_list_tasks')({});
+
+    expect(result.content[0].text).toContain(expected);
+  });
 });
 
 describe('kangentic_search_tasks - label suffix rendering', () => {
@@ -1906,6 +1924,7 @@ describe('the session tools that read a task\'s Design agent', () => {
     ['kangentic_get_transcript', 'get_transcript', mockCallHandler],
     ['kangentic_get_session_files', 'get_session_files', mockRunHandler],
     ['kangentic_get_session_events', 'get_session_events', mockRunHandler],
+    ['kangentic_get_activity_intervals', 'get_activity_intervals', mockRunHandler],
   ])('%s hands `agent` from the parsed arguments to %s', async (toolName, handlerName, handlerSpy) => {
     vi.clearAllMocks();
     const server = makeFakeServer();

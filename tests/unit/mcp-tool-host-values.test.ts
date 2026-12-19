@@ -55,6 +55,7 @@ const TOOLS: Record<string, ToolClass> = {
   // Local artifacts (#1370): an input path and the folders a version is in, read and named on the host.
   kangentic_artifact_save: 'host-value',
   kangentic_artifact_original: 'host-value',
+  kangentic_artifact_kit: 'host-value',
   kangentic_artifact_list: 'host-value',
   kangentic_artifact_read: 'host-value',
   // A picture is written here and copied to the host, and the path it names is where the agent opens it.
@@ -63,6 +64,7 @@ const TOOLS: Record<string, ToolClass> = {
   kangentic_artifact_rename: 'no-path',
   kangentic_artifact_delete: 'no-path',
   kangentic_artifact_open: 'no-path',
+  kangentic_artifact_notes: 'no-path',
 
   // The app's own logs and processes, and the pane's URLs, which are the user's computer wherever the agent runs.
   kangentic_tail_logs: 'local',
@@ -96,9 +98,9 @@ const NO_PATH: Record<string, readonly string[]> = {
     'kangentic_resume_workflow', 'kangentic_rename_workflow', 'kangentic_delete_workflow', 'kangentic_add_workflow_task', 'kangentic_remove_from_workflow',
     'kangentic_link_workflow_tasks', 'kangentic_unlink_workflow_tasks', 'kangentic_send_workflow_task_to_todo',
   ],
-  'counts and spans of time': ['kangentic_get_task_stats', 'kangentic_get_usage_stats', 'kangentic_get_activity_intervals'],
+  'counts and spans of time': ['kangentic_get_task_stats', 'kangentic_get_usage_stats', 'kangentic_get_activity_intervals', 'kangentic_wait_for_turn'],
   'commits and files by their repository paths, which name the same thing on both machines': ['kangentic_get_task_report'],
-  'text sent to and read from an agent': ['kangentic_send_session_message', 'kangentic_get_session_messages_sent'],
+  'text sent to and read from an agent': ['kangentic_send_session_message', 'kangentic_get_session_messages_sent', 'kangentic_resume_task'],
   'the agent\'s own shell ids': ['kangentic_mark_background_service'],
   'the text the caller\'s own shell pane printed, which runs where the agent does': ['kangentic_get_shell_output'],
   'an account named by its email, acting on the caller\'s own session': ['kangentic_switch_account'],
@@ -106,7 +108,7 @@ const NO_PATH: Record<string, readonly string[]> = {
     'kangentic_browser_close_pane', 'kangentic_browser_click', 'kangentic_browser_type', 'kangentic_browser_keypress', 'kangentic_browser_hover',
     'kangentic_browser_scroll', 'kangentic_browser_drag', 'kangentic_browser_select_option', 'kangentic_browser_wait', 'kangentic_browser_query_all',
     'kangentic_browser_bounding_box', 'kangentic_browser_console', 'kangentic_browser_handle_dialog', 'kangentic_browser_set_viewport',
-    'kangentic_browser_dock', 'kangentic_browser_pop_out',
+    'kangentic_browser_dock', 'kangentic_browser_pop_out', 'kangentic_browser_throttle',
   ],
 };
 

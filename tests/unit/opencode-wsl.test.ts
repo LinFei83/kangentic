@@ -83,9 +83,12 @@ beforeEach(() => {
   answers.versionFails = false;
   forgetDistroOpenCodeVersions();
   distroHome.path = makeDirectory('kangentic-opencode-wsl-home-');
+  // A version that cannot be read is wired as OpenCode 2, so every OpenCode 1 build here has a detected one.
+  vi.spyOn(OpenCodeDetector.prototype, 'getCachedVersion').mockReturnValue('1.14.25');
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
