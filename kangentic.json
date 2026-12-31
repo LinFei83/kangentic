@@ -89,6 +89,7 @@
       "color": "#8b5cf6",
       "autoSpawn": true,
       "permissionMode": "plan",
+      "agentOverride": "grok",
       "modelOverride": "opus",
       "effortOverride": "high",
       "planApproval": "automatic",
@@ -101,6 +102,7 @@
       "icon": "square-terminal",
       "autoSpawn": true,
       "permissionMode": "auto",
+      "agentOverride": "grok",
       "modelOverride": "opus",
       "effortOverride": "high",
       "automations": {
@@ -288,5 +290,5 @@
     "command": "npm run demo:serve:fresh -- --port {{port}}",
     "url": "http://127.0.0.1:{{port}}/demo/?view=board&embed=1&still=1"
   },
-  "_modifiedBy": "7ef4fd0cb484"
+  "_modifiedBy": "bbb843c69b13"
 }
