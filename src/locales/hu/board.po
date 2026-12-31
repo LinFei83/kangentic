@@ -335,6 +335,10 @@ msgid "If this task is resumed, the worktree will be recreated from the branch's
 msgstr "Ha a feladat folytatódik, a munkafa újra létrejön az ág utolsó commitjából."
 
 #: src/renderer/components/board/task-card-view.tsx
+msgid "Its folder on the host isn't this task's. Resume says what to do."
+msgstr ""
+
+#: src/renderer/components/board/task-card-view.tsx
 #, fuzzy
 msgid "Its launcher could not be read, so it could not start safely from this shell."
 msgstr "Az indítója nem olvasható, ezért nem indulhatott el biztonságosan ebből a shellből."
@@ -727,6 +731,10 @@ msgstr "Önre vár: {duration}"
 #, fuzzy
 msgid "Worktree missing"
 msgstr "Hiányzó munkafa"
+
+#: src/renderer/components/board/task-card-view.tsx
+msgid "Worktree taken"
+msgstr ""
 
 #: src/renderer/components/board/SendToBacklogDialog.tsx
 #, fuzzy

@@ -264,6 +264,11 @@ msgstr "Sesja {count} min"
 msgid "{days}d"
 msgstr "{days} d"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "Nie można usunąć {entryName} w tym folderze."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {Nie udało się zatrzymać # procesu z {taskC
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {Nie udało się zatrzymać # procesu z {taskCount, plural, one {# zadania} few {# zadań} many {# zadań} other {# zadania}}.} few {Nie udało się zatrzymać # procesów z {taskCount, plural, one {# zadania} few {# zadań} many {# zadań} other {# zadania}}.} many {Nie udało się zatrzymać # procesów z {taskCount, plural, one {# zadania} few {# zadań} many {# zadań} other {# zadania}}.} other {Nie udało się zatrzymać # procesu z {taskCount, plural, one {# zadania} few {# zadań} many {# zadań} other {# zadania}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} nadal znajduje się na dysku."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Przestroga"
 msgid "Change not saved to disk"
 msgstr "Nie zapisano zmiany na dysku"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Sprawdź w terminalu, czy wiadomość początkowa dotarła."
@@ -821,7 +831,7 @@ msgstr "Nie udało się zmienić miejsca oczekiwania zadania"
 msgid "Couldn't check account"
 msgstr "Nie udało się sprawdzić konta"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Nie udało się przełączyć na gałąź"
 
@@ -834,6 +844,11 @@ msgstr "Nie udało się ukończyć zadania"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "Nie udało się utworzyć przepływu pracy"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Nie udało się usunąć folderu projektu"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Nie udało się usunąć zadań"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "Nie udało się usunąć przepływu pracy"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Nie udało się usunąć folderu worktree"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "Nie udało się wznowić agenta przepływu pracy"
 msgid "Couldn't run again"
 msgstr "Nie można uruchomić ponownie"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "Nie udało się uruchomić promptu"
@@ -1819,7 +1839,7 @@ msgstr "Projekt niedostępny"
 msgid "Projects"
 msgstr "Projekty"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "Nie wiadomo, czy prompt dotarł"
@@ -2098,6 +2118,11 @@ msgstr "Nadal trwa przygotowanie: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Nadal w toku: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Najpierw zatrzymaj terminal."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Ten host jest używany przez inną instalację Kangentic ({ownerName})."
 msgid "This project is no longer in Kangentic."
 msgstr "Tego projektu nie ma już w Kangentic."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

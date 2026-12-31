@@ -1,3 +1,5 @@
+import { sharedModuleState } from '../stores/hmr-store-pin';
+
 /**
  * When the user last pressed a key in any terminal, so work that can wait (building
  * a terminal for a session that just spawned) waits for a pause in the typing
@@ -25,15 +27,16 @@ interface TypingState {
   pointerListener: (() => void) | null;
 }
 
-// Preserved across HMR (Pattern A) as one object. A terminal mounted before a Fast
+// Shared across HMR (Pattern A) as one object. A terminal mounted before a Fast
 // Refresh keeps the old module's `noteTerminalKeydown` on its textarea, so the old
-// and the new module must stamp the clock the refreshed queue reads, and share the
-// one pointer listener the dispose below removes.
+// and the new module must stamp the clock the refreshed queue reads. They share the
+// one pointer listener too, and each new evaluation puts its own in place of the last.
 // @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-const typingState: TypingState = import.meta.hot?.data?.typingState ?? {
+const hotData: Record<string, unknown> | undefined = import.meta.hot?.data;
+const typingState = sharedModuleState<TypingState>(hotData, 'terminalTyping', () => ({
   lastKeyAt: Number.NEGATIVE_INFINITY,
   pointerListener: null,
-};
+}));
 
 function endTyping(): void {
   typingState.lastKeyAt = Number.NEGATIVE_INFINITY;
@@ -59,16 +62,19 @@ export function noteTerminalKeydown(event: TerminalKeydown, now: number = perfor
     return;
   }
   typingState.lastKeyAt = now;
-  if (typingState.pointerListener === null && typeof window !== 'undefined') {
-    const listener = (): void => endTyping();
-    window.addEventListener('pointerdown', listener, { capture: true, passive: true });
-    typingState.pointerListener = listener;
-  }
+  addPointerListener();
 }
 
 /** Milliseconds since the last key; infinite before the first and after a pointer press. */
 export function msSinceTerminalKeydown(now: number = performance.now()): number {
   return now - typingState.lastKeyAt;
+}
+
+function addPointerListener(): void {
+  if (typingState.pointerListener !== null || typeof window === 'undefined') return;
+  const listener = (): void => endTyping();
+  window.addEventListener('pointerdown', listener, { capture: true, passive: true });
+  typingState.pointerListener = listener;
 }
 
 function removePointerListener(): void {
@@ -85,13 +91,8 @@ export function resetTerminalTyping(): void {
   removePointerListener();
 }
 
-// @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-if (import.meta.hot) {
-  // @ts-expect-error -- Vite handles import.meta.hot
-  import.meta.hot.dispose((data: Record<string, unknown>) => {
-    // The listener goes with the old module; the next key, through whichever
-    // module stamps it, installs the one that replaces it.
-    removePointerListener();
-    data.typingState = typingState;
-  });
+// A listener an earlier evaluation left on makes way for this one, so an edit to it takes effect.
+if (typingState.pointerListener !== null) {
+  removePointerListener();
+  addPointerListener();
 }

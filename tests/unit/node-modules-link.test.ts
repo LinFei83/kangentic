@@ -32,6 +32,7 @@ vi.mock('node:fs', () => ({
   },
 }));
 
+import { gitWorktreeReporter } from '../../src/main/git/git-worktree-report';
 import { removeNodeModulesPath } from '../../src/main/git/node-modules-link';
 
 function makeStat(overrides: {
@@ -105,6 +106,81 @@ describe('removeNodeModulesPath', () => {
     expect(mockRm).not.toHaveBeenCalled();
     expect(mockRmdir).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Windows entry that cannot be read: left alone, and answers that a link may be left', async () => {
+    // A denied folder answers EPERM, and so may a junction. A recursive delete of
+    // the second would empty the main checkout's node_modules.
+    setPlatform('win32');
+    mockLstat.mockReturnValue(makeStat({ isDirectory: true }));
+    mockReadlink.mockImplementation(() => {
+      throw makeErrnoException('EPERM', 'EPERM: operation not permitted, readlink');
+    });
+
+    const report = vi.spyOn(gitWorktreeReporter, 'report').mockImplementation(() => undefined);
+
+    const linkLeft = await removeNodeModulesPath('C:\\Users\\dev\\project\\.kangentic\\worktrees\\task-abc\\node_modules');
+
+    expect(linkLeft).toBe(true);
+    expect(mockPromisesRm).not.toHaveBeenCalled();
+    expect(mockRm).not.toHaveBeenCalled();
+    expect(mockRmdir).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(report.mock.calls).toEqual([
+      [expect.objectContaining({ code: 'EPERM' }), { tags: { stage: 'link_remove' } }],
+    ]);
+    report.mockRestore();
+  });
+
+  it('Windows volume that does not support the query (EISDIR): taken as a real directory, removed recursively', async () => {
+    setPlatform('win32');
+    mockLstat.mockReturnValue(makeStat({ isDirectory: true }));
+    mockReadlink.mockImplementation(() => {
+      throw makeErrnoException('EISDIR', 'EISDIR: illegal operation on a directory, readlink');
+    });
+
+    const linkLeft = await removeNodeModulesPath('C:\\Users\\dev\\project\\.kangentic\\worktrees\\task-abc\\node_modules');
+
+    expect(linkLeft).toBe(false);
+    expect(mockPromisesRm).toHaveBeenCalledWith(
+      'C:\\Users\\dev\\project\\.kangentic\\worktrees\\task-abc\\node_modules',
+      expect.objectContaining({ recursive: true, force: true }),
+    );
+    expect(mockRmdir).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Windows entry gone by the time it is probed: nothing left, no warning', async () => {
+    setPlatform('win32');
+    mockLstat.mockReturnValue(makeStat({ isDirectory: true }));
+    mockReadlink.mockImplementation(() => {
+      throw makeErrnoException('ENOENT', 'ENOENT: no such file or directory, readlink');
+    });
+
+    const linkLeft = await removeNodeModulesPath('C:\\Users\\dev\\project\\.kangentic\\worktrees\\task-abc\\node_modules');
+
+    expect(linkLeft).toBe(false);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('Windows real directory that will not delete: answers that no link is left, and reports nothing', async () => {
+    // True here would refuse the whole worktree removal over a node_modules a program only holds.
+    setPlatform('win32');
+    mockLstat.mockReturnValue(makeStat({ isDirectory: true }));
+    mockReadlink.mockImplementation(() => {
+      throw makeErrnoException('EINVAL', 'EINVAL: invalid argument, readlink');
+    });
+    mockPromisesRm.mockRejectedValueOnce(makeErrnoException('EBUSY', 'EBUSY: resource busy or locked, rmdir'));
+    const report = vi.spyOn(gitWorktreeReporter, 'report').mockReturnValue(false);
+
+    const linkLeft = await removeNodeModulesPath('C:\\Users\\dev\\project\\.kangentic\\worktrees\\task-abc\\node_modules', {
+      removeOptions: { delays: [0] },
+    });
+
+    expect(linkLeft).toBe(false);
+    expect(report).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    report.mockRestore();
   });
 
   it('POSIX symlink: removes via non-recursive rmSync (file-like)', () => {

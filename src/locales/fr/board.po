@@ -335,6 +335,10 @@ msgid "If this task is resumed, the worktree will be recreated from the branch's
 msgstr "Si cette tâche est reprise, l'arborescence de travail sera recréée à partir du dernier commit de la branche."
 
 #: src/renderer/components/board/task-card-view.tsx
+msgid "Its folder on the host isn't this task's. Resume says what to do."
+msgstr ""
+
+#: src/renderer/components/board/task-card-view.tsx
 #, fuzzy
 msgid "Its launcher could not be read, so it could not start safely from this shell."
 msgstr "Son lanceur n'a pas pu être lu ; il n'a donc pas pu démarrer en toute sécurité depuis ce shell."
@@ -727,6 +731,10 @@ msgstr "Vous attend depuis {duration}"
 #, fuzzy
 msgid "Worktree missing"
 msgstr "Arborescence de travail introuvable"
+
+#: src/renderer/components/board/task-card-view.tsx
+msgid "Worktree taken"
+msgstr ""
 
 #: src/renderer/components/board/SendToBacklogDialog.tsx
 #, fuzzy

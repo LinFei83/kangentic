@@ -57,10 +57,20 @@ msgstr "{comboName} já está em uso pelo sistema operacional ou por outro app. 
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, one {Conflito detectado} many {Conflitos detectados} other {Conflitos detectados}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, one {# alteração} other {# alterações}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, one {# arquivo} many {# de arquivos} other {# arquivos}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, one {Isso remove a sua alteração.} other {Isso remove as suas # alterações.}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
@@ -810,6 +820,7 @@ msgid "Change foreground"
 msgstr "Alterar primeiro plano"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 #, fuzzy
 msgid "Changes"
@@ -943,7 +954,12 @@ msgstr "Fecha todas as janelas de tarefa abertas"
 msgid "Closes the focused task window"
 msgstr "Fecha a janela de tarefa em foco"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "Fecha navegadores não usados após 30 minutos."
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "Fechar agora descartará suas edições no guia de design."
@@ -1396,7 +1412,7 @@ msgid "Description"
 msgstr "Descrição"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "Guia de design"
@@ -1475,12 +1491,12 @@ msgstr "O ditado parou após falhas repetidas. Reinicie o Kangentic para tentar 
 msgid "Diff view"
 msgstr "Visualização de diff"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard"
 msgstr "Descartar"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard unsaved changes?"
 msgstr "Descartar alterações não salvas?"
@@ -1723,18 +1739,38 @@ msgstr "Tamanho da fonte"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "Para uma falha enquanto o app era fechado, se ele foi fechado por você, por uma atualização ou pelo sistema"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "Para a pasta de um projeto excluído que não pôde ser removida, uma faixa de quanto tempo o app tentou, se um processo continuou em execução nela e se o que a mantinha em uso era do próprio app (nunca qual programa)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "Para um Designer que travou ao iniciar, se o agente dele tinha iniciado e onde o modo de tela foi definido (nunca o valor da configuração)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "Para uma automação que falhou, o seu gatilho e, para uma mensagem colada, códigos fixos do que a colagem observou e uma faixa de tamanho da saída seguinte (nunca a saída)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "Para uma etapa do git que falhou, códigos fixos de qual comando do git falhou, o que o git recusou, o motivo informado pelo sistema e o tipo de arquivo do git encontrado (nunca o texto do próprio git nem seu caminho)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "Para uma etapa do git que falhou, códigos fixos de qual comando do git falhou, seu código de saída, o que o git recusou, o tipo de texto que ele escreveu, o motivo informado pelo sistema, o tipo de arquivo do git encontrado e se restou uma pasta de tarefa (nunca o texto do próprio git nem seu caminho)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "Para um erro tratado, o seu tipo, um código de falha fixo e, para uma falha da interface, os nomes dos componentes em que ocorreu (nunca o texto do próprio erro)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "Para uma captura de tela de página que expirou, se a página ainda estava carregando, se respondeu ao app e se carregou novamente nesse meio-tempo (nunca qual página)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1748,6 +1784,11 @@ msgstr "Para uma pasta de tarefa que não pôde ser removida, se o app tinha aca
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "Para uma conta de agente cujo login não pôde ser lido, um código fixo do formato da resposta e uma faixa de tamanho (nunca a resposta)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "Para um agente que não conseguiu iniciar em um host SSH, se uma conexão interrompida perdeu a resposta do host e se o host havia recebido a solicitação (nunca qual host)"
 
@@ -1755,6 +1796,11 @@ msgstr "Para um agente que não conseguiu iniciar em um host SSH, se uma conexã
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "Para um agente que não conseguiu iniciar, códigos fixos para um comando que o shell não conseguiu executar na própria inicialização e para o que o shell mostrou por último (nunca o texto)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "Para um agente que não conseguiu iniciar, códigos fixos para o último status e a última tela dele, como a execução anterior terminou e o que aconteceu com a nova tentativa (nunca o texto)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1795,6 +1841,11 @@ msgstr "Encaminha o tráfego criptografado e nunca guarda suas chaves."
 #, fuzzy
 msgid "Full control"
 msgstr "Controle total"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "Texto completo"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2007,6 +2058,11 @@ msgstr "Como você é avisado de cada evento."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
+msgid "Idle browsers"
+msgstr "Navegadores ociosos"
+
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Ignore whitespace"
 msgstr "Ignorar espaços em branco"
 
@@ -2139,7 +2195,7 @@ msgstr "Manter"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "Continua capturando brevemente após soltar para que a última palavra não seja cortada."
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Keep editing"
 msgstr "Continuar editando"
@@ -2507,6 +2563,11 @@ msgstr "Nenhum agente com contas"
 #, fuzzy
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "Sem câmera? Copie o link e cole-o no app."
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "Nenhuma alteração"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 #, fuzzy
@@ -3192,6 +3253,11 @@ msgstr "Reordenar"
 msgid "Reorder {name}"
 msgstr "Reordenar {name}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset"
+msgstr "Redefinir"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 #, fuzzy
 msgid "Reset all"
@@ -3201,6 +3267,11 @@ msgstr "Redefinir tudo"
 #, fuzzy
 msgid "Reset all hotkeys?"
 msgstr "Redefinir todos os atalhos?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "Redefinir o guia de design?"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -3306,8 +3377,8 @@ msgstr "Executado nesta máquina, exceto com refinamento na nuvem."
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "Executa um turno curto para ver se {agentName} volta a aceitar esta conta"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
 msgid "Save"
@@ -4182,6 +4253,11 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "Sublinhado"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Undo"
+msgstr "Desfazer"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
@@ -4205,8 +4281,8 @@ msgstr "Uso"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "As análises de uso vão para o servidor do próprio Kangentic, que executa o Umami, uma plataforma de análise de código aberto. Sem cookies. Seu endereço IP indica país, região e cidade, e nunca é armazenado. Um ID de análise, não vinculado ao seu nome, email ou conta, é enviado com cada evento."
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "As análises de uso vão para o servidor do próprio Kangentic, que executa o Umami, uma plataforma de análise de código aberto. Sem cookies. Seu endereço IP indica país e região, e nunca é armazenado. Um ID de análise, não vinculado ao seu nome, email ou conta, é enviado com cada evento."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4351,6 +4427,11 @@ msgstr "O que não coletamos"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "Quando uma limpeza de pastas de tarefas restantes se interrompe sozinha, quantas pastas e tarefas ela contou e uma faixa para a idade da pasta mais recente (nunca os nomes)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "Quando uma gravação no banco de dados teve que esperar, uma faixa de quanto tempo uma gravação em segundo plano segurou o banco"
 
@@ -4411,8 +4492,18 @@ msgstr "Ao mover para Concluído"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "Quando nenhuma conta de agente pôde executar um início, quantas contas tinham cada status de login (nunca quais contas)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "Quando o app mantém muitos identificadores de arquivo, faixas de quantos ele mantinha, de quais tipos e há quanto tempo estava em execução"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "Quando falta o arquivo de busca do app, uma faixa de quantos pacotes do app faltam"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

@@ -111,11 +111,16 @@ describe('resolveShellArgs', () => {
     expect(resolveShellArgs('pwsh')).toEqual({ exe: 'pwsh', args: ['-NoLogo'] });
   });
 
-  it('passes nothing to fish and nushell', () => {
-    expect(resolveShellArgs('/usr/bin/fish')).toEqual({ exe: '/usr/bin/fish', args: [] });
-    expect(resolveShellArgs('/usr/bin/nu')).toEqual({ exe: '/usr/bin/nu', args: [] });
+  // fish 4.1+ runs nothing for 10 s when its startup query gets no answer, and a
+  // session whose terminal is not on screen has nobody to answer (Sentry DESKTOP-2J).
+  it('starts fish with its terminal query off', () => {
+    expect(resolveShellArgs('/usr/bin/fish')).toEqual({ exe: '/usr/bin/fish', args: ['--features=no-query-term'] });
     // By program name, ahead of the cmd and PowerShell substring gates.
-    expect(resolveShellArgs('/opt/cmd/bin/fish')).toEqual({ exe: '/opt/cmd/bin/fish', args: [] });
+    expect(resolveShellArgs('/opt/cmd/bin/fish')).toEqual({ exe: '/opt/cmd/bin/fish', args: ['--features=no-query-term'] });
+  });
+
+  it('passes nothing to nushell', () => {
+    expect(resolveShellArgs('/usr/bin/nu')).toEqual({ exe: '/usr/bin/nu', args: [] });
     expect(resolveShellArgs('/home/dev/pwsh-tools/bin/nu')).toEqual({ exe: '/home/dev/pwsh-tools/bin/nu', args: [] });
   });
 
@@ -954,12 +959,23 @@ describe('recordSpawnFailure', () => {
       expect(tags.live_refusal).toBe('retry_skipped');
     });
 
+    // Without it the next event cannot say whether the kill was never sent or was not enough (Sentry DESKTOP-6S).
+    it('says what had been sent to a terminal the app had let go of, and nothing when there was none', () => {
+      recordHostRefusal({ message: HELPER_LIVE_SENTENCE, code: SPAWN_REFUSED_LIVE_CODE }, (error) => {
+        noteLiveRefusal(error, { outcome: 'let_go_outlived', ranForMs: 5_200, oldKill: 'over_10m' });
+      });
+
+      const [, tags] = vi.mocked(reportHandledError).mock.calls[0] as [Error, Record<string, string>];
+      expect(tags).toMatchObject({ live_refusal: 'let_go_outlived', old_kill: 'over_10m' });
+    });
+
     it('tags a refusal nothing settled as not_settled, with no ran_for', () => {
       recordHostRefusal({ message: HELPER_LIVE_SENTENCE, code: SPAWN_REFUSED_LIVE_CODE });
 
       const [, tags] = vi.mocked(reportHandledError).mock.calls[0] as [Error, Record<string, string>];
       expect(tags.live_refusal).toBe('not_settled');
       expect(tags).not.toHaveProperty('ran_for');
+      expect(tags).not.toHaveProperty('old_kill');
     });
 
     it('files a refusal by a retiring program apart from one beside a live terminal', () => {

@@ -27,7 +27,7 @@
  */
 import type { TranscriptEntryWire, TranscriptEventPayload, TranscriptUpsertWire } from '@kangentic/protocol';
 import type { TranscriptEntry } from '../../../shared/types';
-import type { ResolvedTaskTranscript } from '../../agent/transcript-service';
+import type { PhoneTranscript } from '../../agent/command-terminal-transcript';
 import { toTranscriptEntryWire } from './wire-mappers';
 
 /**
@@ -81,10 +81,10 @@ export class TranscriptSync {
    * Marks the current transcript as already-known without emitting
    * anything - called at subscribe time. The phone bootstraps its view via
    * a transcript-window request; deltas cover only what changes after.
-   * No-ops if a diff already ran (a session event can race the async
-   * subscribe-time seed) - regressing lastRevision would re-send deltas.
+   * No-ops once the sync has state: lowering lastRevision would re-send
+   * deltas. read-stream holds its diffs until the seed is in, so this is a guard.
    */
-  seed(resolved: ResolvedTaskTranscript): void {
+  seed(resolved: PhoneTranscript): void {
     if (this.lastRevision !== -1) return;
     this.lastRevision = resolved.revision;
     this.sent = resolved.entries.map(mapEntry);
@@ -95,7 +95,7 @@ export class TranscriptSync {
    * already been sent. Returns zero payloads (no content change), one or
    * more 'delta' chunks, or a single 'reset'.
    */
-  diff(resolved: ResolvedTaskTranscript): TranscriptEventPayload[] {
+  diff(resolved: PhoneTranscript): TranscriptEventPayload[] {
     if (resolved.revision === this.lastRevision) return [];
     this.lastRevision = resolved.revision;
 
@@ -154,7 +154,7 @@ export interface TranscriptWindowSlice {
  * response frame never balloons - the phone pages again from the returned
  * `startIndex` when it wants more history.
  */
-export function sliceTranscriptWindow(resolved: ResolvedTaskTranscript, beforeIndex: number | undefined, limit: number | undefined): TranscriptWindowSlice {
+export function sliceTranscriptWindow(resolved: PhoneTranscript, beforeIndex: number | undefined, limit: number | undefined): TranscriptWindowSlice {
   const total = resolved.entries.length;
   const end = Math.min(beforeIndex ?? total, total);
   const wantedCount = Math.min(limit ?? WINDOW_DEFAULT_LIMIT, WINDOW_MAX_LIMIT);

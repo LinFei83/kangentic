@@ -5,6 +5,7 @@ description: "The Artifacts view from a first canvas to a published one: opening
 tags: [artifacts, canvas, design, publish]
 sources:
   - resource: src/renderer/components/artifacts/view/
+  - resource: src/renderer/components/artifacts/artifact-agent-state.ts
   - resource: src/renderer/components/artifacts/publish-toasts.ts
   - resource: src/renderer/stores/local-artifacts-store.ts
   - resource: src/main/artifacts/design-agent.ts
@@ -32,6 +33,12 @@ view without the slide. The artifacts pill on a board card opens a page or a can
 a link in your default browser. A To Do task opens on its form, and the same button is in the form's
 title bar.
 
+While the task's Designer runs and the view is closed, the button has a small badge. A pulsing green
+play mark means the Designer is working. A still amber clock means it waits for you: its turn is done,
+it asks something, its start stopped at a sign-in or trust prompt, or nobody has sent it a message
+yet. No badge means none is running. With the view open, the canvas shows when the Designer works, and
+the bar under it shows both states once the Designer has had a message ([The Design agent](#the-design-agent)).
+
 The first time you open the view on a computer, a card names its six features. **Got it**, Escape or
 a click outside puts it away for good.
 
@@ -46,7 +53,9 @@ to Planning, so you see the agent start work. Your notes and what you were typin
 open it again.
 
 Opening Changes, Browser, the description, the shell or the Workflow panel puts the view away, and
-opening the view puts those away. Escape closes neither the view nor the task window while it shows.
+opening the view puts those away. In the main window, Escape closes neither the view nor the task
+window while it shows. In a task's own window, Escape closes that window once there is nothing left to
+undo.
 
 ## Start or bring something in
 
@@ -101,17 +110,34 @@ A canvas is a column of boards that share one left edge.
 |---|---|
 | Pan | Scroll, or hold Space and drag, or drag with the middle button |
 | Zoom | Ctrl and scroll, or Ctrl+Plus and Ctrl+Minus |
-| Go to 100% | Ctrl+0, or click the percentage |
-| Fill the view with the widest board | **Fit width** |
-| See every board at once | **Fit view** |
-| Use a board: click its buttons, play its video | **Play** on the tab at the board's top right, or double-click it |
+| Go to 100% | Press 3 or Ctrl+0, or click the percentage |
+| Fill the view with the widest board | Press 4, or click **Fit width** |
+| See every board at once | Press 5, or click **Fit view** |
+| Zoom to one board | **Fit** on the board's tab |
+| Use a board: click its buttons, play its video | **Play** on the board's tab, or double-click it |
 | Go back to the overview | The button at the left of the artifact's name, or the mouse's back button |
 
-On a Mac, use Cmd for Ctrl. Fit width and Fit view stay on as the window changes size, until you pan or zoom. The overview
-pans and zooms the same way. A fitted canvas keeps clear of the controls at the top and bottom, and on
-a board taller than the view, the Copy and Play tab stays at the top of the part you can see.
-Hovering Play, or tabbing to it, shows what it does: Click and type in this board. A board keeps its
-own motion, a spinner or a pulse, before and after Play.
+On a Mac, use Cmd for Ctrl. Fit width and Fit view stay on as the window changes size, until you pan or zoom.
+Press the key of the one that is on to go back to 100%. The overview pans and zooms the same way, except that it
+has no Fit width. You can change the keys in Settings > Hotkeys. A fitted canvas keeps clear of the controls at the top and bottom, which
+have a thin edge in the faint text color so they stand off any board.
+
+**Fit** shows the whole board, grown up to 400%. A board taller than it is wide that would show under
+50% fills the view's width from its top instead, up to 100%. Fit stays lit, and fits again as the
+window or the board changes size, until you pan or zoom. Press it again to go back to the zoom and
+place you came from. A board that is playing keeps playing.
+
+Where Fit, Copy and Play sit depends on the board's shape. A board taller than it is wide keeps them in a
+tab at its right edge, which follows you down as you scroll the board and stops at its bottom. Zoom in
+until the canvas beside the board is out of view and the tab hides; zoom back out and it returns. Any
+other board keeps them on a tab above its top right. On a board wider than the view, its title and that
+tab stay inside the part you can see. Scrolled past a board's top, its title scrolls away with it and
+nothing covers the page. When a title row is too narrow for everything, the buttons drop their words
+first, then the title is cut short, then the Open or Resolved chip keeps its mark alone.
+
+Play is lit on the board that is playing, and that board has an outline. Press it again or click
+outside the board to stop. Escape stops it too, once no tool is on. A board keeps its own motion, a spinner or a pulse, before and
+after Play.
 
 Every board with options says **Open** or **Resolved** beside its title, at the same size at any
 zoom. Resolved, with a check, means you picked one of its options and the agent marked the pick; Open
@@ -130,12 +156,21 @@ The toolbar at the bottom left has two tools. Press 1 or 2 to switch between the
   spot.
 
 Each mark gets a number and a field beside it. Type the note and press Enter to add it. Shift+Enter
-starts a new line, and Escape drops the mark. Click a number to open its note again. Click the lit
-tool to turn it off, and dragging moves the canvas.
+starts a new line, and Escape in that field drops the mark and the text typed in it. Click a number to open its note again. Click the lit
+tool or press Escape to turn it off, and dragging moves the canvas. Turning a tool off, or switching to
+the other one, drops a mark you have not typed a note for. A mark with a note typed stays.
 
-Play turns the lit tool off, so the board takes your clicks. Turn Draw or Select back on to mark the
-playing board where it is, without leaving it, and turn the tool off again to go on using it. Escape
-stops the board.
+Each press of Escape undoes one thing. In the middle of a drag it drops that line or box, and the tool
+stays on. If you typed a note and then clicked back on the canvas, the first press clears the text and
+the second drops the mark and turns the tool off.
+
+Play turns the lit tool off, so the board takes your clicks, and drops a mark you have not typed a
+note for. Turn Draw or Select back on to mark the
+playing board where it is, without leaving it. A click on the page's own button, link or field still
+works, and you can type in a field you clicked. A drag marks, and in Select a click on anything else
+picks it. Turn the tool off to hover, scroll or drag inside the page, to open a dropdown list, or
+to start sound.
+With a tool on, Escape turns the tool off and the board plays on. The next press stops the board.
 
 The field at the bottom is for the artifact as a whole. Paste or drop pictures into it, and each
 becomes a note of its own. Your notes stack above the field, and a click on one moves the view to its
@@ -172,26 +207,43 @@ installed on that host. Pick **Task's agent** there to have the task's own agent
 - It only draws. A note that asks for a code change gets a drawing of the change. Claude and Droid are
   refused when they try to edit a file outside their drawing folder.
 - The task's own agent sends it work too. Ask that agent for a mockup, and it passes the request on.
-- The bar under the message field names it, with its model, effort and permissions, and shows whether
-  it is working. Click the bar to see its terminal or answer a question it asks. Drag the drawer's top
-  edge to resize it.
+- The bar under the message field names it, with its model, effort and permissions, and how long its
+  turn took. The time counts up while it works, then stays until its next turn. Click the bar to
+  see its terminal or answer a question it asks. Drag the drawer's top edge to resize it.
 - It remembers its conversation across a pause and a restart. It ends when you close the task and its
   turn is done, and starts again when you come back. It forgets the conversation when the task moves
   to Done or To Do or is deleted.
 - A task in To Do or Done takes no notes for it. The send is refused and your notes stay, so move the
   task first.
+- If its shell is slow to start, a send can be refused because the agent is still starting. Your notes
+  stay, so send them again.
 
-While it works, the task's card shows it working.
+While it works, the canvas has a line in your theme's accent color all the way around it, its dots take
+that color too, and the message box says "Designer is working. Send a message". The bar shows a green
+ring beside its name. The line and the dots breathe slowly, and stand still with Animations off. A
+PDF shows the line alone. You can draw, pan and send as usual.
+
+When its turn ends the line goes, and the mark in the bar turns amber: an envelope when it is done, and
+a speech bubble or a shield when it asks something. None of this follows the task's own agent. With the
+view closed, the badge on the **Artifacts** button is green while the Designer works. The task's card
+shows the Designer working once the task's own agent has ended its turn. The window's Pause button
+stops the task's agent, so it stays gray while only the Designer is busy.
 
 ### A served build for the Design agent
 
 A project can name a serve command in `kangentic.json` (`serve`, in
 [board config](../settings/board-config.md#serve)). When a task's Design agent starts, Kangentic runs
-that command in the task's worktree on a port it reserves for the task, waits up to 5 minutes for the
-port to listen, and opens the task's Browser pane on the page behind the terminal. No window comes to
-the front. The Design agent then captures the real page with `kangentic_artifact_kit`, and the build
-the capture comes from is keyed by the worktree's commit, plus a hash of its uncommitted changes when
-it has any.
+that command in the task's worktree on a port it reserves for the task and waits up to 5 minutes for
+the port to listen. The Design agent then captures the real page with `kangentic_artifact_kit`, and
+the build the capture comes from is keyed by the worktree's commit, plus a hash of its uncommitted
+changes when it has any.
+
+The Design agent looks at that page in a hidden browser of its own, never in the task's Browser
+pane. Your pane keeps its page, its size and its address while a design is drawn, the task's own
+agent can use it at the same time, and the Browser button and the card's globe light only for the
+task's own browser. The hidden page opens when the Design agent first needs it and closes when its
+turn ends. It shares the task's sign-ins: when the app asks the Design agent to sign in, it stops
+and asks you to sign in at that address in the task's Browser pane, then tries again.
 
 - The command runs in a hidden shell. It takes no agent slot, and it never makes the task read as
   working or holds an On agent turn end automation. Its processes carry the task's tag, so moving the
@@ -214,15 +266,30 @@ it has any.
 - a code for every option: A1, A2, A3 on the first board, B1, B2 on the next, so you can answer "A2"
 - one option marked **Recommended**
 - a quick sketch first, then a save after each pass, so you watch the canvas come together
+- a check of every version against what it shows before the turn ends, with a close-up row for a change too small to see at fit size
+- a code sample for each option when options differ in code, one table when behavior depends on several conditions, and one board of every state for a screen with more than three
+- a live prototype for a decision about motion, which you run with Play. Its options are buttons above the view, and the agent checks it in a hidden page, never in your Browser pane
 
-Edit the guide and the next message carries the new one. A column can give its agent the guide before
+The guide learns from your notes. When a note says how designs should be presented in general, such as
+"always put the recommended option first", the agent that draws also saves it as a rule, and a
+notification says what changed. Click it to see the rule in Settings. A note the task's agent passes on
+for you never makes a rule. You can also ask for one in a Command Terminal: "add this to the design
+guide".
+
+Settings lists each change against Kangentic's own guide, with **Undo** beside it, and **Full text** is
+the whole guide to edit by hand. When an update brings a new default guide, your changes stay on top of it.
+An agent that already has the guide keeps the one it has. New conversations get the changed one.
+
+A column can give its agent the guide before
 the first drawing, with `{{design_guide}}` in the column's message.
 
 ## Versions
 
 Each turn of the agent makes one version. Its first save in a turn makes v3, and its later saves that
-turn replace v3. A new save shows in place of the one before, and the canvas stays where you left it:
-only you move it. With Fit width or Fit view on, the new version is fitted again from the same spot.
+turn replace v3. A new save shows in place of the one before, and the board that fills most of the view
+stays where it is on screen. If that board was settled and moved to the end, or is gone, the next board
+takes its spot at the same zoom. With Fit width or Fit view on, the new version is fitted again from the
+same spot. A board's own Fit stays on unless that board moved or is gone.
 
 Click the version beside the name to pick another one, or to delete one. **Delete previous versions**
 removes every version older than the one showing. A share icon marks the version that is on the web.
@@ -241,7 +308,7 @@ under each note it passed on.
 
 ## Copy a picture
 
-**Copy** on the tab at a board's top right puts that board on the clipboard as a picture, at its own size. To
+**Copy** on a board's tab puts that board on the clipboard as a picture, at its own size. To
 copy part of one, pick it with Select, right-click it and choose **Copy image**. A card in the
 overview and a card in the Timeline have Copy image on a right-click too.
 
@@ -283,7 +350,7 @@ and the agent. Closing that window closes the task.
 | A copied page shows a sign-in page | Press Play, sign in, and press Escape |
 | claude.ai did not show its boards in time | The earlier copy stays. Open the overview to copy it again |
 | A Markdown artifact from claude.ai opens the real page and saves no copy | That kind cannot be copied. Save its text as a `.md` file and drop the file in |
-| The Designer has stopped to ask something | Click the bar under the message field and answer in its terminal |
+| The Designer has stopped to ask something (a speech bubble or a shield in its bar) | Click the bar under the message field and answer in its terminal |
 
 ## More
 

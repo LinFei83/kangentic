@@ -264,6 +264,11 @@ msgstr "Relace {count} min"
 msgid "{days}d"
 msgstr "{days} d"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "Položku {entryName} v této složce nelze odstranit."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {Nepodařilo se zastavit # proces z {taskCount
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {Nepodařilo se zastavit # proces z {taskCount, plural, one {# úlohy} few {# úloh} many {# úlohy} other {# úloh}}.} few {Nepodařilo se zastavit # procesy z {taskCount, plural, one {# úlohy} few {# úloh} many {# úlohy} other {# úloh}}.} many {Nepodařilo se zastavit # procesu z {taskCount, plural, one {# úlohy} few {# úloh} many {# úlohy} other {# úloh}}.} other {Nepodařilo se zastavit # procesů z {taskCount, plural, one {# úlohy} few {# úloh} many {# úlohy} other {# úloh}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} je stále na disku."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Výstraha"
 msgid "Change not saved to disk"
 msgstr "Změna nebyla uložena na disk"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Zkontrolujte v terminálu, zda úvodní zpráva dorazila."
@@ -821,7 +831,7 @@ msgstr "Místo, kde úloha čeká, se nepodařilo změnit"
 msgid "Couldn't check account"
 msgstr "Účet nelze ověřit"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Větev se nepodařilo přepnout (checkout)"
 
@@ -834,6 +844,11 @@ msgstr "Úlohu se nepodařilo dokončit"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "Pracovní postup se nepodařilo vytvořit"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Složku projektu se nepodařilo odstranit"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Úlohy se nepodařilo smazat"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "Pracovní postup se nepodařilo odstranit"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Složku worktree se nepodařilo odstranit"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "Agenta pracovního postupu se nepodařilo obnovit"
 msgid "Couldn't run again"
 msgstr "Opakované spuštění se nezdařilo"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "Prompt se nepodařilo spustit"
@@ -1819,7 +1839,7 @@ msgstr "Projekt není k dispozici"
 msgid "Projects"
 msgstr "Projekty"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "Doručení promptu je nejisté"
@@ -2098,6 +2118,11 @@ msgstr "Stále se připravuje: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Stále běží: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Nejprve zastavte některý terminál."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Tohoto hostitele používá jiná instalace Kangentic ({ownerName})."
 msgid "This project is no longer in Kangentic."
 msgstr "Tento projekt už v Kangentic není."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

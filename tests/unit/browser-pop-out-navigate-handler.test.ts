@@ -62,8 +62,9 @@ vi.mock('../../src/main/browser/browser-pane-registry', () => ({
 
 vi.mock('../../src/main/browser/browser-lane-manager', () => ({
   destroyLane: vi.fn(),
-  laneTaskIds: vi.fn(() => []),
+  offscreenSurfaces: vi.fn(() => []),
   setLaneChangeListener: vi.fn(),
+  setLaneClosedItselfListener: vi.fn(),
 }));
 
 vi.mock('../../src/main/pop-out/pop-out-window-manager', () => ({

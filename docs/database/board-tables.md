@@ -161,7 +161,7 @@ Per-column session model (two orthogonal axes; see `src/shared/types.ts` and [Is
 | created_at | TEXT | NOT NULL | |
 | updated_at | TEXT | NOT NULL | |
 
-Indexes: `idx_tasks_swimlane_position` on (swimlane_id, position), `idx_tasks_display_id` on (display_id) UNIQUE, `idx_tasks_session_id` on (session_id), `idx_tasks_external` on (external_source, external_id), `idx_tasks_workflow` on (workflow_id).
+Indexes: `idx_tasks_swimlane_position` on (swimlane_id, position), `idx_tasks_display_id` on (display_id) UNIQUE, `idx_tasks_session_id` on (session_id), `idx_tasks_external` on (external_source, external_id), `idx_tasks_workflow` on (workflow_id), `idx_tasks_archived` on (archived_at, id, labels) WHERE `archived_at IS NOT NULL`.
 
 Valid permission_mode values: `default`, `plan`, `acceptEdits`, `dontAsk`, `bypassPermissions`,
 `auto`, or NULL when the task pins none. A set value outranks the column's for the task's whole
@@ -215,7 +215,9 @@ through `parseLocalArtifactSummaries`, which drops a malformed entry. See
 [Artifact tools](../integrations/mcp-server/artifact-tools.md).
 
 `design_agent_conversation` is the conversation the task's Design agent last had (#1370), a JSON
-object `{ agentName, agentSessionId, sessionId, cwd, cliTarget, accountId }`, or NULL. The next
+object `{ agentName, agentSessionId, sessionId, cwd, cliTarget, accountId, lastTurnMs }`, or NULL.
+`lastTurnMs` is how long its last turn took, for the Designer bar. It is null while one runs, before
+the first ends, and after one that the session's end cut off. The next
 Design agent for the task resumes it when the same agent in the same place still has it
 (`src/main/artifacts/design-agent-conversation.ts`). Written once the agent has had a message, and
 cleared at Done, a To Do reset and a delete. `setDesignAgentConversation` writes it and leaves
@@ -224,7 +226,9 @@ cleared at Done, a To Do reset and a delete. `setDesignAgentConversation` writes
 
 `worktree_folder` is the DIRECTORY NAME of the task's worktree, written once and never rewritten
 (`TaskRepository.setWorktreeFolder` guards on `worktree_folder IS NULL`). New tasks get
-`String(display_id)`; tasks predating that scheme keep their legacy `<slug>-<taskId8>` name. Whenever
+`String(display_id)`, or `<display_id>-<taskId8>` when another installation's worktree holds the
+number; tasks predating that scheme keep their legacy `<slug>-<taskId8>` name. On an SSH
+host it is the name the host picked, and a To Do reset there clears it (`clearWorktreeFolder`). Whenever
 `worktree_path` is non-null, `basename(worktree_path)` equals it. See
 [Worktree lifecycle](../architecture/worktrees/worktree-lifecycle.md#worktree-directory-naming) for why the name has to be
 stored rather than recomputed.

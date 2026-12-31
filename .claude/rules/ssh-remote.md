@@ -77,7 +77,7 @@ process, a path tested against the wrong disk, an environment that overwrites th
   resumes another conversation. An export's position is the compact JSON before a message, never a byte of the
   file, which is a new file each time, so a cursor holds from one export to the next.
 - **A worktree on a host is made by the host's git, and the folder here is a stand-in.** A task's
-  worktree is `<project folder on the host>/.kangentic/worktrees/<n>`, made, counted and removed by
+  worktree is `<project folder on the host>/.kangentic/worktrees/<n>` (`<n>-<id8>` when `<n>` is taken), made, counted and removed by
   one `sh` script the helper runs (`remote-worktrees.ts`), reached through `WorktreeManager`'s
   delegate (`git/remote-worktree.ts`) so every caller that builds a manager works for a remote
   project. This computer holds an empty folder at the same path under the shell folder, which the
@@ -87,6 +87,16 @@ process, a path tested against the wrong disk, an environment that overwrites th
   before it is sent, and a task title never reaches the shell as code (every value is an argument).
   A removal is forced only because the Done move asks the host for the uncommitted count first
   (`probePendingChanges`), and a host that cannot answer reads as "there are changes".
+- **A worktree folder on a host is a task's only when the host proves it.** Two installations can share a
+  folder on a host and number their tasks alike (#1194), so the folder's name proves nothing. The task's id is
+  in `kangentic-task` in the worktree's git admin folder, and `owner_of` in `remote-worktrees.ts` is the one
+  reader. Never clear, reuse, count, remove or start an agent in a worktree without its answer, never read
+  "could not ask" as ours, and pass the task (`WorktreeOwner`, with the branch on the row, never one read from
+  the folder) to every removal. A new folder is claimed with `mkdir` and no `-p`, and a claim is undone with
+  `rmdir`, never `rm -rf`. A first creation claims an empty `<n>-<id8>` over a minute old again, since it names
+  the task, and never an empty `<n>`. A removal deletes `.git` last, or a retry could not prove the rest is
+  ours. A recorded folder never changes while a conversation is filed under it: refuse with
+  `WorktreeNotOursError`.
 - **A git read for a project on a host runs on the host, and a host that cannot answer is an error,
   never an empty answer.** `gitAt`, `runGitWithTimeout` and `readGitObject` each ask the
   resolver in `git/remote-git.ts` first, so a folder under a remote project's shell folder reaches `HostGit`
@@ -100,6 +110,15 @@ process, a path tested against the wrong disk, an environment that overwrites th
 - **A drop is a state, never an exit.** The link reports `remoteLink`, and agents on the host keep
   running. A session ends only when the host reports its exit, or reports it gone after a restart
   (`remoteSessions`, `lost`), which resumes it through the recovery path.
+- **A let-go terminal is ended only when it blocks its task's next start.** It is one this app still has a
+  handle for and no session uses: no row holds it, no spawn or take-back is under way for its session (a
+  cancelled spawn whose PTY was killed is not under way), and no `running` record names it. The settler
+  (`live-spawn-refusal.ts`, Sentry DESKTOP-6S) sends the ordinary kill when none was sent, waits
+  `KILL_GRACE_MS` from it, and only then hangs it up by pid, asking again whether it is still let go of once
+  the host has answered. A terminal the host says is gone is settled here only after its own exit has had time
+  to arrive, since the host sends the session's last hook records ahead of it. `remove()` leaves the host's
+  session until the exit, and the link hub keeps a PTY's route until its exit, whatever became of its session,
+  so a kill always reaches the host.
 - **A drop is not silence either.** Anything that reads quiet as "stuck" or "idle" asks whether the
   session's link is down first. The activity watchdog takes `isActivityHeld`, the idle sweep takes
   `isIdleTimeoutExempt`, and `noteLinkRestored` wipes the outage from their clocks when the link
@@ -313,6 +332,9 @@ process, a path tested against the wrong disk, an environment that overwrites th
   Debian 10; link 10 of 10 and quit 11 of 11 through a jump host. The `artifacts` client (a remote
   project's artifact store on the host, #1370) passed 24 of 24 on all three on 2026-12-12, and runs in
   `ssh-rig.yml`.
+- **Tests (let-go terminals):** `tests/unit/live-spawn-refusal.test.ts` pins the settler's steps over a fake
+  clock, and `tests/unit/session-manager-remote-spawn.test.ts` which terminals count as let go, the kill, the
+  settled exit, and a removal during an unanswered spawn, through the real manager, router, link and helper.
 - **Tests (spawn):** `tests/unit/session-spawn-flow.test.ts` (the remote block) and
   `tests/unit/remote-spawn.test.ts` pin the shell, cwd, environment, graceful-close platform and
   quoting. `tests/unit/remote-helper-host-ops.test.ts` pins the login-shell flags, the host's own
@@ -338,8 +360,11 @@ process, a path tested against the wrong disk, an environment that overwrites th
 - **Tests (worktrees):** `tests/unit/remote-worktrees.test.ts` pins the script's arguments and the answer's
   reading (a refusal, a timeout, a shell with no marker, a count it cannot read as zero), the path check,
   the stand-in, `WorktreeManager`'s delegation (no local script, copy or link), and, with a POSIX shell and
-  git, the real script on real repositories: two tasks with two checkouts, the base fallbacks, a husk, a
-  nested worktree, a branch kept after removal, and a hostile title.
+  git, the real script on real repositories: two tasks with two checkouts, the base fallbacks, a nested
+  worktree, a branch kept after removal, a hostile title, a husk that is never deleted, and two installations
+  on one folder (creation, simultaneous creation, reuse, count, a cut-short removal, a switched branch, an
+  unmarked worktree). `delete-task-worktree.test.ts` and `task-move-stale-branch-cleanup.test.ts` pin that a
+  task takes no branch from, and loses no branch over, a folder that is not its own.
 - **Tests (git reads):** `tests/unit/remote-host-git.test.ts` pins the directory mapping (longest shell
   folder, never a sibling), that git's arguments stay arguments, every shape of an answer that did not come, that
   `gitAt` and `runGitWithTimeout` never start this computer's git for a remote folder, and,
@@ -433,10 +458,12 @@ process, a path tested against the wrong disk, an environment that overwrites th
   others alone; `tests/unit/remote-hosting-status.test.ts` that the hook fires once per host per run.
 - **Test (link down):** `tests/unit/remote-link-down-no-mutation.test.ts` runs cold-open recovery
   with the host out of reach and asserts a paused remote task stays paused, whether the resume fails
-  to prepare (the case a down link reaches) or the spawn throws, a fresh start included, and that a local fresh start that throws
-  still retires its record. A PTY spawn that reaches the host and fails resolves as an exited session
+  to prepare (the case a down link reaches) or the spawn throws, a fresh start included, that a local
+  fresh start that throws still retires its record, and that a resume starts nothing in a worktree the
+  host says is not the task's or cannot answer for (`auto-spawn-first-spawn-lock-wiring.test.ts` pins
+  the same for auto-spawn). A PTY spawn that reaches the host and fails resolves as an exited session
   for local and remote alike, and is not covered.
-  **Gap:** the other board operations (prune, stale-resource cleanup, auto-spawn) have no remote
+  **Gap:** the other board operations (prune, stale-resource cleanup) have no remote
   test yet. A remote task's worktree path is an empty stand-in folder here, which exists, and that is
   what keeps them from demoting it: nothing proves the host's worktree absent, and `pathPresence`
   over `existsSync` is otherwise held by review. Do not delete the stand-in without the host's

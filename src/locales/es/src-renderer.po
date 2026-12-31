@@ -264,6 +264,11 @@ msgstr "Sesión de {count} min"
 msgid "{days}d"
 msgstr "{days} d"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "{entryName}, dentro de esta carpeta, no se puede eliminar."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {No se pudo detener # proceso de {taskCount, p
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {No se pudo detener # proceso de {taskCount, plural, one {# tarea} many {# de tareas} other {# tareas}}.} many {No se pudieron detener # de procesos de {taskCount, plural, one {# tarea} many {# de tareas} other {# tareas}}.} other {No se pudieron detener # procesos de {taskCount, plural, one {# tarea} many {# de tareas} other {# tareas}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} sigue en el disco."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Precaución"
 msgid "Change not saved to disk"
 msgstr "Cambio no guardado en disco"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Revisa el terminal para ver si llegó el mensaje inicial."
@@ -821,7 +831,7 @@ msgstr "No se pudo cambiar dónde espera la tarea"
 msgid "Couldn't check account"
 msgstr "No se pudo comprobar la cuenta"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "No se pudo cambiar a la rama"
 
@@ -834,6 +844,11 @@ msgstr "No se pudo completar la tarea"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "No se pudo crear el flujo de trabajo"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "No se pudo eliminar la carpeta del proyecto"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "No se pudieron eliminar las tareas"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "No se pudo eliminar el flujo de trabajo"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "No se pudo eliminar la carpeta del worktree"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "No se pudo reanudar el agente del flujo de trabajo"
 msgid "Couldn't run again"
 msgstr "No se pudo volver a ejecutar"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "No se pudo ejecutar el prompt"
@@ -1819,7 +1839,7 @@ msgstr "Proyecto no disponible"
 msgid "Projects"
 msgstr "Proyectos"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "Entrega del prompt no confirmada"
@@ -2098,6 +2118,11 @@ msgstr "Aún en preparación: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Aún en ejecución: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Primero detén un terminal."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Otra instalación de Kangentic está usando este host ({ownerName})."
 msgid "This project is no longer in Kangentic."
 msgstr "Este proyecto ya no está en Kangentic."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

@@ -14,6 +14,7 @@ vi.mock('../../src/main/analytics/error-reporting', () => ({ reportHandledError 
 const {
   createChokepointReporter,
   isExpectedFailure,
+  isNetworkFailure,
   isReported,
   markReported,
   pathFreeCopy,
@@ -72,6 +73,8 @@ describe('isExpectedFailure', () => {
       new (await import('../../src/main/remote/link/host-request-unanswered-error')).HostRequestUnansweredError('the host did not answer watchFiles within 15 s'),
       // A model file the host did not serve in time is the network or the host, never a defect.
       new (await import('../../src/main/transcription/models/download-model')).ModelDownloadUnavailableError('Timed out downloading https://models.example.test/model.onnx'),
+      // A page busy in its own code is the page, not a defect of the Browser pane driver.
+      new (await import('../../src/main/browser/cdp/page-read')).PageNotAnsweringError(),
     ];
     for (const error of constructed) {
       expect(EXPECTED_FAILURE_NAMES.has(error.name), error.name).toBe(true);
@@ -111,6 +114,32 @@ describe('isExpectedFailure', () => {
   it('skips a bare fetch failure with no cause and a destroyed stream', () => {
     expect(isExpectedFailure(new TypeError('fetch failed'))).toBe(true);
     expect(isExpectedFailure(errnoError('ERR_STREAM_DESTROYED'))).toBe(true);
+  });
+
+  // Electron's `net.fetch` rejects with a plain Error whose whole message is the Chromium
+  // code, with no `code` and no `cause` (measured on Electron 45.7.0, Sentry DESKTOP-26).
+  it.each([
+    'ERR_NAME_NOT_RESOLVED', 'ERR_INTERNET_DISCONNECTED', 'ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_TIMED_OUT',
+    'ERR_NETWORK_CHANGED', 'ERR_PROXY_CONNECTION_FAILED', 'ERR_CERT_AUTHORITY_INVALID',
+  ])('skips the net.fetch network failure net::%s', (code) => {
+    expect(isExpectedFailure(new Error(`net::${code}`))).toBe(true);
+    expect(isExpectedFailure(new Error('wrapped', { cause: new Error(`net::${code}`) }))).toBe(true);
+  });
+
+  it.each([
+    'net::ERR_UNSAFE_PORT', 'net::ERR_INVALID_URL', 'net::ERR_UNKNOWN_URL_SCHEME', 'net::ERR_BLOCKED_BY_CLIENT',
+    'net::ERR_FILE_NOT_FOUND', 'net::ERR_FAILED', 'net::ERR_SOMETHING_NEW',
+    'could not load: net::ERR_NAME_NOT_RESOLVED',
+  ])('still reports %s, which is no network failure of net.fetch', (message) => {
+    expect(isExpectedFailure(new Error(message))).toBe(false);
+  });
+
+  // The Chromium code counts only as the whole story of a plain Error: a code or another class means another failure.
+  it('does not take a listed net:: message for a network failure on an error with a non-network code or another class', () => {
+    const message = 'net::ERR_NAME_NOT_RESOLVED';
+    expect(isNetworkFailure(new Error(message))).toBe(true);
+    expect(isNetworkFailure(errnoError('EACCES', message))).toBe(false);
+    expect(isNetworkFailure(new TypeError(message))).toBe(false);
   });
 
   it('skips a refusal, an abort and the network', () => {
@@ -154,6 +183,16 @@ describe('isExpectedFailure', () => {
     const refLock = gitFailure("fatal: cannot lock ref 'refs/heads/main': Unable to create '/repo/.git/refs/heads/main.lock': File exists.\n");
     expect(refLock.gitCause).toBe('ref_lock');
     expect(isExpectedFailure(refLock)).toBe(false);
+  });
+
+  // Sentry DESKTOP-67, 8Y, 8Q, 91, 92: a Mac's git exits 69 and runs nothing until the license is accepted.
+  it('skips git waiting for the Xcode license, bare and wrapped one level, and keeps any other exit 69', async () => {
+    const { GitCommandError } = await import('../../src/main/git/git-command-error');
+    const gitFailure = (stderr: string) => new GitCommandError({ stdout: '', stderr, exitCode: 69 });
+    const refusal = gitFailure("You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license'.\n");
+    expect(isExpectedFailure(refusal)).toBe(true);
+    expect(isExpectedFailure(new Error('Worktree setup failed', { cause: refusal }))).toBe(true);
+    expect(isExpectedFailure(gitFailure('xcode-select: something else\n'))).toBe(false);
   });
 
   // Sentry DESKTOP-3D: a user's Post-Worktree Script that exited non-zero by itself is shown on the
@@ -260,6 +299,47 @@ describe('sendHandledFailure', () => {
     expect(tagsOf(2)).not.toHaveProperty('git_cause');
     expect(tagsOf(3)).not.toHaveProperty('git_cause');
     expect(JSON.stringify(reportHandledError.mock.calls.map((call) => [(call[0] as Error).message, call[1]]))).not.toContain('acme');
+  });
+
+  // Sentry DESKTOP-67 and 6B read `git_cause: other`, and only the launch report sent the
+  // OS's reason. It rides beside a git cause, so another class's `osReason` never does.
+  it('adds the OS reason a git failure or its cause carries, and never text in its place', () => {
+    const gitFailure = (osReason: string): Error => Object.assign(new Error('error: acme-billing'), { gitCause: 'other', osReason });
+    sendHandledFailure('task_move', gitFailure('filename_too_long'));
+    sendHandledFailure('task_move', new Error('wrapped', { cause: gitFailure('busy') }));
+    sendHandledFailure('task_move', gitFailure('Filename too long: acme-billing'));
+    sendHandledFailure('task_move', Object.assign(new Error('x'), { osReason: 'busy' }));
+
+    const tagsOf = (call: number): Record<string, string> => reportHandledError.mock.calls[call][1] as Record<string, string>;
+    expect(tagsOf(0)).toMatchObject({ git_cause: 'other', git_os_reason: 'filename_too_long' });
+    expect(tagsOf(1)).toMatchObject({ git_cause: 'other', git_os_reason: 'busy' });
+    expect(tagsOf(2)).not.toHaveProperty('git_os_reason');
+    expect(tagsOf(3)).not.toHaveProperty('git_os_reason');
+    expect(JSON.stringify(reportHandledError.mock.calls.map((call) => [(call[0] as Error).message, call[1]]))).not.toContain('acme');
+
+    // It describes one occurrence, so it does not split the once-per-run key.
+    const reporter = createChokepointReporter('git_stats');
+    expect(reporter.report(gitFailure('busy'))).toBe(true);
+    expect(reporter.report(gitFailure('io_error'))).toBe(false);
+  });
+
+  it('adds the kind of text git wrote, against its fixed list, and never text in its place', async () => {
+    const { GitCommandError } = await import('../../src/main/git/git-command-error');
+    const gitFailure = (stderr: string): Error => new GitCommandError({ stdout: '', stderr, exitCode: 128 });
+    sendHandledFailure('git_worktree', gitFailure('fatal: acme-billing\n'));
+    sendHandledFailure('git_worktree', new Error('wrapped', { cause: gitFailure('\n') }));
+    sendHandledFailure('git_worktree', Object.assign(new Error('x'), { stderrKind: 'acme' }));
+
+    const tagsOf = (call: number): Record<string, string> => reportHandledError.mock.calls[call][1] as Record<string, string>;
+    expect(tagsOf(0)).toMatchObject({ git_cause: 'other', git_stderr: 'fatal_line' });
+    expect(tagsOf(1)).toMatchObject({ git_cause: 'other', git_stderr: 'empty' });
+    expect(tagsOf(2)).not.toHaveProperty('git_stderr');
+    expect(JSON.stringify(reportHandledError.mock.calls.map((call) => [(call[0] as Error).message, (call[0] as Error).stack, call[1]]))).not.toContain('acme');
+
+    // It describes one occurrence, so it does not split the once-per-run key.
+    const reporter = createChokepointReporter('git_stats');
+    expect(reporter.report(gitFailure('fatal: x\n'))).toBe(true);
+    expect(reporter.report(gitFailure('\n'))).toBe(false);
   });
 
   // An az import call the server refused carries the Microsoft code (or `none`)

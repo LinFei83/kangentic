@@ -67,8 +67,9 @@ export type ReplyMessage =
   | { type: 'reply'; id: number; ok: true; result: unknown }
   /** `errorName` and `errorCode` keep the failure's class and errno across the
    *  process line, so main can tell a SQLite lock from a defect. Optional: an
-   *  older worker sends the message alone. */
-  | { type: 'reply'; id: number; ok: false; error: string; errorName?: string; errorCode?: string };
+   *  older worker sends the message alone. `dbFileExists` comes with a
+   *  `SQLITE_CANTOPEN` of one project's database: whether its file was there. */
+  | { type: 'reply'; id: number; ok: false; error: string; errorName?: string; errorCode?: string; dbFileExists?: boolean };
 
 /** macOS: the worker's App Nap activity would not load, begin, end or pass its self-check. */
 const RETRIEVAL_APP_NAP_FAILURE_CODE_LIST = ['app_nap_load', 'app_nap_begin', 'app_nap_end', 'app_nap_check'] as const;
@@ -76,6 +77,17 @@ const RETRIEVAL_APP_NAP_FAILURE_CODE_LIST = ['app_nap_load', 'app_nap_begin', 'a
 export type RetrievalAppNapFailureCode = (typeof RETRIEVAL_APP_NAP_FAILURE_CODE_LIST)[number];
 
 export const RETRIEVAL_APP_NAP_FAILURE_CODES: ReadonlySet<string> = new Set<RetrievalAppNapFailureCode>(RETRIEVAL_APP_NAP_FAILURE_CODE_LIST);
+
+/** How many of the packages a packaged app unpacks had no folder on disk (`unpacked-packages.ts`). */
+const UNPACKED_MISSING_BUCKET_LIST = ['0', '1', '2-4', '>=5'] as const;
+
+export type UnpackedMissingBucket = (typeof UNPACKED_MISSING_BUCKET_LIST)[number];
+
+/** Main checks a bucket against these before it becomes a tag, since a type stops at the wire. */
+export const UNPACKED_MISSING_BUCKETS: ReadonlySet<string> = new Set<UnpackedMissingBucket>(UNPACKED_MISSING_BUCKET_LIST);
+
+/** How loading a late extension into the databases already open ended: every one took it, or why one did not. */
+export type VecLateLoad = 'loaded' | VecLoadCause;
 
 /**
  * A failure the worker handled and main should hear of, by a fixed code. The
@@ -95,6 +107,12 @@ export interface HandledErrorMessage {
   /** Whether the folder that path names was there: the platform package
    *  (`sqlite-vec-windows-x64`), so a missing folder reads apart from a lone missing file. */
   dirExists?: boolean;
+  /** Packaged app, file missing: how many unpacked packages were missing at the failure. */
+  unpackedMissing?: UnpackedMissingBucket;
+  /** Packaged app, file missing: whether it was there after `VEC_RECHECK_DELAY_MS`. */
+  fileAppeared?: boolean;
+  /** The file came late: how its load into the open databases ended. Absent with none open. */
+  lateLoad?: VecLateLoad;
 }
 
 /** Something main should react to that the worker noticed on its own. */

@@ -8,10 +8,12 @@ import type { TaskMoveRepository } from '../db/repositories/task-move-repository
 import { SessionManager } from '../pty/session-manager';
 import { worktreeFolderFromPath } from '../git/worktree-folder';
 import { candidateWorktreePathsFor, legacyAutoBranchNameFor } from '../git/task-worktree-folder';
+import { isMarkedForAnotherTask } from '../git/worktree-task-mark';
 import { isWorktreeCreationInFlight } from '../git/worktree-creation-registry';
 import { clearWorktreeLinks } from '../git/worktree-links';
 import { removeWithRetry } from '../git/rm-with-retry';
 import { WorktreeManager, GitQueuePriority } from '../git/worktree-manager';
+import { worktreeOwnerOf } from '../git/remote-worktree';
 import { scheduleRemovedWorktreeDeletion } from '../git/removed-worktrees';
 import { isSpareWorktreeFolder } from '../git/spare-worktree';
 import { readLocalBranchSha } from '../git/worktree-head';
@@ -28,6 +30,7 @@ import type { VerifiedOwnership } from '../project-ownership/project-ownership';
 import { moveIntoSetAside, purgeExpiredSetAside, type SetAsideKind } from '../project-ownership/set-aside';
 import { reportHandledError } from '../analytics/error-reporting';
 import { sweepExpiredUploads } from '../mobile-bridge/uploads/upload-sweep';
+import { createOrphanWorktreeFacts, type OrphanWorktreeFacts } from './orphan-worktree-facts';
 
 
 /**
@@ -395,8 +398,12 @@ async function cleanBacklogTaskResources(
       }
       // A Backlog reset may already have cleared worktree_path, so probe every
       // directory this task could own - the legacy title-derived name, its pinned
-      // folder, and the numeric name a fresh creation would choose.
-      const candidateWorktreePaths = candidateWorktreePathsFor(task, projectPath);
+      // folder, and the numeric name a fresh creation would choose. A folder marked
+      // as another installation's task's is not one of them.
+      const candidateWorktreePaths: string[] = [];
+      for (const candidate of candidateWorktreePathsFor(task, projectPath)) {
+        if (!await isMarkedForAnotherTask(candidate, task.id)) candidateWorktreePaths.push(candidate);
+      }
       // Branches stay title-derived even though folders are numeric. Deriving this
       // from the folder name (as it used to) would silently stop cleaning stale
       // branches, inside a best-effort try/catch where nothing would report it.
@@ -608,9 +615,10 @@ export async function retryFailedDoneCleanups(
       try {
         removed = await worktreeManager.withLock(
           async () => {
-            const movedAside = await worktreeManager.moveWorktreeAside(current.worktree_path!, { timeoutMs: 3000 });
+            const movedAside = await worktreeManager.moveWorktreeAside(current.worktree_path!, { owner: worktreeOwnerOf(current), timeoutMs: 3000 });
             if (movedAside) return true;
             return worktreeManager.removeWorktree(current.worktree_path!, {
+              owner: worktreeOwnerOf(current),
               timeoutMs: 3000,
               removalProfile: 'fast',
               caller: 'startup_retry',
@@ -685,7 +693,9 @@ export async function pruneOrphanedDirectories(
   // setup (the Post-Worktree Script) ends, so one a creation still holds counts
   // as referenced too. A spare worktree is no task's until one adopts it, and its
   // own startup pass decides whether it stays (`SpareWorktreePool.sweep`), so this
-  // sweep never takes one.
+  // sweep never takes one. Nor one marked with a task this database does not have:
+  // two installations can share a folder on a host, and that one is the other's (#1194).
+  // Nor a git checkout with a name Kangentic does not make, because an agent or a person made it (#1396).
   const referencedWorktrees = new Set(
     allTasks.map(task => worktreeFolderFromPath(task.worktree_path)).filter((folder): folder is string => folder !== null),
   );
@@ -693,7 +703,7 @@ export async function pruneOrphanedDirectories(
     path.join(kangenticDir, 'worktrees'),
     (dirPath, name) => referencedWorktrees.has(name) || isWorktreeCreationInFlight(dirPath) || isSpareWorktreeFolder(name),
     'worktree',
-    { projectPath, taskCount, setAsideKind: 'worktrees', hasJunctions: true },
+    { projectPath, taskCount, setAsideKind: 'worktrees', hasJunctions: true, worktreeFacts: createOrphanWorktreeFacts(projectPath, allTasks) },
   );
 
   // Session directories: match by directory name (UUID). A live session's own id
@@ -805,6 +815,8 @@ interface PruneDirectoryOptions {
   /** Move entries aside rather than delete them, for what a person cannot rebuild. */
   setAsideKind?: SetAsideKind;
   hasJunctions?: boolean;
+  /** For worktrees: whose a folder is, by its mark or by git, and the counts a refusal reports. */
+  worktreeFacts?: OrphanWorktreeFacts;
 }
 
 /**
@@ -849,13 +861,17 @@ async function pruneDirectory(
       console.log(`[RESOURCE_CLEANUP] Skipping recently modified ${label} directory (grace period): ${entry.name}`);
       continue;
     }
+    if (await options.worktreeFacts?.keepsForMark(dirPath, entry.name)) continue;
+    if (await options.worktreeFacts?.keepsForeignWorktree(dirPath, entry.name)) continue;
     newestOrphanAgeMs = Math.min(newestOrphanAgeMs, ageMs);
     orphans.push(entry);
   }
 
-  if (wouldClearMostOf(orphans.length, directories.length)) {
+  // Folders kept as somebody else's are no part of the question, so they never hide that the rest would go.
+  const ownDirectoryCount = directories.length - (options.worktreeFacts?.keptCount() ?? 0);
+  if (wouldClearMostOf(orphans.length, ownDirectoryCount)) {
     console.warn(
-      `[RESOURCE_CLEANUP] Refused to clear ${orphans.length} of ${directories.length} ${label} directories: `
+      `[RESOURCE_CLEANUP] Refused to clear ${orphans.length} of ${ownDirectoryCount} ${label} directories: `
       + 'that is most of the folder, and this database may not be the one that made them',
     );
     // Once per folder kind per run: the sweep runs at every project open, and
@@ -871,6 +887,7 @@ async function pruneDirectory(
             directories: directories.length,
             newest_orphan_age: orphanAgeBucket(newestOrphanAgeMs),
             tasks: taskCountBucket(options.taskCount),
+            ...await options.worktreeFacts?.refusalCounts(orphans.map((orphan) => orphan.name)),
           },
         },
         ['orphan-sweep-refused', label],

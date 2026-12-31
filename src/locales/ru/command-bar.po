@@ -42,6 +42,11 @@ msgstr "Эта беседа открыта в терминале."
 msgid "Add terminal"
 msgstr "Добавить терминал"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "Управляет агент"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -233,11 +238,6 @@ msgstr "Она исчезнет из раздела «Ранее» и стане
 #, fuzzy
 msgid "Its process may still be running."
 msgstr "Его процесс может быть ещё запущен."
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "Остаётся активным, пока вы его не закроете"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 #, fuzzy

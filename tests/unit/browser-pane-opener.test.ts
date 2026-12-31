@@ -30,6 +30,8 @@ vi.mock('../../src/main/browser/browser-pane-registry', () => ({
     markDeliberateClose: vi.fn(),
     getByWebContentsId: vi.fn(),
     unregisterByWebContentsId: vi.fn(),
+    unregister: vi.fn(),
+    touch: vi.fn(),
   },
 }));
 vi.mock('../../src/main/browser/browser-pane-driver', () => ({
@@ -58,23 +60,43 @@ vi.mock('../../src/main/browser/browser-lane-manager', () => ({
 }));
 vi.mock('../../src/main/browser/passkey-guard', () => ({
   markAgentControl: vi.fn(),
+  forgetAgentControl: vi.fn(),
 }));
+// A Design agent's page has its own suite (design-browser.test.ts). Here it is
+// a seam: what the opener asks it to close, forget and recall.
+vi.mock('../../src/main/browser/design-browser', async () => {
+  const actual = await vi.importActual<typeof import('../../src/main/browser/design-browser')>(
+    '../../src/main/browser/design-browser',
+  );
+  return {
+    closeDesignBrowser: vi.fn(() => 1),
+    forgetDesignBrowser: vi.fn(() => 1),
+    rememberedDesignUrl: vi.fn(() => null),
+    // The real comparison: which address counts as a screen of the served build is the behavior under test.
+    isOnServer: actual.isOnServer,
+    isWebUrl: actual.isWebUrl,
+  };
+});
 
 import { browserPaneRegistry } from '../../src/main/browser/browser-pane-registry';
 import { withGuest, capabilityGate, validateNavigationUrl } from '../../src/main/browser/browser-pane-driver';
 import { browserUrlStore } from '../../src/main/browser/browser-url-store';
-import { openLane } from '../../src/main/browser/browser-lane-manager';
-import { markAgentControl } from '../../src/main/browser/passkey-guard';
+import { openLane, destroyLane } from '../../src/main/browser/browser-lane-manager';
+import { forgetAgentControl, markAgentControl } from '../../src/main/browser/passkey-guard';
+import { closeDesignBrowser, forgetDesignBrowser, rememberedDesignUrl } from '../../src/main/browser/design-browser';
 import {
   openPaneForCallerTask,
   closePanes,
   closeBrowserAfterPageClosed,
+  closeIdleBrowser,
   retirePageThatClosedItself,
   setBrowserPaneOpenerHost,
+  DESIGN_PAGE_REOPENED_NOTE,
+  DESIGN_BUILD_STARTING_DETAIL,
   type BrowserPaneOpenerHost,
 } from '../../src/main/browser/browser-pane-opener';
 import { IPC } from '../../src/shared/ipc-channels';
-import { commandTerminalBrowserOwner } from '../../src/shared/browser/browser-owner';
+import { commandTerminalBrowserOwner, designAgentBrowserOwner } from '../../src/shared/browser/browser-owner';
 import type { BrowserPaneOpenPurpose } from '../../src/shared/types';
 import {
   getBrowserPaneReason,
@@ -104,6 +126,7 @@ function pane(overrides: Record<string, unknown> = {}) {
     webContentsId: 11,
     url: 'http://localhost:5173',
     registeredAt: 0,
+    lastUsedAt: 0,
     kind: 'pane',
     alive: true,
     debuggerAttached: false,
@@ -147,10 +170,14 @@ function installHost(overrides: Partial<BrowserPaneOpenerHost> = {}): void {
       return true;
     },
     detailIsOpen: () => false,
-    taskAgentLive: () => true,
+    hasUnregisteredGuest: () => false,
+    designServedUrl: () => null,
+    designServeIsStarting: () => false,
     hasDetachedWindow: () => false,
     closeDetachedWindow: () => false,
     forgetSavedUrl: () => {},
+    saveUrl: () => {},
+    savedUrl: () => null,
     ...overrides,
   }));
 }
@@ -466,6 +493,37 @@ describe('openPaneForCallerTask', () => {
       expect(result).toMatchObject({ ok: false, error: { kind: 'pane-open-timeout' } });
     });
 
+    // The timeout once blamed the page in every case, so an agent whose pane never
+    // mounted looked for a fault in the address.
+    it('says the pane probably did not mount when the timeout finds no guest', async () => {
+      const hasUnregisteredGuest = vi.fn(() => false);
+      installHost({ hasUnregisteredGuest });
+      vi.mocked(browserPaneRegistry.waitForLivePane).mockResolvedValue(null as never);
+
+      const result = await openPaneForCallerTask(openInput('http://localhost:5173'));
+
+      expect(hasUnregisteredGuest).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+      if (result.ok) throw new Error('expected the open to time out');
+      expect(result.error.detail).toContain('No loading page was found');
+      expect(result.error.detail).toContain('probably did not mount');
+      expect(result.error.detail).not.toContain('slow');
+      expect(forgetAgentControl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+    });
+
+    it('says the page is still loading when the timeout finds its guest', async () => {
+      installHost({ hasUnregisteredGuest: () => true });
+      vi.mocked(browserPaneRegistry.waitForLivePane).mockResolvedValue(null as never);
+
+      const result = await openPaneForCallerTask(openInput('http://localhost:5173'));
+
+      if (result.ok) throw new Error('expected the open to time out');
+      expect(result.error.kind).toBe('pane-open-timeout');
+      expect(result.error.detail).toContain('still loading');
+      expect(result.error.detail).not.toContain('did not mount');
+      // Its page is on the way, and it is the agent's.
+      expect(forgetAgentControl).not.toHaveBeenCalled();
+    });
+
     it('leaves the pane open when its first drive fails, so a retry finds it', async () => {
       vi.mocked(browserPaneRegistry.waitForLivePane).mockResolvedValue({ sessionId: CALLER_SESSION } as never);
       vi.mocked(withGuest).mockResolvedValue({
@@ -488,6 +546,23 @@ describe('openPaneForCallerTask', () => {
       expect(result).toMatchObject({ ok: false, error: { kind: 'app-not-ready' } });
       // The seed still happened - only the push failed.
       expect(browserUrlStore.set).toHaveBeenCalledWith('/projects/app', CALLER_TASK, 'http://localhost:5173');
+      expect(forgetAgentControl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+    });
+
+    // With an offscreen page still up, a failed open is a reclaim that did not happen: the page
+    // is the agent's, and the pane that reclaims it later has to be armed.
+    it.each([
+      ['the push fails', () => false],
+      ['the pane never mounts', () => true],
+    ])('keeps the control of an offscreen page when %s', async (_label, send) => {
+      installHost({ send, hasUnregisteredGuest: () => false });
+      laneExistsForTask = true;
+      vi.mocked(browserPaneRegistry.waitForLivePane).mockResolvedValue(null as never);
+
+      const result = await openPaneForCallerTask(openInput('http://localhost:5173'));
+
+      expect(result.ok).toBe(false);
+      expect(forgetAgentControl).not.toHaveBeenCalled();
     });
   });
 
@@ -545,44 +620,289 @@ describe('openPaneForCallerTask', () => {
       expect(sent[0]).toMatchObject({ channel: IPC.BROWSER_PANE_OPEN_REQUEST, args: [PROJECT, ownerKey, 'for-user'] });
     });
 
-    it('opens offscreen at once when the task has no agent of its own', async () => {
-      // A Design agent on a To Do or paused task. Its window mounts a pane only
-      // beside the task's own terminal, so the push could only time out and the
-      // agent could never save the app's page as an Original.
-      installHost({ taskAgentLive: () => false });
-      vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([]);
-      vi.mocked(browserPaneRegistry.list).mockReturnValue([offscreenSurface({ sessionId: 'lane_abc12345' })] as never);
+    describe("a Design agent's hidden page (#1517)", () => {
+      const DESIGNER = designAgentBrowserOwner(CALLER_TASK);
+      const DESIGN_SESSION = 'sess-design';
+      const designInput = (url?: string, purpose: BrowserPaneOpenPurpose = 'own-work') => ({
+        ...openInput(url, purpose),
+        callerSessionId: DESIGN_SESSION,
+        callerTaskId: DESIGNER,
+      });
+      const designerPage = (overrides: Record<string, unknown> = {}) =>
+        offscreenSurface({ sessionId: 'lane_abc12345', taskId: DESIGNER, ownerSessionId: DESIGN_SESSION, ...overrides });
 
-      const result = await openPaneForCallerTask(openInput('http://localhost:5173', 'own-work'));
+      /** The task's own pane is live and shown, and the Designer has no page yet. */
+      function arrangeTaskPaneLive(): void {
+        vi.mocked(browserPaneRegistry.getByTaskId).mockImplementation(
+          ((taskId: string) => (taskId === CALLER_TASK ? [pane()] : [])) as never,
+        );
+        vi.mocked(browserPaneRegistry.list).mockReturnValue([pane(), designerPage()] as never);
+      }
 
-      expect(result).toMatchObject({ ok: true, data: { opened: true, offscreen: true, laneId: 'lane_abc12345' } });
-      expect(openLane).toHaveBeenCalledWith(
-        expect.objectContaining({ taskId: CALLER_TASK, ownerSessionId: CALLER_SESSION, url: 'http://localhost:5173' }),
+      beforeEach(() => {
+        vi.mocked(rememberedDesignUrl).mockReturnValue(null);
+      });
+
+      it("opens under the Designer's own key and never touches the task's pane, saved URL, mark or screen", async () => {
+        // Red before: the Designer resolved to the task, so this drove the task's
+        // live pane (a withGuest on the pane's handle) and rewrote its saved URL.
+        const taskExists = vi.fn(() => true);
+        installHost({ taskExists, detailIsOpen: () => true });
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput('http://localhost:5173'));
+
+        expect(result).toMatchObject({ ok: true, data: { opened: true, offscreen: true, laneId: 'lane_abc12345' } });
+        expect(openLane).toHaveBeenCalledWith(
+          expect.objectContaining({ taskId: DESIGNER, ownerSessionId: DESIGN_SESSION, url: 'http://localhost:5173' }),
+        );
+        expect(sent).toEqual([]);
+        expect(browserUrlStore.set).not.toHaveBeenCalled();
+        expect(browserUrlStore.get).not.toHaveBeenCalled();
+        expect(markAgentControl).not.toHaveBeenCalled();
+        expect(taskExists).not.toHaveBeenCalled();
+        expect(withGuest).not.toHaveBeenCalled();
+        expect(browserPaneRegistry.waitForLivePane).not.toHaveBeenCalled();
+      });
+
+      it('shows nothing for a for-user purpose either: the answer says offscreen', async () => {
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput('http://localhost:5173', 'for-user'));
+
+        expect(result).toMatchObject({ ok: true, data: { offscreen: true } });
+        expect(sent).toEqual([]);
+      });
+
+      it("never opens a Designer at a saved Browser URL, which is the task pane's (#1518)", async () => {
+        const savedUrl = vi.fn(() => 'http://localhost:4321/orders');
+        installHost({ currentProjectId: 'other-project', currentProjectPath: null, savedUrl });
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(result).toMatchObject({ ok: false, error: { kind: 'no-url' } });
+        expect(savedUrl).not.toHaveBeenCalled();
+        expect(openLane).not.toHaveBeenCalled();
+      });
+
+      it('with no url, opens where its last turn ended and says the page is a fresh load', async () => {
+        installHost({ designServedUrl: () => 'http://127.0.0.1:7123/' });
+        vi.mocked(rememberedDesignUrl).mockReturnValue('http://127.0.0.1:7123/settings');
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://127.0.0.1:7123/settings' }));
+        expect(result).toMatchObject({ ok: true, data: { note: DESIGN_PAGE_REOPENED_NOTE } });
+      });
+
+      describe('opened by a kit or Original capture', () => {
+        const captureInput = () => ({ ...designInput(undefined), forCapture: true });
+
+        it('opens the served build, not an address the last turn left on another site', async () => {
+          // The guide tells the Designer a capture opens the served page. Red before: it opened
+          // the other site, and the kit was built from that.
+          installHost({ designServedUrl: () => 'http://127.0.0.1:7123/demo/' });
+          vi.mocked(rememberedDesignUrl).mockReturnValue('https://example.com/pricing');
+          arrangeTaskPaneLive();
+
+          const result = await openPaneForCallerTask(captureInput());
+
+          expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://127.0.0.1:7123/demo/' }));
+          expect(result.ok === true && result.data.note).toBeUndefined();
+        });
+
+        it('goes back to the last screen of the served build, with the fresh-load note', async () => {
+          installHost({ designServedUrl: () => 'http://127.0.0.1:7123/demo/' });
+          vi.mocked(rememberedDesignUrl).mockReturnValue('http://localhost:7123/settings');
+          arrangeTaskPaneLive();
+
+          const result = await openPaneForCallerTask(captureInput());
+
+          expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:7123/settings' }));
+          expect(result).toMatchObject({ ok: true, data: { note: DESIGN_PAGE_REOPENED_NOTE } });
+        });
+
+        it('with no served build, opens the address the last turn left', async () => {
+          vi.mocked(rememberedDesignUrl).mockReturnValue('https://example.com/pricing');
+          arrangeTaskPaneLive();
+
+          await openPaneForCallerTask(captureInput());
+
+          expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://example.com/pricing' }));
+        });
+
+        it('opens nothing while the served build is still starting, and says to call again', async () => {
+          // Found live: the build was 4 s into starting, and the capture opened the other site
+          // the last turn left and filed it as the kit.
+          installHost({ designServeIsStarting: () => true });
+          vi.mocked(rememberedDesignUrl).mockReturnValue('https://example.com/pricing');
+          arrangeTaskPaneLive();
+
+          const result = await openPaneForCallerTask(captureInput());
+
+          expect(result).toMatchObject({ ok: false, error: { kind: 'served-build-starting', detail: DESIGN_BUILD_STARTING_DETAIL } });
+          expect(openLane).not.toHaveBeenCalled();
+        });
+
+        it("the Designer's own open is not held by a build that is still starting", async () => {
+          installHost({ designServeIsStarting: () => true });
+          vi.mocked(rememberedDesignUrl).mockReturnValue('https://example.com/pricing');
+          arrangeTaskPaneLive();
+
+          const result = await openPaneForCallerTask(designInput(undefined));
+
+          expect(result.ok).toBe(true);
+          expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://example.com/pricing' }));
+        });
+
+        it("the Designer's own open with no url still goes back to the other site", async () => {
+          installHost({ designServedUrl: () => 'http://127.0.0.1:7123/demo/' });
+          vi.mocked(rememberedDesignUrl).mockReturnValue('https://example.com/pricing');
+          arrangeTaskPaneLive();
+
+          await openPaneForCallerTask(designInput(undefined));
+
+          expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://example.com/pricing' }));
+        });
+      });
+
+      it("with nothing remembered, opens the task's served build, with no note", async () => {
+        const designServedUrl = vi.fn(() => 'http://127.0.0.1:7123/');
+        installHost({ designServedUrl });
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(designServedUrl).toHaveBeenCalledWith(CALLER_TASK);
+        expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://127.0.0.1:7123/' }));
+        expect(result.ok === true && result.data.note).toBeUndefined();
+      });
+
+      it('with no served build either, opens the project default', async () => {
+        arrangeTaskPaneLive();
+
+        await openPaneForCallerTask(designInput(undefined));
+
+        expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:3000' }));
+      });
+
+      it('with no address at all, says to pass one and opens nothing', async () => {
+        installHost({ browserOverrides: () => ({}) });
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(result).toMatchObject({ ok: false, error: { kind: 'no-url' } });
+        expect(result.ok === false && result.error.detail).toContain('kangentic_browser_open_pane');
+        expect(openLane).not.toHaveBeenCalled();
+      });
+
+      it('forgets a remembered address that no longer loads, so the next open is the served build', async () => {
+        vi.mocked(rememberedDesignUrl).mockReturnValue('http://127.0.0.1:7123/gone');
+        vi.mocked(openLane).mockResolvedValueOnce({ ok: false, kind: 'lane-load-failed', detail: 'refused' } as never);
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(result).toMatchObject({ ok: false, error: { kind: 'lane-load-failed' } });
+        expect(forgetDesignBrowser).toHaveBeenCalledWith(CALLER_TASK);
+      });
+
+      it.each(['lane-swept', 'pane-destroyed', 'surface-opening', 'surface-exists'])(
+        'keeps the remembered address when the open was interrupted (%s)',
+        async (kind) => {
+          vi.mocked(rememberedDesignUrl).mockReturnValue('http://127.0.0.1:7123/settings');
+          vi.mocked(openLane).mockResolvedValueOnce({ ok: false, kind, detail: 'cut short' } as never);
+          arrangeTaskPaneLive();
+
+          const result = await openPaneForCallerTask(designInput(undefined));
+
+          expect(result).toMatchObject({ ok: false, error: { kind, detail: 'cut short' } });
+          expect(forgetDesignBrowser).not.toHaveBeenCalled();
+        },
       );
-      expect(sent).toEqual([]);
-      expect(browserUrlStore.set).not.toHaveBeenCalled();
-    });
 
-    it('reads the project URL for a task with no agent of its own, since its project is open', async () => {
-      installHost({ taskAgentLive: () => false });
-      vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([]);
-      vi.mocked(browserPaneRegistry.list).mockReturnValue([offscreenSurface({ sessionId: 'lane_abc12345' })] as never);
+      it.each([
+        ['its own open', false],
+        ['a capture, with the served build still starting', true],
+      ])('says to retry while its page is still opening, on %s', async (_label, forCapture) => {
+        // The capture case: without the early answer it was told to wait for the build instead.
+        installHost({ designServeIsStarting: () => true });
+        laneExistsForTask = true;
+        vi.mocked(rememberedDesignUrl).mockReturnValue('http://127.0.0.1:7123/settings');
+        arrangeTaskPaneLive();
 
-      await openPaneForCallerTask(openInput(undefined, 'own-work'));
+        const result = await openPaneForCallerTask({ ...designInput(undefined), forCapture });
 
-      expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:3000' }));
-    });
+        expect(result).toMatchObject({ ok: false, error: { kind: 'surface-opening' } });
+        expect(openLane).not.toHaveBeenCalled();
+        expect(forgetDesignBrowser).not.toHaveBeenCalled();
+      });
 
-    it('keeps the page in place when that surface is already up, even with the task open', async () => {
-      installHost({ taskAgentLive: () => false, detailIsOpen: () => true });
-      vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([offscreenSurface()] as never);
-      vi.mocked(browserPaneRegistry.list).mockReturnValue([offscreenSurface()] as never);
+      it.each([
+        ['remembered', 'http://127.0.0.1:7123/settings'],
+        ['served', null],
+      ])('with another project open, reads no setting of it and opens the %s address', async (_label, remembered) => {
+        // The open project's Browser switch and default URL are not this project's.
+        const browserOverrides = vi.fn(() => ({ enabled: false, defaultUrl: 'http://localhost:3000' }));
+        installHost({
+          currentProjectId: 'other-project',
+          currentProjectPath: '/projects/other',
+          browserOverrides,
+          designServedUrl: () => 'http://127.0.0.1:7123/',
+        });
+        vi.mocked(rememberedDesignUrl).mockReturnValue(remembered);
+        arrangeTaskPaneLive();
 
-      const result = await openPaneForCallerTask(openInput(undefined, 'own-work'));
+        const result = await openPaneForCallerTask(designInput(undefined));
 
-      expect(result).toMatchObject({ ok: true, data: { opened: false, navigated: false, laneId: 'lane_standin1' } });
-      expect(withGuest).not.toHaveBeenCalled();
-      expect(sent).toEqual([]);
+        expect(browserOverrides).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ ok: true, data: { offscreen: true } });
+        expect(openLane).toHaveBeenCalledWith(
+          expect.objectContaining({ url: remembered ?? 'http://127.0.0.1:7123/' }),
+        );
+      });
+
+      it('answers with the page it already has, and opens no second one', async () => {
+        vi.mocked(browserPaneRegistry.getByTaskId).mockImplementation(
+          ((taskId: string) => (taskId === DESIGNER ? [designerPage()] : [pane()])) as never,
+        );
+        vi.mocked(browserPaneRegistry.list).mockReturnValue([pane(), designerPage()] as never);
+
+        const result = await openPaneForCallerTask(designInput(undefined));
+
+        expect(result).toMatchObject({ ok: true, data: { opened: false, navigated: false, laneId: 'lane_abc12345', offscreen: true } });
+        expect(openLane).not.toHaveBeenCalled();
+        expect(withGuest).not.toHaveBeenCalled();
+      });
+
+      it("refuses when the open project turned the Browser off, as the task's own open does", async () => {
+        installHost({ browserOverrides: () => ({ enabled: false, defaultUrl: 'http://localhost:3000' }) });
+        arrangeTaskPaneLive();
+
+        const result = await openPaneForCallerTask(designInput('http://localhost:5173'));
+
+        expect(result).toMatchObject({ ok: false, error: { kind: 'browser-pane-disabled' } });
+        expect(openLane).not.toHaveBeenCalled();
+      });
+
+      it("leaves the task's own agent driving the task's pane, under the task's key", async () => {
+        // The converse: a "fix" that sent every caller offscreen would pass the cases above.
+        arrangeTaskPaneLive();
+        runWithGuestBody();
+
+        const result = await openPaneForCallerTask(openInput('http://localhost:4000'));
+
+        expect(result).toMatchObject({ ok: true, data: { opened: false, navigated: true } });
+        expect(openLane).not.toHaveBeenCalled();
+        expect(withGuest).toHaveBeenCalledWith(
+          expect.objectContaining({ selector: expect.objectContaining({ sessionId: CALLER_SESSION, callerTaskId: CALLER_TASK }) }),
+          expect.any(Function),
+        );
+        expect(loadedUrls).toEqual(['http://localhost:4000']);
+      });
     });
 
     it('returns the EXISTING offscreen surface rather than opening a second one', async () => {
@@ -600,12 +920,58 @@ describe('openPaneForCallerTask', () => {
         data: { opened: false, navigated: false, url: 'http://localhost:4200', laneId: 'lane_standin1', offscreen: true },
       });
       expect(sent).toEqual([]);
+      // Asking for the page is a use of it, or the idle sweep closes it under this agent (#1518).
+      expect(browserPaneRegistry.touch).toHaveBeenCalledWith('lane_standin1');
+    });
+
+    describe('with no url and no live page, in a project that is not open (#1518)', () => {
+      const SAVED = 'http://localhost:4321/orders';
+
+      /** The other project is on screen, and the caller has no surface until one opens. */
+      function arrangeBackgrounded(savedUrl: BrowserPaneOpenerHost['savedUrl']): void {
+        installHost({ currentProjectId: 'other-project', currentProjectPath: null, savedUrl });
+        vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([]);
+        vi.mocked(browserPaneRegistry.list).mockReturnValue([offscreenSurface({ sessionId: 'lane_abc12345' })] as never);
+      }
+
+      it("opens offscreen at the address saved for the caller's own project and task", async () => {
+        const savedUrl = vi.fn(() => SAVED);
+        arrangeBackgrounded(savedUrl);
+
+        const result = await openPaneForCallerTask(openInput(undefined));
+
+        expect(result).toMatchObject({ ok: true, data: { opened: true, offscreen: true, url: SAVED } });
+        expect(savedUrl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+        expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: SAVED }));
+      });
+
+      it('lets an explicit url win over the saved one', async () => {
+        arrangeBackgrounded(() => SAVED);
+
+        await openPaneForCallerTask(openInput('http://localhost:5173'));
+
+        expect(openLane).toHaveBeenCalledWith(expect.objectContaining({ url: 'http://localhost:5173' }));
+      });
+
+      it('refuses a saved address the navigation policy refuses, and opens nothing', async () => {
+        arrangeBackgrounded(() => SAVED);
+        vi.mocked(validateNavigationUrl).mockReturnValue({
+          ok: false,
+          error: { kind: 'navigation-host-blocked', detail: 'blocked' },
+        } as never);
+
+        const result = await openPaneForCallerTask(openInput(undefined));
+
+        expect(result).toMatchObject({ ok: false, error: { kind: 'navigation-host-blocked' } });
+        expect(validateNavigationUrl).toHaveBeenCalledWith(SAVED, CONFIG);
+        expect(openLane).not.toHaveBeenCalled();
+      });
     });
 
     it('tells a backgrounded caller to pass a url rather than failing vaguely', async () => {
-      // The saved URL and project default live behind the project path, which is
-      // exactly what is unavailable here - so say that, and say the browser
-      // itself still works, instead of refusing with project-not-open.
+      // With no saved URL, only the project default is left, and that lives
+      // behind the open project's path - so say that, and say the browser itself
+      // still works, instead of refusing with project-not-open.
       installHost({ currentProjectId: 'other-project', currentProjectPath: null });
       vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([]);
 
@@ -613,7 +979,7 @@ describe('openPaneForCallerTask', () => {
 
       expect(result).toMatchObject({ ok: false, error: { kind: 'no-url' } });
       if (result.ok) throw new Error('expected a refusal');
-      expect(result.error.detail).toContain('the browser itself will open fine');
+      expect(result.error.detail).toContain('The browser itself will open fine');
     });
 
     it('prefers the VISIBLE pane over the offscreen surface when the project is open', async () => {
@@ -679,10 +1045,24 @@ describe('openPaneForCallerTask', () => {
       expect(browserUrlStore.set).not.toHaveBeenCalled();
     });
 
+    it("passes on the driver's note from the navigation of a live pane", async () => {
+      vi.mocked(withGuest).mockImplementation(async (_options, fn) => ({
+        ok: true,
+        data: await fn(fakeGuest as never),
+        note: 'The page was reset.',
+      }));
+
+      const result = await openPaneForCallerTask(openInput('http://localhost:7777'));
+
+      expect(result).toMatchObject({ ok: true, data: { navigated: true }, note: 'The page was reset.' });
+    });
+
     it('returns the existing pane untouched when no url is passed', async () => {
       const result = await openPaneForCallerTask(openInput(undefined));
       expect(result).toMatchObject({ ok: true, data: { opened: false, navigated: false } });
       expect(withGuest).not.toHaveBeenCalled();
+      // This path never reaches withGuest, so it marks the use itself (#1518).
+      expect(browserPaneRegistry.touch).toHaveBeenCalledWith(CALLER_SESSION);
     });
 
     it('pushes nothing on either warm path for own work, so no pane is shown or hidden', async () => {
@@ -913,6 +1293,7 @@ describe('retirePageThatClosedItself', () => {
 
     expect(getBrowserPaneReason(CALLER_TASK)).toBeNull();
     expect(browserPaneRegistry.unregisterByWebContentsId).toHaveBeenCalledWith(CLOSED_GUEST_ID, 'page-closed');
+    expect(forgetAgentControl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
     expect(forgetSavedUrl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
     expect(sent).toEqual([{ channel: IPC.BROWSER_PANE_CLOSE_REQUEST, args: [PROJECT, [CALLER_TASK]] }]);
   });
@@ -942,6 +1323,92 @@ describe('retirePageThatClosedItself', () => {
     expect(sent).toEqual([]);
     // Another surface's reason is not this guest's to clear.
     expect(getBrowserPaneReason(CALLER_TASK)).not.toBeNull();
+  });
+});
+
+// The idle sweep's close (#1518). It must read as a closed Browser that opens
+// again on the same page, never as a page that closed itself.
+describe('closeIdleBrowser', () => {
+  const forgetSavedUrl = vi.fn();
+  const saveUrl = vi.fn();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearAllBrowserPaneReasons();
+    sent = [];
+    installHost({ forgetSavedUrl, saveUrl });
+    vi.mocked(destroyLane).mockReturnValue(true);
+    vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([]);
+    vi.mocked(browserPaneRegistry.list).mockReturnValue([]);
+  });
+
+  it("closes a pane in the page's own project, keeps its address, and stands no lane up", () => {
+    setBrowserPaneReason(CALLER_TASK, { purpose: 'own-work', reason: 'checking', sessionId: CALLER_SESSION });
+
+    expect(closeIdleBrowser(pane({ projectId: 'proj-other', visibility: 'hidden' }) as never)).toBe(true);
+
+    expect(sent).toEqual([{ channel: IPC.BROWSER_PANE_CLOSE_REQUEST, args: ['proj-other', [CALLER_TASK]] }]);
+    expect(browserPaneRegistry.unregister).toHaveBeenCalledWith(CALLER_SESSION, 'idle-closed');
+    // The page's own project, not the open one.
+    expect(forgetAgentControl).toHaveBeenCalledWith('proj-other', CALLER_TASK);
+    expect(getBrowserPaneReason(CALLER_TASK)).toBeNull();
+    expect(forgetSavedUrl).not.toHaveBeenCalled();
+    expect(openLane).not.toHaveBeenCalled();
+  });
+
+  it('leaves a pane registered when no window is there to close it', () => {
+    installHost({ send: () => false });
+    setBrowserPaneReason(CALLER_TASK, { purpose: 'own-work', reason: 'checking', sessionId: CALLER_SESSION });
+
+    expect(closeIdleBrowser(pane({ visibility: 'hidden' }) as never)).toBe(false);
+
+    expect(browserPaneRegistry.unregister).not.toHaveBeenCalled();
+    expect(getBrowserPaneReason(CALLER_TASK)).not.toBeNull();
+    expect(forgetAgentControl).not.toHaveBeenCalled();
+  });
+
+  it("keeps the agent's control of an offscreen page that was not destroyed", () => {
+    vi.mocked(destroyLane).mockReturnValue(false);
+
+    expect(closeIdleBrowser(offscreenSurface() as never)).toBe(false);
+    expect(forgetAgentControl).not.toHaveBeenCalled();
+  });
+
+  it('saves the live address of an offscreen page before it goes, and closes no pane', () => {
+    const lane = offscreenSurface({ url: 'http://localhost:4200/stale' });
+    vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([lane] as never);
+    vi.mocked(browserPaneRegistry.list).mockReturnValue([
+      offscreenSurface({ url: 'http://localhost:4200/checkout' }),
+    ] as never);
+
+    expect(closeIdleBrowser(lane as never)).toBe(true);
+
+    expect(saveUrl).toHaveBeenCalledWith(PROJECT, CALLER_TASK, 'http://localhost:4200/checkout');
+    expect(destroyLane).toHaveBeenCalledWith('lane_standin1', 'idle-closed');
+    expect(forgetAgentControl).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+    expect(saveUrl.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(destroyLane).mock.invocationCallOrder[0]);
+    expect(sent).toEqual([]);
+  });
+
+  it('saves no address for an offscreen page that is not on the web', () => {
+    const lane = offscreenSurface({ url: 'about:blank' });
+    vi.mocked(browserPaneRegistry.getByTaskId).mockReturnValue([lane] as never);
+    vi.mocked(browserPaneRegistry.list).mockReturnValue([lane] as never);
+
+    expect(closeIdleBrowser(lane as never)).toBe(true);
+    expect(saveUrl).not.toHaveBeenCalled();
+  });
+
+  it("closes a Design agent's page through its own path, and never saves its address for the task", () => {
+    const designerPage = offscreenSurface({ taskId: designAgentBrowserOwner(CALLER_TASK) });
+
+    expect(closeIdleBrowser(designerPage as never)).toBe(true);
+
+    // The reason is what an agent still holding the page's handle is told.
+    expect(closeDesignBrowser).toHaveBeenCalledWith(CALLER_TASK, 'idle-closed');
+    expect(saveUrl).not.toHaveBeenCalled();
+    expect(destroyLane).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
   });
 });
 
@@ -1028,6 +1495,21 @@ describe('closePanes', () => {
     expect(sent[0]).toMatchObject({ channel: IPC.BROWSER_PANE_CLOSE_REQUEST, args: [PROJECT, [CALLER_TASK]] });
   });
 
+  it.each([
+    { surface: 'a pane', entry: pane({ projectId: 'proj-2', taskId: 'task-2' }) },
+    { surface: 'an offscreen page', entry: offscreenSurface({ projectId: 'proj-2', taskId: 'task-2' }) },
+  ])("ends the agent's control of $surface it closes, under the surface's own project and task", async ({ entry }) => {
+    vi.mocked(browserPaneRegistry.list).mockReturnValue([entry] as never);
+    vi.mocked(browserPaneRegistry.resolveTarget).mockReturnValue({
+      ok: true,
+      entry: { sessionId: entry.sessionId },
+    } as never);
+
+    await closePanes(closeInput({ sessionId: entry.sessionId, includeOtherProjects: true }));
+
+    expect(vi.mocked(forgetAgentControl).mock.calls).toEqual([['proj-2', 'task-2']]);
+  });
+
   it('does NOT let includeOtherProjects widen a bare call into another project', async () => {
     // includeOtherProjects widens `all` and an explicitly named target. Widening
     // the IMPLICIT default too would let resolveTarget's single-pane fallback
@@ -1097,6 +1579,54 @@ describe('closePanes', () => {
       CALLER_SESSION,
       'sess-c',
     ]);
+  });
+
+  describe("a Design agent's hidden page (#1517)", () => {
+    const DESIGNER = designAgentBrowserOwner(CALLER_TASK);
+    const designerPage = offscreenSurface({ sessionId: 'lane_design01', taskId: DESIGNER });
+
+    beforeEach(() => {
+      vi.mocked(browserPaneRegistry.listForProject).mockReturnValue({
+        panes: [pane(), designerPage],
+        otherProjectPaneCount: 2,
+        unknownProjectPaneCount: 0,
+      } as never);
+      vi.mocked(browserPaneRegistry.list).mockReturnValue([pane(), designerPage] as never);
+    });
+
+    it("a Designer's `all` closes its own page only, and names that scope", async () => {
+      // Red before: `all` from the Designer closed the task's pane too.
+      const result = await closePanes(closeInput({ callerTaskId: DESIGNER, all: true, includeOtherProjects: true }));
+
+      // The other projects' panes were not swept, though `includeOtherProjects` asked.
+      expect(result).toMatchObject({ ok: true, data: { scope: 'own-surface', otherProjectPaneCount: 2 } });
+      expect(browserPaneRegistry.listForProject).toHaveBeenCalledWith(PROJECT, DESIGNER);
+      expect(result.ok === true && result.data.closed.map((entry) => entry.sessionId)).toEqual(['lane_design01']);
+      expect(closeDesignBrowser).toHaveBeenCalledWith(CALLER_TASK);
+      expect(destroyLane).not.toHaveBeenCalled();
+      expect(sent).toEqual([]);
+      expect(browserPaneRegistry.markDeliberateClose).not.toHaveBeenCalled();
+    });
+
+    it("another caller's `all` leaves a Designer's page open under its turn", async () => {
+      const result = await closePanes(closeInput({ all: true }));
+
+      expect(result.ok === true && result.data.closed.map((entry) => entry.sessionId)).toEqual([CALLER_SESSION]);
+      expect(result).toMatchObject({ ok: true, data: { otherProjectPaneCount: 2 } });
+      expect(browserPaneRegistry.listForProject).toHaveBeenCalledWith(PROJECT, CALLER_TASK);
+      expect(closeDesignBrowser).not.toHaveBeenCalled();
+      expect(sent[0]).toMatchObject({ channel: IPC.BROWSER_PANE_CLOSE_REQUEST, args: [PROJECT, [CALLER_TASK]] });
+    });
+
+    it("another caller's `all` across every project leaves a Designer's page open too", async () => {
+      // This sweep reads every registered surface, not the listing that already hides the page.
+      const result = await closePanes(closeInput({ all: true, includeOtherProjects: true }));
+
+      expect(browserPaneRegistry.list).toHaveBeenCalled();
+      expect(result.ok === true && result.data.closed.map((entry) => entry.sessionId)).toEqual([CALLER_SESSION]);
+      expect(closeDesignBrowser).not.toHaveBeenCalled();
+      expect(destroyLane).not.toHaveBeenCalled();
+    });
   });
 
   it('reports a pane that did not close as skipped rather than claiming success', async () => {
@@ -1190,6 +1720,7 @@ describe('closePanes', () => {
         data: { closed: [], closedWindows: [{ projectId: PROJECT, taskId: CALLER_TASK }], skipped: [] },
       });
       expect(sent[0]).toMatchObject({ channel: IPC.BROWSER_PANE_CLOSE_REQUEST, args: [PROJECT, [CALLER_TASK]] });
+      expect(vi.mocked(forgetAgentControl).mock.calls).toEqual([[PROJECT, CALLER_TASK]]);
     });
 
     it('clears the reason of a detached window that has no pane entry', async () => {

@@ -264,6 +264,11 @@ msgstr "{count} perces munkamenet"
 msgid "{days}d"
 msgstr "{days} n"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "A mappában lévő {entryName} nem törölhető."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {{taskCount, plural, one {# feladat} other {# 
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {{taskCount, plural, one {# feladat} other {# feladat}}: # folyamatot nem sikerült leállítani.} other {{taskCount, plural, one {# feladat} other {# feladat}}: # folyamatot nem sikerült leállítani.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} még a lemezen van."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Vigyázat"
 msgid "Change not saved to disk"
 msgstr "A módosítás nincs lemezre mentve"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Ellenőrizze a terminálban, hogy megérkezett-e a nyitó üzenet."
@@ -821,7 +831,7 @@ msgstr "Nem sikerült módosítani, hol várakozzon a feladat"
 msgid "Couldn't check account"
 msgstr "Nem sikerült ellenőrizni a fiókot"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Nem sikerült kivenni az ágat"
 
@@ -834,6 +844,11 @@ msgstr "Nem sikerült befejezni a feladatot"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "Nem sikerült létrehozni a munkafolyamatot"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Nem sikerült törölni a projektmappát"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Nem sikerült törölni a feladatokat"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "Nem sikerült törölni a munkafolyamatot"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Nem sikerült törölni a worktree mappáját"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "Nem sikerült folytatni a munkafolyamat ügynökét"
 msgid "Couldn't run again"
 msgstr "Nem sikerült újra futtatni"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "Nem sikerült futtatni a promptot"
@@ -1819,7 +1839,7 @@ msgstr "A projekt nem érhető el"
 msgid "Projects"
 msgstr "Projektek"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "A prompt kézbesítése bizonytalan"
@@ -2098,6 +2118,11 @@ msgstr "Előkészítés folyamatban: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Még fut: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Előbb állítson le egy terminált."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Ezt a gazdagépet egy másik Kangentic-telepítés használja ({ownerNam
 msgid "This project is no longer in Kangentic."
 msgstr "Ez a projekt már nem szerepel a Kangenticben."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

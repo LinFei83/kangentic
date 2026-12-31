@@ -1,6 +1,7 @@
 import { webContents as electronWebContents } from 'electron';
 import { browserPaneRegistry, type BrowserPaneEntry, type PaneUnregisterReason } from './browser-pane-registry';
 import { openLane, destroyLane, destroyLanesForTask, hasLaneForTask } from './browser-lane-manager';
+import { forgetAgentControl, isUnderAgentControl } from './passkey-guard';
 import { isShuttingDown } from '../shutdown-state';
 
 /**
@@ -29,8 +30,8 @@ import { isShuttingDown } from '../shutdown-state';
  *
  * ## What happens instead
  *
- * When a user-visible pane unmounts while its task still has a live agent session,
- * main opens an offscreen LANE at the same URL and registers it under a NEW
+ * When a user-visible pane an agent controls unmounts while its task still has a live
+ * agent session, main opens an offscreen LANE at the same URL and registers it under a NEW
  * `lane_` handle for the same task. This is the task's SAME one surface in its
  * offscreen form, not a second one. An agent that omits `sessionId` resolves to
  * it through the ordinary caller-task rule, which ranks a lane right behind the
@@ -38,6 +39,14 @@ import { isShuttingDown } from '../shutdown-state';
  * instead of being retargeted: that handle now returns `surface-gone`, naming
  * the lane and saying that per-tab state did not carry over (the lane is a
  * fresh document in the same cookie jar).
+ *
+ * A pane only the person has used is never handed off, live agent or not
+ * (`isUnderAgentControl`, decision 58). A live session alone used to be enough, so
+ * popping out or docking a person's own page stood a lane up for it, and the lane
+ * marked the page as an agent's: the guest that came back had a debugger attached
+ * before it loaded. The cost, taken on purpose, is that a page the person took
+ * back with a click or a key no longer outlives its window. The agent opens it
+ * again when it needs it.
  *
  * The user's close is still honoured: the window really closes and its renderer
  * surface really goes away. What survives is a headless browser the agent owns.
@@ -83,7 +92,8 @@ const HANDOFF_REASONS: ReadonlySet<PaneUnregisterReason> = new Set([
 // So is `page-closed`: the page ended itself, like a tab closing, and loading
 // its URL again can rebuild a form it already sent (a mail compose link holds
 // the recipient, subject and body, so the lane showed the sent email with a
-// live Send button).
+// live Send button). And so is `idle-closed`: the sweep closed the page to free
+// its memory, and a lane would bring it straight back.
 
 function onPaneClosed(entry: BrowserPaneEntry, reason: PaneUnregisterReason, deliberate: boolean): void {
   if (!dependencies) return;
@@ -102,6 +112,8 @@ function onPaneClosed(entry: BrowserPaneEntry, reason: PaneUnregisterReason, del
   if (!entry.url) return;
   if (!entry.projectId) return;
   if (!dependencies.hasLiveSession(entry.taskId)) return;
+  // A page no agent controls is the person's: nothing of an agent's is lost with it.
+  if (!isUnderAgentControl(entry.projectId, entry.taskId)) return;
   if (hasLaneForTask(entry.taskId)) return;
 
   // `entry.projectId` and not the ambient current project: the pane may well be
@@ -117,12 +129,11 @@ function onPaneClosed(entry: BrowserPaneEntry, reason: PaneUnregisterReason, del
   })
     .then((result) => {
       // The liveness gate above, asked again once the lane is open: the agent
-      // can stop while the jar seed and the first load run, and a suspend (a
-      // Done move, or a Pause) never destroys its lanes. A Done move's
-      // `closeTaskWindows` ran before this lane was in the lane map, so this is
-      // the only place left to notice.
+      // can stop while the jar seed and the first load run, and a Pause's
+      // suspend never destroys its lanes, so this is the only place left to
+      // notice. A Done move cancels the open itself, through `closeTaskWindows`.
       if (result.ok && dependencies?.hasLiveSession(entry.taskId) !== true) {
-        destroyLane(result.laneId);
+        if (destroyLane(result.laneId)) forgetAgentControl(entry.projectId, entry.taskId);
         console.log(
           `[browser-pane] handoff task=${entry.taskId.slice(0, 8)} lane=${result.laneId} closed at once ` +
             '(the agent ended while the lane opened)',

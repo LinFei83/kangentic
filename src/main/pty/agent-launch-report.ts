@@ -27,7 +27,7 @@ import path from 'node:path';
 import which from 'which';
 import { trackEvent } from '../analytics/analytics';
 import { reportHandledError, type HandledReportLevel } from '../analytics/error-reporting';
-import { isReported, markReported, pathFreeCopy } from '../analytics/handled-report';
+import { gitCauseOf, gitOsReasonOf, gitStderrKindOf, gitSubcommandOf, isReported, markReported, pathFreeCopy } from '../analytics/handled-report';
 import { isShuttingDown } from '../shutdown-state';
 import { isAbortError } from '../shared/abort-utils';
 import { AgentUserSetupError, isUserConfigurationError, type UserSetupFailure } from '../../shared/error-reporting/user-configuration-error';
@@ -43,6 +43,7 @@ import type {
   SessionIdHookLoadPhase,
   SessionIdLoginEvidence,
   SessionIdStoreEvidence,
+  RendererChoiceSource,
   SpawnFolderTrust,
   SpawnHookTrust,
   SpawnPluginMajor,
@@ -56,6 +57,7 @@ import {
 import { cliIdentitySinceDetection, type CliIdentitySinceDetection } from '../agent/shared/cli-identity';
 import { cliVersionTag } from '../agent/shared/cli-version-tag';
 import { batchShimEnvironmentOf, batchShimGiveUpDetailOf, batchShimProgramsOf, isNpmShimCandidate, isWindowsBatchShim, shimProgramStateOf, type BatchShimGiveUpDetail } from '../agent/shared/npm-shim-target';
+import { isXcodeLicenseRefusal, type WorktreeLeft } from '../git/git-command-error';
 import { isPlainSetupScriptExit, WorktreeSetupScriptError } from '../git/worktree-errors';
 import { isAgentAccountKind } from '../../shared/agent/agent-accounts';
 import { isPermissionMode } from '../../shared/workflows/workflow-run-settings';
@@ -99,6 +101,8 @@ export type LaunchStage =
    * no screen the user answers (`reportStalledStart`). Sent at the stall, not at a later kill.
    */
   | 'start_stalled'
+  /** What became of a failed launch's one retry (`LaunchRetryOutcome`), after the launch's own report. */
+  | 'retry_outcome'
   /** A renderer's terminal port was not delivered. */
   | 'pty_port';
 
@@ -110,8 +114,36 @@ const LAUNCH_ERROR_NAMES: Readonly<Record<Exclude<LaunchStage, 'pty_spawn'>, str
   agent_exited: 'AgentLaunchAgentExitedError',
   abandoned: 'AgentLaunchAbandonedError',
   start_stalled: 'AgentLaunchStartStalledError',
+  retry_outcome: 'AgentLaunchRetryOutcomeError',
   pty_port: 'PtyPortDeliveryError',
 };
+
+/**
+ * What became of the one retry a failed launch may get (`recoverFailedLaunch` in
+ * `ipc/handlers/sessions.ts`), one word per way it can go.
+ *
+ * - `made`: the retry has a session. `AgentLaunchRecoveredError` or a report with `attempt=2` follows.
+ * - `start_failed`: the retry was tried and failed: its worktree, checkout or agent start, or a step before them.
+ * - `refused`: the retry was tried where no agent may start, such as a task moved to To Do.
+ * - `overtaken`: the retry was tried and a newer action on the task took over.
+ * - `pause_declined`: the failed launch was not parked, because the task had moved on.
+ * - `pause_failed`: parking it, or a step before the retry was decided, threw.
+ * - `resume_miss`: a resume whose CLI found no conversation, left unmarked, would get the same answer.
+ * - `not_allowed`: `SessionManager.mayRetryLaunch` said no. `attempt` and `output_class` say why.
+ * - `other_start`: another start owned the task by then, or the retry found its session running.
+ * - `stopped`: a person's own action on the task ended the retry before it was made.
+ */
+export type LaunchRetryOutcome =
+  | 'made' | 'start_failed' | 'refused' | 'overtaken'
+  | 'pause_declined' | 'pause_failed' | 'resume_miss' | 'not_allowed' | 'other_start' | 'stopped';
+
+/**
+ * Every value of the `retry` tag. Two are no outcome of a decided retry:
+ *
+ * - `recovered`: the retry's agent started (`AgentLaunchRecoveredError`).
+ * - `not_considered`: the CLI ran and named its own failure, so no retry was weighed.
+ */
+export type LaunchRetryTag = LaunchRetryOutcome | 'recovered' | 'not_considered';
 
 /** How a session ended, for a launch a person gave up on. */
 export type LaunchEndedBy = 'pause' | 'kill' | 'quit';
@@ -271,6 +303,7 @@ function resumeEvidenceTagsOf(session: ManagedSession): Record<string, string> {
     ...(evidence.transcriptMessages ? { resume_transcript_messages: evidence.transcriptMessages } : {}),
     // Which step of the proof that the conversation is gone refused (DESKTOP-7D).
     ...(evidence.goneCheck ? { resume_gone_check: evidence.goneCheck } : {}),
+    ...(evidence.previousEnd ? { resume_previous_end: evidence.previousEnd } : {}),
   };
 }
 
@@ -374,6 +407,22 @@ export function pluginMajorTagsOf(session: Pick<ManagedSession, 'pluginMajor'>):
   return { plugin_major: SPAWN_PLUGIN_MAJOR_WORDS.has(pluginMajor) ? pluginMajor : 'other' };
 }
 
+// A Record over the union, as above, so a new word fails typecheck until it is listed here.
+const RENDERER_CHOICE_WORDS: ReadonlySet<string> = new Set(Object.keys({
+  environment: true, settings: true, default: true,
+} satisfies Record<RendererChoiceSource, true>));
+
+/**
+ * Where the launch's renderer choice came from (`SpawnSessionInput.rendererFrom`), for an agent that says.
+ * A start that waited for an alternate screen its agent never drew then names where the choice was misread
+ * (DESKTOP-93). No tag for an agent that does not say.
+ */
+function rendererTagsOf(session: Pick<ManagedSession, 'rendererFrom'>): Record<string, string> {
+  const rendererFrom = session.rendererFrom;
+  if (rendererFrom === null || rendererFrom === undefined) return {};
+  return { renderer_from: RENDERER_CHOICE_WORDS.has(rendererFrom) ? rendererFrom : 'other' };
+}
+
 const HOOK_NODE_STATES: ReadonlySet<string> = new Set<HookNodeState>(['yes', 'login_shell', 'no', 'unknown']);
 
 /** The spawn's hook-node answer as a tag, `unknown` for hooks that run off this computer or a value from anywhere else. */
@@ -409,11 +458,11 @@ export function preflightTagsOf(input: {
 /**
  * True when anything shows the agent ran: its start hook, its first frame, an end
  * signal, a line its hooks wrote (a SessionEnd line among them), any other event,
- * or a session id it gave itself. The retry reads this,
- * so a run that left any of it is never started a second time. Any event includes
- * a stand-in Kangentic made with no hook behind it (`isSyntheticSessionEvent`),
- * such as the PTY tracker's Prompt for a session's first frame, which shell output
- * alone also produces. Counting it keeps the retry from ever running a prompt twice.
+ * or a session id it gave itself. Any event includes a stand-in Kangentic made with
+ * no hook behind it (`isSyntheticSessionEvent`), such as the PTY tracker's Prompt for
+ * a session's first frame or its idle after 3 s of silence, which shell output alone
+ * also produces. The sweep does not count a stand-in (`hasAgentOwnRunEvidence`). The
+ * retry counts one only once the shell ran the typed line (`launchOwesAgentSign`).
  */
 export function hasAgentRunEvidence(session: ManagedSession): boolean {
   return hasAgentOwnRunEvidence(session) || typeof session.agentHookObservedAt === 'number';
@@ -442,6 +491,36 @@ export function hasAgentOwnRunEvidence(session: ManagedSession): boolean {
  */
 export function launchNeverStarted(session: ManagedSession): boolean {
   return session.reportsAgentStart === true && !hasAgentRunEvidence(session);
+}
+
+/**
+ * `launchNeverStarted` with the stand-ins set aside: the adapter reports its start,
+ * and the agent made no sign of its own. The sweep's pause reads this, so a stand-in
+ * the shell's output made does not cost a launch its Resume (Sentry DESKTOP-4Z). It
+ * does not say the typed line never ran, which `launchOwesAgentSign` asks too.
+ */
+export function launchShowedNoAgent(session: ManagedSession): boolean {
+  return session.reportsAgentStart === true && !hasAgentOwnRunEvidence(session);
+}
+
+/**
+ * Whether a launch that reports its start still owes any sign its agent ran: it showed
+ * none of its own, and it has no stand-in or its shell was not seen to run the typed
+ * line. Before that line no agent had the prompt, so a stand-in says nothing. The one
+ * retry, the hold on messages and typed keys, and `'agent-ran'` all read this, so a
+ * launch the retry starts again never had its held messages counted as delivered.
+ */
+export function launchOwesAgentSign(session: ManagedSession): boolean {
+  return launchShowedNoAgent(session)
+    && (typeof session.agentOutputAt !== 'number' || typeof session.agentHookObservedAt !== 'number');
+}
+
+/**
+ * True until the shell is seen to run the typed line or the agent makes a sign of its
+ * own. A shell whose clear is not recognized never shows the line.
+ */
+export function typedLineUnseen(session: ManagedSession): boolean {
+  return typeof session.agentOutputAt !== 'number' && !hasAgentOwnRunEvidence(session);
 }
 
 /**
@@ -725,6 +804,9 @@ const ERROR_TYPE = /^[A-Za-z_$][\w$]{0,63}$/;
 /** An errno, or a number. A code shaped like a branch name is left out. */
 const ERROR_CODE = /^(?:[A-Z][A-Z0-9_]{0,63}|-?\d{1,10})$/;
 
+/** Every word `WorktreeLeft` can take, so no path can ride the tag. A new word fails typecheck until it is here. */
+const WORKTREE_LEFT: Record<WorktreeLeft, true> = { none: true, partial: true, modified: true, unknown: true };
+
 function errorShapeTags(error: unknown): Record<string, string> {
   if (!(error instanceof Error)) return {};
   const tags: Record<string, string> = {};
@@ -753,30 +835,31 @@ function errorShapeTags(error: unknown): Record<string, string> {
 }
 
 /**
- * The shape a git fact tag must have: lower-case letters and underscores, so no
- * path, ref or sentence of git's passes. The values come from the fixed lists in
- * `git-command-error.ts`; this checks their shape, not membership.
- */
-const GIT_FACT = /^[a-z_]{1,40}$/;
-
-/**
- * What a failed git command refused on (`git_cause`) and the OS's reason on its
- * lines (`git_os_reason`), on the error or one level of `cause`, where a move's
- * `wrapWorktreeSetupError` leaves it. Read by shape, so this module imports no
- * git code. A preflight event is the stage's built error, so the shared send that
- * adds `git_cause` to every other report never saw it: Sentry DESKTOP-4N's
- * `worktree_other` on Windows could not say why git refused.
+ * What a failed git command refused on (`git_cause`), the OS's reason on its lines
+ * (`git_os_reason`), what kind of text it wrote (`git_stderr`), which command it was
+ * (`git_subcommand`), its exit code (`git_exit_code`, since `exit_code` is the agent's own exit
+ * here) and what a failed `worktree add` left at the worktree's path (`worktree_left`), from a
+ * `GitCommandError` or one level of `cause`, where a move's `wrapWorktreeSetupError` leaves it.
+ * Matched by name. A preflight event is the stage's built error, so the shared send that adds
+ * `git_cause` to every other report never saw it: Sentry DESKTOP-4N's `worktree_other`
+ * on Windows could not say why git refused, nor, with `other` for a cause, whether git had
+ * finished the worktree by then.
  */
 function gitFactTags(error: unknown): Record<string, string> {
   const tags: Record<string, string> = {};
   const wrapped = (error as { cause?: unknown } | null | undefined)?.cause;
-  for (const candidate of [error, wrapped]) {
-    if (!(candidate instanceof Error) || candidate.name !== 'GitCommandError') continue;
-    const { gitCause, osReason } = candidate as { gitCause?: unknown; osReason?: unknown };
-    if (typeof gitCause === 'string' && GIT_FACT.test(gitCause)) tags.git_cause = gitCause;
-    if (typeof osReason === 'string' && GIT_FACT.test(osReason)) tags.git_os_reason = osReason;
-    break;
-  }
+  const gitError = [error, wrapped].find((candidate) => candidate instanceof Error && candidate.name === 'GitCommandError');
+  const gitCause = gitCauseOf(gitError);
+  const osReason = gitOsReasonOf(gitError);
+  if (gitCause) tags.git_cause = gitCause;
+  if (osReason) tags.git_os_reason = osReason;
+  const stderrKind = gitStderrKindOf(gitError);
+  if (stderrKind) tags.git_stderr = stderrKind;
+  const subcommand = gitSubcommandOf(gitError);
+  if (subcommand) tags.git_subcommand = subcommand;
+  const { exitCode, worktreeLeft } = (gitError ?? {}) as { exitCode?: unknown; worktreeLeft?: unknown };
+  if (Number.isSafeInteger(exitCode)) tags.git_exit_code = String(exitCode);
+  if (typeof worktreeLeft === 'string' && Object.hasOwn(WORKTREE_LEFT, worktreeLeft)) tags.worktree_left = worktreeLeft;
   return tags;
 }
 
@@ -925,6 +1008,9 @@ export interface PreflightFailure {
  *
  * A Post-Worktree Script that exited non-zero by itself (`isPlainSetupScriptExit`,
  * bare or wrapped) goes the same way: the script is the user's (Sentry DESKTOP-3D).
+ * So does a git that runs nothing until the Xcode license is accepted
+ * (`isXcodeLicenseRefusal`): the start's notice shows Apple's text, which names
+ * the command.
  *
  * A start that fails once the quit has begun is the quit, not a failed start:
  * a local line, no event, no `spawn_failed` count and no key. The spawn refuses
@@ -957,7 +1043,7 @@ export function reportPreflightFailure(failure: PreflightFailure): void {
       if (alreadyCounted !== true) trackEvent('spawn_failed', { agent: agentTag(agent), reason: cause });
       return;
     }
-    if (isRemoteLinkRefusal(error) || isPlainSetupScriptExit(error)) {
+    if (isRemoteLinkRefusal(error) || isPlainSetupScriptExit(error) || isXcodeLicenseRefusal(error)) {
       markReported(error);
       // breadcrumb-ok: a fixed cause, an agent from a fixed list and a start path.
       console.warn(`[AGENT-LAUNCH] stage=preflight cause=${cause} agent=${agentTag(agent)} start_path=${startPath} expected=yes`);
@@ -1128,7 +1214,13 @@ function shimProgramsReaderOf(session: ManagedSession): () => readonly string[] 
  */
 export function classifiedOutputOf(session: ManagedSession, rawScrollback: string): { outputClass: LaunchOutputClass; readTags: LaunchTags } {
   const { agentParser, typedLine } = session;
-  const typed: TypedInput = { typedLine, userTyped: session.hasUserInput === true, onHost: Boolean(session.hostId), shimPrograms: shimProgramsReaderOf(session) };
+  const typed: TypedInput = {
+    typedLine,
+    commandHead: session.agentCliPath,
+    userTyped: session.hasUserInput === true,
+    onHost: Boolean(session.hostId),
+    shimPrograms: shimProgramsReaderOf(session),
+  };
   const outputClass = classifyLaunchOutput(rawScrollback, agentParser, session.resuming ? session.agentSessionId : null, typed);
   return { outputClass, readTags: launchOutputDetailTags(rawScrollback, outputClass, agentParser, typed) };
 }
@@ -1167,7 +1259,10 @@ export function reportSessionLaunchFailure(failure: SessionLaunchFailure): void 
   const { session, stage, readOutput, extraTags, onlyWhenIdentified, agentProcess, unwatched } = failure;
   if (session.launchFailureNoted === true) return;
   session.launchFailureNoted = true;
-  const tags = { ...launchTagsOf(session), ...extraTags };
+  // `never_started` says when the shell ran the line, since a line that ran late is
+  // judged later (`launchStartBoundMs`, Sentry DESKTOP-2E).
+  const typedLine: LaunchTags = stage === 'never_started' ? { typed_line_s: typedLineTag(session) } : {};
+  const tags = { ...launchTagsOf(session), ...typedLine, ...extraTags };
   // Checked at the judgment, beside the ring's read. With no ring to read the
   // report goes at once, so it takes the last answer instead (`networkAtJudgeTags`).
   const networkAtJudge = readOutput ? networkAtJudgeTags() : null;
@@ -1235,6 +1330,10 @@ function countStallOnUserScreen(agent: string, sessionId: string, screen: AgentS
  * Output that names a screen its user answers is counted, not sent
  * (`countStallOnUserScreen`). Anything else goes as `start_stalled`, at `error`, since the
  * user was told the start is waiting on them, with `resumed` and what the output read.
+ * `agent_started` says whether the agent reported its start. Claude does not while a screen
+ * it draws first is up, so `yes` is an agent at its input box that Kangentic did not
+ * recognize, or one that opened a prompt after its start. `renderer_from` says where its
+ * renderer choice was read (Sentry DESKTOP-93).
  * The latch silences the `abandoned` and `agent_exited` reports the same session could
  * make later. The read and its judgment follow `reportSessionLaunchFailure`: a change to
  * one's output read or judge tags belongs in the other too.
@@ -1242,7 +1341,12 @@ function countStallOnUserScreen(agent: string, sessionId: string, screen: AgentS
 export function reportStalledStart(session: ManagedSession, readOutput: LaunchOutputReader, unwatched: boolean): void {
   if (session.launchFailureNoted === true) return;
   session.launchFailureNoted = true;
-  const tags: LaunchTags = { ...launchTagsOf(session), resumed: session.resuming === true ? 'yes' : 'no' };
+  const tags: LaunchTags = {
+    ...launchTagsOf(session),
+    resumed: session.resuming === true ? 'yes' : 'no',
+    agent_started: observedTag(session.agentStartObservedAt),
+    ...rendererTagsOf(session),
+  };
   const networkAtJudge = readOutput ? networkAtJudgeTags() : null;
   const judge = (outputClass: LaunchOutputClass, readTags: LaunchTags = {}): LaunchOutputClass => {
     if (isShuttingDown()) return outputClass;
@@ -1280,13 +1384,43 @@ export function reportLaunchRecovered(session: ManagedSession): void {
     stage: 'never_started',
     cause: 'recovered',
     // Sent at once, as before: the retry's own spawn check usually still stands.
-    tags: { ...launchTagsOf(session), ...networkTagOf(session), ...networkAtJudgeKnownTag(), retry: 'recovered' },
+    tags: { ...launchTagsOf(session), ...networkTagOf(session), ...networkAtJudgeKnownTag(), typed_line_s: typedLineTag(session), retry: 'recovered' satisfies LaunchRetryTag },
     sessionLabel: session.id.slice(0, 8),
     error,
     messageIsFixed: true,
     // report-warning: the retry started the agent, so the user saw a working start.
     level: 'warning',
   });
+}
+
+/**
+ * Says what became of a failed launch's retry (Sentry DESKTOP-7D, whose report could not tell a
+ * retry that was skipped from one nobody saw). A second event, since the launch's own report is sent
+ * before the retry is decided, and holding it would lose it to a quit.
+ *
+ * The launch's tags are taken here, before the pause: a retry's spawn drops the failed row. The word
+ * waits for the launch's output read, so `output_class` is the one its own report sent. A cause that
+ * is the user's own setup sends nothing, as its launch report does not.
+ */
+export function launchRetryReporterOf(session: ManagedSession): (outcome: LaunchRetryOutcome) => void {
+  const tags: LaunchTags = { ...launchTagsOf(session), ...networkTagOf(session), typed_line_s: typedLineTag(session) };
+  return (outcome) => {
+    void (session.launchOutputRead ?? Promise.resolve<LaunchOutputClass>('not_read')).then((outputClass) => {
+      if (isShuttingDown() || isUserSetupFailureClass(outputClass)) return;
+      reportLaunchFailure({
+        stage: 'retry_outcome',
+        cause: outcome,
+        tags: { ...tags, output_class: outputClass, retry: outcome satisfies LaunchRetryTag },
+        sessionLabel: session.id.slice(0, 8),
+        // report-warning: the failed launch already sent its own error, and this only says what followed.
+        level: 'warning',
+      });
+    }).catch((reportError: unknown) => {
+      // report-ok: the reporter itself threw, so there is nothing left to report through.
+      // The launch failure this follows was already reported.
+      console.warn('[AGENT-LAUNCH] A retry report failed:', reportError);
+    });
+  };
 }
 
 /**
@@ -1371,6 +1505,32 @@ function countIdBehindUserScreen(agent: string, sessionId: string, screen: Agent
     reason: 'id_behind_user_screen',
     agent,
     startup_screen: screen,
+    platform: process.platform,
+  });
+}
+
+/** Agents whose late id landed with its first prompt, counted this run (`countIdWithFirstPrompt`). */
+const idWithFirstPromptAgents = new Set<string>();
+
+/**
+ * Count a late id that landed with its session's first prompt (`landedWithFirstPrompt`), in
+ * place of its report: the agent's start or first turn was slow and the capture was not
+ * (Sentry DESKTOP-4J, and DESKTOP-4C on 0.73.1). Logged each time, sent to usage analytics
+ * once per agent per run, with how slow the start was, so a machine or an agent version that
+ * keeps starting slowly still shows up as a number.
+ */
+function countIdWithFirstPrompt(agent: string, sessionId: string, captureTags: Record<string, string>): void {
+  console.warn(`[session-manager] ${agent} gave its session ID late for session ${sessionId.slice(0, 8)}, with its first prompt: its start was slow, so nothing is reported.`);
+  if (idWithFirstPromptAgents.has(agent)) return;
+  idWithFirstPromptAgents.add(agent);
+  trackEvent('app_error', {
+    source: 'agent_session_id',
+    message: 'An agent session id came late, with the first prompt of its session',
+    reason: 'id_with_first_prompt',
+    agent,
+    opening_prompt: captureTags.opening_prompt,
+    typed_line_s: captureTags.typed_line_s,
+    captured_after_s: captureTags.captured_after_s,
     platform: process.platform,
   });
 }
@@ -1551,13 +1711,13 @@ function settledSessionIdPrint(pending: PendingSessionIdReport, waitingForLineRe
 
 /**
  * True for a never-captured launch whose shell never ran the typed line by
- * Kangentic's measure (`agentOutputAt` unset) and whose agent showed no sign of
- * its own (`hasAgentOwnRunEvidence`): its print is read again at the outcome.
+ * Kangentic's measure and whose agent showed no sign of its own
+ * (`typedLineUnseen`): its print is read again at the outcome.
  * However it settled: a removed or paused row's report says what its shell
  * showed last too. `mayHaveNeverRanAtCeiling` narrows it to the ceiling.
  */
 function readsAtOutcome(session: ManagedSession, outcome: SessionIdCaptureOutcome): boolean {
-  return outcome.kind === 'never' && typeof session.agentOutputAt !== 'number' && !hasAgentOwnRunEvidence(session);
+  return outcome.kind === 'never' && typedLineUnseen(session);
 }
 
 /** From the spawn to the shell running the typed line, as a bucket, or `not_run`. */
@@ -1852,11 +2012,15 @@ const LATE_EVIDENCE_SETTLE_MS = 2_000;
 
 /**
  * Resolves once what can still land for a late capture has had its chance: the
- * first prompt of a session started with none, and the first output of a
- * session whose id the output gave.
+ * first prompt of a session, and the first output of a session whose id the
+ * output gave. A session with no word on its opening prompt is not waited for,
+ * and neither is a prompt that could change nothing, for an id already on time
+ * by the output.
  */
-function lateEvidenceSettled(session: ManagedSession, capturedBy: SessionIdCaptureSource): Promise<void> {
-  const promptPending = session.openingPrompt === 'none' && typeof session.promptObservedAt !== 'number';
+function lateEvidenceSettled(session: ManagedSession, capturedBy: SessionIdCaptureSource, capturedAt: number): Promise<void> {
+  const promptPending = session.openingPrompt !== undefined
+    && typeof session.promptObservedAt !== 'number'
+    && !(session.openingPrompt !== 'none' && capturedOnTimeByOutput(session, capturedAt));
   const outputPending = capturedBy === 'output' && typeof session.agentOutputAt !== 'number';
   if (!promptPending && !outputPending) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1877,6 +2041,47 @@ function lateEvidenceSettled(session: ManagedSession, capturedBy: SessionIdCaptu
 function capturedOnTime(session: ManagedSession, capturedAt: number): boolean {
   if (session.openingPrompt !== 'none' || typeof session.promptObservedAt !== 'number') return false;
   return capturedAt - session.promptObservedAt <= SESSION_ID_CAPTURE_WINDOW_MS;
+}
+
+/** An id this close after its session's first prompt came with that prompt's turn: `after_prompt_s` `<1`. */
+const ID_WITH_FIRST_PROMPT_MS = 1_000;
+
+/**
+ * True for a late id that landed with its session's first prompt, however that
+ * prompt was delivered. An agent that makes its conversation at its first turn
+ * has no id before it, so no capture path could have been faster, and what was
+ * slow is the agent's start or first turn. The prompt may reach the row up to
+ * the settle after the id (`LATE_EVIDENCE_SETTLE_MS`).
+ */
+function landedWithFirstPrompt(session: ManagedSession, capturedAt: number): boolean {
+  if (typeof session.promptObservedAt !== 'number') return false;
+  const afterPromptMs = capturedAt - session.promptObservedAt;
+  return afterPromptMs >= -LATE_EVIDENCE_SETTLE_MS && afterPromptMs < ID_WITH_FIRST_PROMPT_MS;
+}
+
+/**
+ * True when the read found a startup screen and no prompt had gone through by
+ * then. `screenWaitingOnUser` has already said the screen is not the user's, so
+ * it is one Kangentic tries to stop (folder trust, or a hooks review whose hooks
+ * are not confirmed) or one it cannot name. Answering such a screen lets the
+ * prompt and the id through together, so `landedWithFirstPrompt` would count what
+ * may be our own trust write failing.
+ */
+function heldByOwnStartupScreen(print: SessionIdPrint): boolean {
+  return print.outputClass === 'startup_screen' && !print.promptAtRead;
+}
+
+/**
+ * `hook_finding`, for a session that had a conversation while hooks its agent
+ * confirmed it trusts wrote nothing by the outcome. Its activity then rests on
+ * the silence timer, which is a finding apart from a late capture (Sentry
+ * DESKTOP-4C on 0.73.1). Not for a hook line in the events file that main never
+ * read (`hook_load` `events`): that hook did speak.
+ */
+function hookFindingTags(captureTags: Record<string, string>, outcomeKind: SessionIdCaptureOutcome['kind']): Record<string, string> {
+  const hadConversation = outcomeKind === 'late' || captureTags.id_store === 'present';
+  const trustedAndSilent = captureTags.hook_trust === 'confirmed' && captureTags.hook_seen === 'no' && captureTags.hook_load !== 'events';
+  return hadConversation && trustedAndSilent ? { hook_finding: 'trusted_never_spoke' } : {};
 }
 
 /** From `startedAt` to the capture, as a bucket, or `none` when there is no start. */
@@ -2020,14 +2225,52 @@ function mayHaveDiedAtStart(
   return endedOnItsOwn(session) && typeof session.promptObservedAt !== 'number';
 }
 
-/** `mayHaveExitedWithNoConversation`, with the store read: one that is `present` had a conversation. */
+/** Whether the agent's own status record ever read `working`: a turn ran, so there was a conversation to capture. */
+function ranATurn(session: ManagedSession): boolean {
+  return session.programStatus?.working === 'yes';
+}
+
+/**
+ * Whether the agent's own status records prove no turn ran: some were read and none said `working`,
+ * or none came from a CLI version known to write one for every turn (`recordsEveryTurn`). A Codex
+ * quit while it still loads writes none. `unknown` proves nothing.
+ */
+function recordsProveNoTurn(session: ManagedSession): boolean {
+  const working = session.programStatus?.working;
+  if (working === 'no') return true;
+  return working === 'no_records'
+    && session.agentParser?.runtime?.streamOutput?.recordsEveryTurn?.(session.agentCliVersion) === true;
+}
+
+/**
+ * Positive evidence that there was no conversation: the agent's store holds none for this session
+ * (`absent`), the scan of its files found none (`empty`), no prompt was seen, and its own status
+ * records prove no turn ran (`recordsProveNoTurn`). It stands whoever typed into the session and
+ * however long it ran (Sentry DESKTOP-36 on 0.74.0: a Codex 0.179.0 typed into, up for minutes, that
+ * exited 0 by itself). Any other answer leaves the missed id reported. A session started with no
+ * opening prompt is left to `explainedByUnusedSession`: someone opened it, asked nothing and left,
+ * which is no failed launch. The caller checks that the agent ended by itself. Read off the tags the
+ * report carries, so the route and the report agree.
+ */
+function neverHadConversation(session: ManagedSession, captureTags: Record<string, string>): boolean {
+  return recordsProveNoTurn(session)
+    && captureTags.opening_prompt !== 'none'
+    && captureTags.id_store === 'absent'
+    && captureTags.fs_scan === 'empty'
+    && captureTags.prompt_seen === 'no';
+}
+
+/**
+ * `mayHaveExitedWithNoConversation`, with the store read: one that is `present` had a conversation,
+ * and so did one whose status record says a turn ran.
+ */
 function exitedWithNoConversation(
   session: ManagedSession,
   outcome: SessionIdCaptureOutcome,
   sessionStatus: string | null,
   idStore: SessionIdStoreEvidence | 'unknown',
 ): boolean {
-  return idStore !== 'present' && mayHaveExitedWithNoConversation(session, outcome, sessionStatus);
+  return idStore !== 'present' && !ranATurn(session) && mayHaveExitedWithNoConversation(session, outcome, sessionStatus);
 }
 
 /**
@@ -2035,10 +2278,13 @@ function exitedWithNoConversation(
  * (`other_from` `agent_exited`), read before Kangentic stopped it, with a store not `present`: its
  * agent exited before that read with no conversation, however the outcome settled (Sentry
  * DESKTOP-36 on 0.69.0: a Codex gone before the 30 s window read, its row removed minutes later).
- * It also needs no prompt seen and nothing typed into it by anyone. Those facts come off the tags
- * the report carries, so the route and the report agree.
+ * It also needs no prompt seen and nothing typed into it by anyone, unless the agent's own records
+ * prove there was no conversation (`neverHadConversation`). One whose status record says a turn ran
+ * had a conversation, so its id was missed. Those facts come off the tags the report carries, so the
+ * route and the report agree.
  */
 function exitedAtPrintWithNoConversation(
+  session: ManagedSession,
   outcome: SessionIdCaptureOutcome,
   print: SessionIdPrint,
   idStore: SessionIdStoreEvidence | 'unknown',
@@ -2046,9 +2292,8 @@ function exitedAtPrintWithNoConversation(
 ): boolean {
   const untouched = captureTags.prompt_seen === 'no' && captureTags.user_input === 'no' && captureTags.system_submit === 'no';
   return outcome.kind === 'never'
-    && untouched
+    && (neverHadConversation(session, captureTags) || (untouched && idStore !== 'present' && !ranATurn(session)))
     && !print.stoppedAtRead
-    && idStore !== 'present'
     && print.outputClass === 'other'
     && print.readTags.other_from === 'agent_exited';
 }
@@ -2057,17 +2302,26 @@ function exitedAtPrintWithNoConversation(
  * A never-captured session still running at the ceiling whose shell never ran the
  * typed line (`agentOutputAt` unset) and whose agent showed no sign of its own
  * (`hasAgentOwnRunEvidence`), with a store not `present`. Its settled print reads
- * `other` with no handoff clear (`clear_shape` `none`), since a shell that drew a
- * clear Kangentic does not recognize did run a line. There was never an agent to
- * give an id, so this is a launch that never started (Sentry DESKTOP-36 on 0.69.0:
- * a Codex under zsh whose only sign was the PTY tracker's stand-in for shell output).
+ * `other` with no handoff clear, since a shell that drew a clear Kangentic does not
+ * recognize did run a line. There was never an agent to give an id, so this is a
+ * launch that never started (Sentry DESKTOP-36 on 0.69.0: a Codex under zsh whose
+ * only sign was the PTY tracker's stand-in for shell output).
+ *
+ * No handoff clear is `clear_shape` `none`, or a print with no handoff whose newest
+ * line is a question. A shell stopped at one in its startup files ran nothing, and
+ * the rows it erased around the question read as `row_erases` (DESKTOP-36 on 0.75.0,
+ * zsh). A question alone is not enough. A print that did hand off, such as a `clear`
+ * and then an agent that drew nothing (`ed2` with `other_from` `agent_running`),
+ * keeps its capture report.
  * A print read after Kangentic or a person stopped it (`stoppedAtRead`) shows the
  * stop, so it does not count.
  *
- * Not a launch the timer and the sweep judge (`launchNeverStarted`, an adapter
- * that reports its start with no sign at all) and not one whose output named a
- * cause (`launchFailureIdentifiedAt`): those own the pause and the retry, which
- * read `launchFailureNoted`, so this route never takes the launch report first.
+ * Not a launch that reports its start and showed no sign at all (`launchNeverStarted`),
+ * and not one whose output named a cause (`launchFailureIdentifiedAt`). The timer and
+ * the sweep judge those, and the sweep's pause reads `launchFailureNoted`, so this
+ * route must not take the launch report first. The sweep also judges a launch with only
+ * a stand-in, at its start bound, minutes before this ceiling. The timer does not, so
+ * where no sweep runs this route is that launch's only report.
  */
 function neverRanAtCeiling(
   session: ManagedSession,
@@ -2080,7 +2334,8 @@ function neverRanAtCeiling(
     && !print.stoppedAtRead
     && idStore !== 'present'
     && print.outputClass === 'other'
-    && print.readTags.clear_shape === 'none';
+    && (print.readTags.clear_shape === 'none'
+      || (print.readTags.other_unknown_by === 'no_handoff' && print.readTags.newest_line === 'question'));
 }
 
 /**
@@ -2188,8 +2443,11 @@ function classifiedPrintOf(session: ManagedSession, output: PrintedOutput): Clas
  * A death at start the minute missed (`mayHaveDiedAtStart`, DESKTOP-36) has its
  * output read too, and its report waits for that read: output that names a
  * failure (`isIdentifiedFailureClass`) with a store not `present` sends it to the
- * launch report the same way, and anything else files the capture report with
- * `output_class` and the exit facts.
+ * launch report the same way, and so does one whose own records prove it had no
+ * conversation, typed into or not (`neverHadConversation`). Anything else files
+ * the capture report with `output_class` and the exit facts. A session whose
+ * status record says a turn ran (`ranATurn`) had a conversation, so no route sends
+ * it to the launch report.
  *
  * Every other session, late or never captured, files with what it had printed as
  * `output_class`, and when that was read as `output_read`: at the window
@@ -2198,18 +2456,24 @@ function classifiedPrintOf(session: ManagedSession, output: PrintedOutput): Clas
  * (`settledSessionIdPrint`). It sends nothing when that was
  * a screen waiting on its user (`screenWaitingOnUser`) that, for a never-captured
  * one, no key and no command of Kangentic's reached. A never-captured one whose
- * read saw its agent exit before Kangentic stopped it, with no prompt, nothing
- * typed and a store not `present` (`exitedAtPrintWithNoConversation`), goes to
- * the launch report as a death at start, whatever settled it. A never-captured
+ * read saw its agent exit before Kangentic stopped it, with no prompt, a store
+ * not `present`, and nothing typed or that same proof
+ * (`exitedAtPrintWithNoConversation`), goes to the launch report as a death at
+ * start, whatever settled it. A never-captured
  * one whose shell never ran the typed line and whose agent showed no sign of its
- * own is read again at the outcome, and one still running at the ceiling with no
- * clear in that print (`neverRanAtCeiling`) goes to the launch report as
+ * own is read again at the outcome, and one still running at the ceiling whose
+ * print shows the line never ran (`neverRanAtCeiling`) goes to the launch report as
  * `never_started`, `judge` `id_ceiling`: there was never an agent to give an id.
  *
  * A late id whose window held a pty host scheduling gap (`settledHostGapSince`) is
  * counted and not reported (`countLateIdHostNotScheduled`). Every capture report
  * it sends says `host_gap`. A death at start goes to the launch report, which
  * does not.
+ *
+ * A late id that landed under a second after the session's first prompt
+ * (`landedWithFirstPrompt`) is counted and not reported
+ * (`countIdWithFirstPrompt`), unless a startup screen Kangentic tries to stop
+ * held the session first (`heldByOwnStartupScreen`).
  */
 export function reportSessionIdCaptureOutcome(
   sessionId: string,
@@ -2281,7 +2545,7 @@ export function reportSessionIdCaptureOutcome(
   // Asked from the outcome, so the window is the spawn to the outcome plus the
   // settle, never stretched to whenever a later read finishes.
   const hostGapEvidence = settledHostGapSince(pending.hostGapMark);
-  const lateEvidence = outcome.kind === 'late' ? lateEvidenceSettled(session, outcome.capturedBy) : Promise.resolve();
+  const lateEvidence = outcome.kind === 'late' ? lateEvidenceSettled(session, outcome.capturedBy, outcome.capturedAt) : Promise.resolve();
   const storeEvidence = outcome.kind === 'never' ? settleTimeStoreEvidence(pending) : pending.storeEvidence;
   // The outcome's answer counts a hook layer that loaded after the window. A removal deletes the
   // session's folder before this read runs, so its `unknown` falls back to the window's answer.
@@ -2319,6 +2583,10 @@ export function reportSessionIdCaptureOutcome(
         session_status: sessionStatus ?? 'removed',
         agent_ran_for_s: agentRanForTag(session, outcome),
         agent_life_s: agentLifeTag(session),
+        // What the agent's own status records said, which tells an exit with no conversation from a
+        // missed id, and which screen was up before it (DESKTOP-36 on 0.74.0 could say neither).
+        status_working: session.programStatus?.working ?? 'unknown',
+        screen_before_exit: session.programStatus?.lastScreen ?? 'unknown',
       };
     const captureTags: Record<string, string> = {
       agent: pending.agent,
@@ -2327,6 +2595,9 @@ export function reportSessionIdCaptureOutcome(
       // tells a conversation that never existed from one the capture missed.
       // And after the wait above, so the prompt of the id's own turn counts.
       prompt_seen: observedTag(session.promptObservedAt),
+      // Read now too, over the window's answer: a hook that spoke between the two is a late
+      // hook, and one that never did is `hook_finding` (DESKTOP-4C on 0.73.1).
+      hook_seen: observedTag(session.agentHookLineAt),
       // Whether anyone typed or pasted into it, the fact an untouched session is judged on (DESKTOP-36).
       user_input: userInputTag(session),
       // Whether Kangentic typed a command into it (an auto_command, a typed opening), the fact an
@@ -2361,10 +2632,10 @@ export function reportSessionIdCaptureOutcome(
       // 0.66.0 sent neither). Settled at the top, since a removed row has no ring.
       void settledPrint.then((print) => {
         if (isShuttingDown()) return;
-        // An agent the read saw exit on its own, with no prompt, nothing typed and no store,
-        // had no conversation whatever settled it, so it is a death at start, not a missed id
-        // (DESKTOP-36 on 0.69.0).
-        if (exitedAtPrintWithNoConversation(outcome, print, idStore, captureTags)) {
+        // An agent the read saw exit on its own had no conversation when no prompt was seen, its
+        // store holds none, and either nothing was typed or its own records prove no turn ran. That
+        // is a death at start, not a missed id, whatever settled it (DESKTOP-36 on 0.69.0).
+        if (exitedAtPrintWithNoConversation(session, outcome, print, idStore, captureTags)) {
           reportExitedWithNoConversation(session, { ...captureTags, output_read: print.outputRead }, Promise.resolve(print));
           return;
         }
@@ -2386,20 +2657,26 @@ export function reportSessionIdCaptureOutcome(
           countIdBehindUserScreen(pending.agent, sessionId, waitingScreen, outcome.kind);
           return;
         }
-        sendCaptureReport({ ...captureTags, output_class: print.outputClass, output_read: print.outputRead, ...print.readTags, ...windowOutputClassTag(print) }, idStore, hostGap);
+        if (outcome.kind === 'late' && landedWithFirstPrompt(session, outcome.capturedAt) && !heldByOwnStartupScreen(print)) {
+          countIdWithFirstPrompt(pending.agent, sessionId, captureTags);
+          return;
+        }
+        sendCaptureReport({ ...captureTags, ...hookFindingTags(captureTags, outcome.kind), output_class: print.outputClass, output_read: print.outputRead, ...print.readTags, ...windowOutputClassTag(print) }, idStore, hostGap);
       });
       return;
     }
     // One the minute missed waits for what it printed: output that names a
-    // failure is a death at start whatever the clock said (DESKTOP-36).
+    // failure is a death at start whatever the clock said (DESKTOP-36), and so is an agent
+    // whose own records prove there was no conversation, whoever typed into it.
     void classified.then((print) => {
       if (isShuttingDown() || !print) return;
-      if (idStore !== 'present' && isIdentifiedFailureClass(print.outputClass)) {
+      const namedFailure = idStore !== 'present' && !ranATurn(session) && isIdentifiedFailureClass(print.outputClass);
+      if (namedFailure || neverHadConversation(session, captureTags)) {
         reportExitedWithNoConversation(session, captureTags, Promise.resolve(print));
         return;
       }
       // What still files here says what it printed and how it ended (DESKTOP-36 sent neither).
-      sendCaptureReport({ ...captureTags, output_class: print.outputClass, output_read: 'at_outcome', ...print.readTags, ...exitFactTags(session) }, idStore, hostGap);
+      sendCaptureReport({ ...captureTags, ...hookFindingTags(captureTags, outcome.kind), output_class: print.outputClass, output_read: 'at_outcome', ...print.readTags, ...exitFactTags(session) }, idStore, hostGap);
     });
   });
 }
@@ -2495,7 +2772,8 @@ export function noteTypedLineRan(session: ManagedSession): void {
  * has taken to run one in this run. Its shell was still loading, so nobody gave
  * up on a launch that did nothing. False with no earlier launch of this shell to
  * compare against, which keeps reporting. Only a pause or a kill asks: a launch
- * nobody stops still reaches `never_started` at `AGENT_START_CEILING_MS`.
+ * nobody stops still reaches `never_started` at its start bound
+ * (`launchStartBoundMs` in `session-manager.ts`).
  */
 export function stoppedBeforeShellsUsualLine(session: ManagedSession, now: number = Date.now()): boolean {
   if (typeof session.agentOutputAt === 'number') return false;
@@ -2532,6 +2810,7 @@ export function resetLaunchReports(): void {
   lateSessionIdAgents.clear();
   lateIdHostNotScheduledAgents.clear();
   idBehindUserScreenCounted.clear();
+  idWithFirstPromptAgents.clear();
   stallOnUserScreenCounted.clear();
   pendingSessionIdReports.clear();
 }

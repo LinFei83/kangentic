@@ -96,15 +96,18 @@ chrome unless these are stated.
   `text-fg-faint`): `<body>` is `text-fg`, so an untoned pill renders bright. A count
   overlaid on an icon is a solid `xs` circle, and one exists: unread announcements on the app
   rail's News item (the accent). The Changes panel's Pull request section draws the other solid
-  count, in `tone="danger"`, after its label. A count overlaid on a labeled control is the
-  `outline` `sm` circle, and one exists: the running terminals on the board toolbar's Command
-  Terminal button, a ring and a digit in the state's tone, so it does not read as the solid badge that means
-  unread. It is 16px with an 11px bold digit, because an outline has no fill to carry it: at the
-  solid badge's 14px it was hard to make out. A state overlaid on a header icon is `IconBadge`
+  count, in `tone="danger"`, after its label. A labeled control takes no overlaid count: the board
+  toolbar's Command Terminal button had one, and the owner removed it for the tone of its glyph and
+  the number in its tip (#1523). A state overlaid on a header icon is `IconBadge`
   (`src/renderer/components/IconBadge.tsx`): the same 14px circle with an icon and no number, one
-  per button. The Changes button's is its git state (`gitWorkBadge` picks the one) and the Browser
-  button's is a live page. Every overlay is `aria-hidden`, with what it says in the control's
-  tooltip. A count
+  per button. The Changes button's is its git state (`gitWorkBadge` picks the one). The Browser and
+  Artifacts buttons share one rule (#1518): a pulsing green Play while something works, and a still
+  clock when nothing does, green for a page no agent drives and amber for a Designer that waits on
+  the user. A stopped page is a still red X. Only Play moves, and the kind decides that, never a
+  prop. Every overlay is `aria-hidden`, with what it says in the control's tooltip. The Artifacts
+  button is the one exception, by the owner's decision (#1509): its tip keeps to the action and the
+  hotkey, and the button's `aria-label` says the state. Its badge also shows only while the view is
+  closed (#1526): open, the canvas's edge and the mark in the Designer's bar say it. A count
   in parentheses ("Completed (7)") or a bare number aside stays text.
 - **Confirmations:** use `ConfirmDialog` for all yes/no prompts; set `showDontAskAgain` when the
   confirmation should be suppressible. Never build a one-off modal for a simple confirmation.
@@ -159,8 +162,8 @@ chrome unless these are stated.
     search meant the "Add column" label wrapped and then clipped off the right edge, with
     `body`'s `overflow-hidden` and no scrollbar to recover it. Decide the order controls give
     ground in, and write it down. A control may leave the row as the last step only when another
-    control that is always on screen does the same thing: the toolbar drops its Command Terminal
-    button at the narrow end because the app rail's Terminal item stays.
+    control that is always on screen does the same thing. The toolbar's Command Terminal button
+    did, until the Prompts chevron joined it: nothing else opens the prompts, so the pair tightens.
   - **Collapse on the row's own width, not the viewport's.** Read the space the row actually
     has, with the sidebar already subtracted, so one rule covers every sidebar width and the row
     responds to a sidebar drag as well as a window resize. A threshold that does not depend on

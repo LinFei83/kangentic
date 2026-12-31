@@ -13,9 +13,7 @@ The Backlog is a staging area for tasks before they reach the board. Switch betw
 Both views share one toolbar row, and it adapts to the space it has. As the window narrows or the
 sidebar widens, its controls drop their text and become icons in the same positions, keeping the
 label as a tooltip. Nothing moves, so every control named below is still
-where this guide says it is, just narrower. At the smallest window size the whole row is icons. With
-a wide sidebar there, the Command Terminal button leaves the row too, and **Terminal** on the app rail
-does the same thing.
+where this guide says it is, just narrower. At the smallest window size the whole row is icons.
 
 ## Creating Items
 
@@ -39,7 +37,7 @@ The Priority and Updated columns size themselves to what they can show in your l
 
 ## Labels
 
-Click **Labels** in the toolbar to manage labels. Labels are free-form text tags added during item creation or editing. From the Labels popover you can rename a label across all items, delete a label, and assign colors to labels for visual distinction. Labels and their colors are shared between the backlog and the board.
+Click **Labels** in the toolbar to manage labels. Labels are free-form text tags added during item creation or editing. From the Labels popover you can rename a label across all items, delete a label, and assign colors to labels for visual distinction. Labels and their colors are shared between the backlog and the board. A label with a color stays in the list and in the suggestions until you delete it. A label without one stays while a card or backlog item has it, Done cards included, and leaves once none does. Deleting a label removes it from Done cards too.
 
 ## Priorities
 

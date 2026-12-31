@@ -1,4 +1,5 @@
 import { agentRegistry } from '../agent/agent-registry';
+import { liveSessionFacts } from '../agent/live-session-facts';
 import type { MessageTrailReadFacts } from '../agent/message-trail-tracker';
 import type { OwnerReply } from '../agent/shared/agent-reply';
 import { canReadTurnUserMessages } from '../agent/shared/transcript-reader-capability';
@@ -52,26 +53,28 @@ export interface OwnerApprovalDeps {
  * agent calls as soon as they answer.
  */
 export const APPROVAL_READ_WAIT_MS = 3_000;
-const APPROVAL_READ_INTERVAL_MS = 500;
+export const APPROVAL_READ_INTERVAL_MS = 500;
 
 /** A read of the conversation that failed. The agent is told to ask again. */
 export const ownerApprovalReporter = createChokepointReporter('owner_approval');
 
 const pendingAsks = new PendingAsks(); // hmr-safe: main process, no HMR
 
-/** The caller's conversation, or null when it may not ask or cannot be read. */
-async function conversationOf(sessions: ApprovalSessions, sessionId: string): Promise<MessageTrailReadFacts | null> {
+/** Where a live session's conversation is, or null for one whose user messages cannot be read. */
+export function conversationFactsOf(sessions: Omit<ApprovalSessions, 'currentTurnAnchor'>, sessionId: string): MessageTrailReadFacts | null {
   const session = sessions.getSession(sessionId);
   const adapter = agentRegistry.get(sessions.getSessionAgentName(sessionId) ?? '');
   if (!session?.agentSessionId || !adapter || !canReadTurnUserMessages(adapter)) return null;
+  return { ...liveSessionFacts(sessions, session), agentSessionId: session.agentSessionId };
+}
+
+/** The caller's conversation, or null when it may not ask or cannot be read. */
+async function conversationOf(sessions: ApprovalSessions, sessionId: string): Promise<MessageTrailReadFacts | null> {
+  const session = sessions.getSession(sessionId);
+  const facts = conversationFactsOf(sessions, sessionId);
+  if (!session || !facts) return null;
   if (!isCommandTerminalSession(session) && !(await turnStartedByOwner(sessions, sessionId))) return null;
-  return {
-    sessionType: adapter.sessionType,
-    agentSessionId: session.agentSessionId,
-    cwd: session.cwd,
-    cliTarget: sessions.getSessionCliTarget(sessionId),
-    transcriptPath: sessions.getAgentReportedTranscriptPath(sessionId),
-  };
+  return facts;
 }
 
 /** The owner's own replies after the marker, or null when they cannot be told. */

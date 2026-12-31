@@ -5,8 +5,8 @@ import { isHiddenAccount, type AgentAccount, type AgentAccountStatus, type Agent
 import type { RateLimitWindow, ResumeAccountMatch } from '../../shared/types';
 import type { AgentAccountRepository } from '../db/repositories/agent-account-repository';
 import { accountsRootOf, provisionAccountFolder, type AccountFolderProblemCode } from './account-folder';
-import { automaticOrder, hasRoom, keepFullWindows, topAccountWithRoom } from './account-order';
-import { decideIdentity, duplicateLoginRows, loginFromRead, loginOf, NO_LOGIN, sameLogin, type IdentityDecision, type LoginIdentity } from './account-identity';
+import { automaticOrder, hasRoom, keepFullWindows, keepFullWindowsOfIdleRead, topAccountWithRoom } from './account-order';
+import { decideIdentity, duplicateLoginRows, isSignedIn, loginFromRead, loginOf, NO_LOGIN, preferSignedIn, sameLogin, type IdentityDecision, type LoginIdentity } from './account-identity';
 import { readKeyFile } from './key-file';
 import { defaultHomeOrigin, type DefaultHomeOrigin } from './inherited-home-env';
 import {
@@ -19,7 +19,7 @@ import {
   type AgentAccountSupport,
   type EmptyUsageReadReason,
 } from './account-support';
-import { accountsReporter, type AccountProblem, type AccountProblemCountReason, type AccountProblemFacts, type AccountProblemTags } from './account-report';
+import { accountsReporter, ALL_SIGNED_OUT, type AccountProblem, type AccountProblemCountReason, type AccountProblemFacts, type AccountProblemTags } from './account-report';
 import { cliVersionTag } from '../agent/shared/cli-version-tag';
 import type { ExecRunFailure } from '../utility-process/off-main-exec';
 import type { HostSchedulingGap, HostSchedulingGapMark, HostSchedulingGapSource } from '../pty/host/host-scheduling-gap';
@@ -242,6 +242,21 @@ type SinceOwnReadBucket = '<5m' | '5-60m' | '1-6h' | '6h+' | 'unknown';
 const MINUTE_MS = 60_000;
 
 /**
+ * A CLI run that asked whether a row set aside may take the login of a listed row that cannot run
+ * (`checkHomeIdentity`). Kept while the row stays set aside.
+ */
+interface SetAsideCheck {
+  /** What the run was asked: the login found and the listed row's id and status. */
+  question: string;
+  running: Promise<void>;
+  /** When the run ended (epoch ms), or null while it runs. */
+  endedAtMs: number | null;
+}
+
+/** How long a row still set aside after a `SetAsideCheck` waits before the same question is asked again. */
+const SET_ASIDE_RECHECK_MS = MINUTE_MS;
+
+/**
  * How long before a row's last read of its own login the app must already have lost the focus for
  * a `to-listed` change to count as a sign-in outside Kangentic. A `/login` typed in a Kangentic
  * session blurs the app for its browser step, and a read during that step still finds the old
@@ -320,6 +335,14 @@ export class AccountService {
   private readonly ownLoginReads = new Map<string, OwnLoginRead>();
   /** The agents whose outside sign-in was already counted this run, so each is counted once. */
   private readonly outsideSignInsCounted = new Set<string>();
+  /**
+   * Rows Add account made whose sign-in has not ended. The login watch can read such a row while
+   * the terminal is still open, set it aside or name its login, and the end must still treat it as
+   * a new row.
+   */
+  private readonly rowsBeingSignedIn = new Set<string>();
+  /** Each set-aside row's last check of a listed login that cannot run, so repeats share one CLI run. */
+  private readonly setAsideChecks = new Map<string, SetAsideCheck>();
 
   /** The agents the last checked list held, as saved. Undefined until read; null when nothing is saved. */
   private listedAgents: ListedAgent[] | null | undefined;
@@ -441,7 +464,9 @@ export class AccountService {
 
   /**
    * Refreshes a folder account's links and copies (before each spawn). A conversation-bearing
-   * link that cannot be made marks the account `link-failed`, so it is skipped.
+   * link that cannot be made marks the account `link-failed`, so it is skipped. A `replaced` row
+   * keeps its status. It takes no session either way, and `link-failed` would make its login, which
+   * its home does not hold, read as one to reconcile again on every pass.
    */
   async refreshFolder(account: AgentAccount): Promise<boolean> {
     const adapter = this.dependencies.getAdapter(account.agent);
@@ -475,7 +500,7 @@ export class AccountService {
       this.dependencies.repository.setHistoryPrivate(account.id, report.historyPrivate);
     }
     if (report.conversationLinkFailed) {
-      this.dependencies.repository.updateStatus(account.id, 'link-failed');
+      if (account.status !== 'replaced') this.dependencies.repository.updateStatus(account.id, 'link-failed');
       return false;
     }
     if (account.status === 'link-failed') this.dependencies.repository.updateStatus(account.id, 'ok');
@@ -917,7 +942,8 @@ export class AccountService {
 
   /**
    * Reports a sign-in read that gave no answer. An answer the adapter cannot read is a CLI format
-   * change, reported on the first read. A failed run waits for the second in a row, as a usage
+   * change, reported on the first read with the answer's shape and length and the CLI's version, never
+   * its text (Sentry DESKTOP-60). A failed run waits for the second in a row, as a usage
    * read's does, and carries the same tags saying how it ended. A failed read that started before
    * the last counted one ended is not counted again: both failed at the same moment.
    */
@@ -930,7 +956,10 @@ export class AccountService {
     const facts = { kind: account.kind, reason: error.reason };
     if (error.reason !== 'run-failed') {
       this.identityRunFailures.delete(account.id);
-      this.reportProblem('identity-read-failed', account.agent, facts);
+      this.reportProblem('identity-read-failed', account.agent, facts, undefined, {
+        ...(error.output ? { output_shape: error.output.shape, output_length: error.output.length } : {}),
+        agent_cli_version: await this.cliVersionTagOf(account.agent),
+      });
       return;
     }
     const previous = this.identityRunFailures.get(account.id);
@@ -977,7 +1006,9 @@ export class AccountService {
       return;
     }
     const agentAccounts = repository.listForAgent(account.agent);
-    const rawDecision = decideIdentity(account, agentAccounts, found);
+    // A row whose sign-in is still open takes no listed login. The end of the sign-in decides.
+    const mayTakeListed = status === 'ok' && !this.rowsBeingSignedIn.has(account.id);
+    const rawDecision = decideIdentity(account, agentAccounts, found, mayTakeListed);
     // A user with one account sees no change anywhere: their list is whatever their CLI is signed
     // in to, as before accounts, so a new login there is the row's new login and adds no row.
     const decision: IdentityDecision = rawDecision.kind === 'to-new' && agentAccounts.length < 2 ? { kind: 'first-read' } : rawDecision;
@@ -985,10 +1016,13 @@ export class AccountService {
       repository.updateIdentity(rowId, { email: found.email, orgId: found.orgId, plan: identity.plan, status });
     };
     // The own login the user removed (task #1347) stays hidden while its home holds that login, or
-    // a login another row lists. When a login no row names lands in its home (`first-read` or
-    // `unchanged` with a new login, `merged`, `to-new`), it is listed again with that login. When
-    // another row's home takes the removed login (`already-listed` or `to-listed` naming the hidden
-    // row), it is listed again too: that home's sessions now run as it.
+    // a login another row lists. It is listed again in three cases:
+    // - Its row takes another login: one no row names (`first-read`, `unchanged`, `to-new`), or one
+    //   named by a row that cannot run (`merged`).
+    // - Another row's home takes the removed login (`already-listed` or `to-listed` naming the
+    //   hidden row). That home's sessions now run as it.
+    // - Another row takes the login the hidden row named (`merged`) and hands it its own old one,
+    //   which the user never removed.
     const newLogin = 'took another login';
     const loginSignedInElsewhere = (listedId: string): void => {
       const listed = repository.getById(listedId);
@@ -1004,6 +1038,9 @@ export class AccountService {
           repository.clearRefusal(account.id);
           this.revealIfHidden(account, newLogin);
         }
+        // A removed own login whose row names none was last read holding none of its own, so this
+        // one is new. A row never read (`ok`) may hold the very login the user removed.
+        if (!account.email && account.status !== 'ok') this.revealIfHidden(account, newLogin);
         // The email as the CLI spells it now, and an org id a row from before them did not have.
         repository.updateIdentity(account.id, { email: found.email, orgId: found.orgId ?? account.orgId, plan: identity.plan, status });
         // A row set aside whose login is back in its home: its sessions run as it again.
@@ -1041,15 +1078,24 @@ export class AccountService {
         return;
       }
       case 'merged': {
-        // The set-aside row that named the new login takes the replaced one instead.
+        // The row that named the new login takes the replaced one instead.
+        const listed = repository.getById(decision.replacedId);
         takeFound(account.id);
         repository.clearUsage(account.id);
-        // The refusal was the old login's; this one has not been refused (task #1278).
+        // The refusal was the old login's. The new login keeps its own (task #1278), whichever row it
+        // is on, until a check turn is answered.
         repository.clearRefusal(account.id);
+        if (listed?.refusedAt) repository.setRefusal(account.id, listed.refusedAt, listed.refusalText);
         // A removed own login is kept on no row (task #1347): the set-aside row takes no login.
-        this.setAside({ id: decision.replacedId, plan: account.plan }, isHiddenAccount(account) ? NO_LOGIN : loginOf(account));
+        const handedLogin = isHiddenAccount(account) ? NO_LOGIN : loginOf(account);
+        this.setAside({ id: decision.replacedId, plan: account.plan }, handedLogin);
         this.revealIfHidden(account, newLogin);
+        // A removed own login's row now names a login the user never removed.
+        if (listed && handedLogin.email) this.revealIfHidden(listed, 'was handed another account\'s old login');
         const moved = this.repointSessions(account.id, account.id);
+        // Sessions still open in the listed row's home ran as this login. A row that was already
+        // set aside for another login has its sessions on that login's row, where they stay.
+        if (listed && listed.status !== 'replaced') this.repointSessions(listed.id, account.id);
         // The set-aside row is read after `setAside`, which rewrites its login and status, never
         // its kind or folder.
         this.noteIdentityChanged(account, 'merged', await this.identityChangeFacts(account, found, moved, decision.replacedId));
@@ -1094,10 +1140,6 @@ export class AccountService {
     } catch (error) {
       // The row stays listed either way; its links are made again before its sign-in and each spawn.
       this.reportProblem('folder-link-failed', previous.agent, { threw: true, kind: 'folder' }, error);
-    }
-    // `refreshFolder` sets a row whose links are in place to `ok`; this one has no login yet.
-    if (this.dependencies.repository.getById(kept.id)?.status !== 'link-failed') {
-      this.dependencies.repository.updateStatus(kept.id, 'replaced');
     }
   }
 
@@ -1148,8 +1190,8 @@ export class AccountService {
    * - `since_own_read`: how long ago that read was.
    * - `listed_kind` and `listed_home_holds`: the kind of the row that named the login the home now
    *   holds, and whether that row's own home still records it (`yes` is one login in two homes, a
-   *   copy). For `merged` that row is the set-aside one, which has just taken the replaced login.
-   *   Only when such a row exists (`listedId`), read with no CLI run.
+   *   copy). For `merged` that row is the one that could not run, which this change has just set
+   *   aside with the replaced login. Only when such a row exists (`listedId`), read with no CLI run.
    */
   private async identityChangeFacts(
     account: AgentAccount,
@@ -1238,7 +1280,8 @@ export class AccountService {
    * The cheap check of an account's home: reads the login the CLI's own files record
    * (`readHomeIdentity`, no CLI run), and only when it is not the row's own login asks the CLI
    * (`refreshIdentity`) before anything changes. Run at each turn end and session end, when a
-   * home's login file changes, and on every scheduled pass. A file with no answer changes nothing.
+   * home's login file changes, on every scheduled pass, and at a spawn no account can run. A file
+   * with no answer changes nothing.
    */
   async checkHomeIdentity(accountId: string): Promise<void> {
     const account = this.dependencies.repository.getById(accountId);
@@ -1250,12 +1293,46 @@ export class AccountService {
       return;
     }
     if (account.status === 'replaced') {
-      // Still set aside for the same listed login: nothing to ask the CLI.
-      const decision = decideIdentity(account, this.dependencies.repository.listForAgent(account.agent), foundLogin);
+      // Still set aside for the same listed login: nothing to ask the CLI. The home's file does not
+      // say whether the login runs, so a listed row that cannot run is worth asking about.
+      const agentAccounts = this.dependencies.repository.listForAgent(account.agent);
+      const decision = decideIdentity(account, agentAccounts, foundLogin, !this.rowsBeingSignedIn.has(account.id));
       if (decision.kind === 'still-replaced') return;
+      if (decision.kind === 'merged') {
+        const listed = agentAccounts.find((other) => other.id === decision.replacedId);
+        await this.checkSetAsideRow(accountId, JSON.stringify([foundLogin.email, foundLogin.orgId, decision.replacedId, listed?.status]));
+        return;
+      }
     }
     // Signed out rows are read too: a home signed in again outside Kangentic is noticed.
     await this.refreshIdentity(accountId);
+  }
+
+  /**
+   * Asks the CLI whether a set-aside row may take a listed login, at most once per
+   * `SET_ASIDE_RECHECK_MS` for one `question`. When the answer leaves the row set aside (no plan, or
+   * no answer), the home's file still says the same, so every turn end and spawn would ask again.
+   * Callers that overlap share the run. A read that must happen now calls `refreshIdentity` itself.
+   */
+  private checkSetAsideRow(accountId: string, question: string): Promise<void> {
+    const last = this.setAsideChecks.get(accountId);
+    if (last?.question === question && (last.endedAtMs === null || this.nowMs() - last.endedAtMs < SET_ASIDE_RECHECK_MS)) return last.running;
+    const check: SetAsideCheck = { question, running: Promise.resolve(), endedAtMs: null };
+    const forget = (): void => {
+      if (this.setAsideChecks.get(accountId) === check) this.setAsideChecks.delete(accountId);
+    };
+    check.running = this.refreshIdentity(accountId).then(
+      (after) => {
+        check.endedAtMs = this.nowMs();
+        if (after?.status !== 'replaced') forget();
+      },
+      (error: unknown) => {
+        forget();
+        throw error;
+      },
+    );
+    this.setAsideChecks.set(accountId, check);
+    return check.running;
   }
 
   /**
@@ -1285,6 +1362,9 @@ export class AccountService {
    * check exists to find, so it is counted once and not reported. Otherwise the report says what
    * the check did (`plan_check`), since Sentry DESKTOP-4E could not tell a check that answered from
    * one skipped as recent or one still running.
+   *
+   * A read the adapter did not run because the CLI is too old for it (`cli-too-old`) is counted
+   * once per streak and never reported: only the user's own update changes it.
    */
   private async noteEmptyUsageRead(
     account: AgentAccount,
@@ -1303,6 +1383,10 @@ export class AccountService {
     this.emptyUsageStreaks.set(account.id, streak);
     if (streak.reads === 1) {
       console.warn(`[ACCOUNTS] A usage read for a ${account.kind} account of ${account.agent} gave no windows (${reason}); it keeps its last reading`);
+    }
+    if (reason === 'cli-too-old') {
+      if (streak.reads === 1) this.dependencies.countProblem?.('usage-read-empty', account.agent, 'cli_too_old');
+      return;
     }
     const planCheck = reason === 'cache-stale'
       ? await this.waitBounded<DoubtCheckOutcome>(this.doubtCheck(account.id, 'stale-usage'), STALE_READ_CHECK_WAIT_MS, 'pending')
@@ -1411,12 +1495,14 @@ export class AccountService {
     let windows: RateLimitWindow[] | null;
     // Only a reading that says which windows the account lacks replaces that set.
     let absentWindowIds: string[] | undefined;
+    let fetchedAtMs: number | null = null;
     const hostMark = this.hostGapMark();
     try {
       const reading = await support.readIdleUsage(cliPath, account.folderPath);
       if (reading && !Array.isArray(reading)) {
         windows = reading.windows;
         absentWindowIds = reading.absentWindowIds;
+        fetchedAtMs = reading.fetchedAtMs ?? null;
       } else {
         windows = reading;
       }
@@ -1448,13 +1534,16 @@ export class AccountService {
         return false;
       }
     }
-    // A full window the row holds stays full until its reset (`keepFullWindows`). Read again: a
-    // live report may have landed while the CLI ran.
+    // A full window the row holds stays full until its reset, unless this read is newer and well
+    // under full, which means the provider reset the account early (`keepFullWindowsOfIdleRead`).
+    // The row is read again, since a live report may have landed while the CLI ran.
     // A window the read says the account does not have is not carried over, full or not: its plan
     // changed, and a kept line would contradict the absent set it is stored beside.
-    const stored = (this.dependencies.repository.getById(accountId)?.lastUsage ?? [])
-      .filter((window) => !absentWindowIds?.includes(window.id));
-    this.dependencies.repository.updateUsage(accountId, keepFullWindows(stored, windows, this.nowSeconds()), absentWindowIds, 'idle');
+    const row = this.dependencies.repository.getById(accountId);
+    const stored = (row?.lastUsage ?? []).filter((window) => !absentWindowIds?.includes(window.id));
+    const storedAtMs = row?.lastUsageAt ? Date.parse(row.lastUsageAt) : null;
+    const next = keepFullWindowsOfIdleRead(stored, windows, { storedAtMs, fetchedAtMs }, this.nowSeconds());
+    this.dependencies.repository.updateUsage(accountId, next, absentWindowIds, 'idle');
     this.changed();
     return true;
   }
@@ -1512,17 +1601,37 @@ export class AccountService {
     this.ensureDefaultAccount(agent);
     const folderPath = this.reserveFolder(agent);
     const account = this.dependencies.repository.insert({ agent, kind: 'folder', folderPath, status: 'signed-out' });
-    await this.refreshFolder(account);
+    this.rowsBeingSignedIn.add(account.id);
+    try {
+      await this.refreshFolder(account);
+    } catch (error) {
+      // The sign-in never starts, and the caller has no id to remove the row by.
+      this.remove(account.id);
+      throw error;
+    }
     return this.dependencies.repository.getById(account.id);
   }
 
   /**
    * After a sign-in's terminal ends: reads who signed in. An account already in the list (the
-   * same email) is not added twice: the new row goes and the existing one is named. A sign-in
-   * that did not finish removes a row that never had one, and keeps one that did (a Sign in on a
-   * signed-out row). The folder is never deleted.
+   * same email) is not added twice: the new row goes and the existing one is named, or takes the
+   * new folder when it is not signed in itself. A sign-in that did not finish removes a row that
+   * never had one, and keeps one that did (a Sign in on a signed-out row). The folder is never
+   * deleted.
    */
   async completeLogin(accountId: string): Promise<{ account: AgentAccount | null; duplicateOf: AgentAccount | null }> {
+    try {
+      return await this.completeLoginRead(accountId, this.rowsBeingSignedIn.has(accountId));
+    } finally {
+      // Dropped only once the read has settled. Another read of the row that lands meanwhile (the
+      // login watch, the tab's refresh) must not take the listed login this read is about to place.
+      // A read with no answer ends the sign-in too, so the next one may take the login.
+      this.rowsBeingSignedIn.delete(accountId);
+    }
+  }
+
+  /** `completeLogin`'s read. `isNewRow` says Add account made the row for this sign-in. */
+  private async completeLoginRead(accountId: string, isNewRow: boolean): Promise<{ account: AgentAccount | null; duplicateOf: AgentAccount | null }> {
     const repository = this.dependencies.repository;
     const before = repository.getById(accountId);
     if (!before) return { account: null, duplicateOf: null };
@@ -1530,16 +1639,17 @@ export class AccountService {
     // own folder while another home took its login is what a sign-in landing in the wrong home
     // looks like, and that home's change can be reported by this very call (`kangentic_sign_in`).
     this.signInsEnded.set(before.agent, (this.signInsEnded.get(before.agent) ?? 0) + 1);
-    // A row made for this sign-in: it never named a login. Only such a row is ever removed here,
-    // never the agent's own home or a row that named a login (a Sign in on a row set aside).
-    if (before.kind === 'folder' && before.email === null && before.status === 'signed-out') return this.completeNewRowLogin(before);
+    // A row made for this sign-in, or one that never named a login. Only such a row is ever removed
+    // here, never the agent's own home or a row that named a login before (a Sign in on a row set
+    // aside).
+    if (before.kind === 'folder' && (isNewRow || (before.email === null && before.status === 'signed-out'))) return this.completeNewRowLogin(before);
     const account = await this.refreshIdentity(accountId);
     if (!account) return { account: null, duplicateOf: null };
     // A Sign in on a row that landed another login already listed (the browser held another
-    // account): the row stays set aside, and the dialog names the row that login belongs to. The
-    // agent's own home set aside with no email is the same case: without the name, the dialog
-    // read the finished sign-in as one that did not finish (#982).
-    if (account.status === 'replaced' && (before.email || before.kind === 'default')) {
+    // account): the row stays set aside, and the dialog names the row that login belongs to. A row
+    // set aside with no email is the same case: without the name, the dialog read the finished
+    // sign-in as one that did not finish (#982).
+    if (account.status === 'replaced') {
       const homeLogin = await this.homeLoginOf(account);
       const duplicateOf = homeLogin
         ? repository.listForAgent(account.agent).find((other) => other.id !== account.id && other.status !== 'replaced' && sameLogin(loginOf(other), homeLogin)) ?? null
@@ -1549,7 +1659,7 @@ export class AccountService {
     return { account, duplicateOf: null };
   }
 
-  /** `completeLogin` for a row made for this sign-in, which never named a login. */
+  /** `completeLogin` for a row made for this sign-in, which named no login before it. */
   private async completeNewRowLogin(before: AgentAccount): Promise<{ account: AgentAccount | null; duplicateOf: AgentAccount | null }> {
     const repository = this.dependencies.repository;
     const read = await this.readIdentity(before);
@@ -1562,13 +1672,19 @@ export class AccountService {
       return { account: null, duplicateOf: null };
     }
     const found = loginFromRead(read.identity);
-    const duplicateOf = repository.listForAgent(before.agent)
-      .find((other) => other.id !== before.id && sameLogin(loginOf(other), found)) ?? null;
-    if (duplicateOf?.status === 'replaced' && duplicateOf.kind === 'folder' && before.folderPath) {
-      // The login of a row set aside, signed in again through Add account: that row takes this
-      // folder, which now holds its login, so it is listed once and keeps its place. Its old
-      // folder stays on disk. Written from this read, never through `refreshIdentity`: that would
-      // re-point the sessions still running in the old folder, which holds another login, to it.
+    let duplicateOf = this.otherRowNaming(before, found);
+    if (duplicateOf?.kind === 'default' && duplicateOf.status !== 'replaced' && !isSignedIn(duplicateOf)) {
+      // The agent's own home may have been signed in since its row was read, and it cannot take
+      // the new folder, so its CLI answers first.
+      await this.refreshIdentity(duplicateOf.id);
+      duplicateOf = this.otherRowNaming(before, found);
+    }
+    if (duplicateOf?.kind === 'folder' && !isSignedIn(duplicateOf) && before.folderPath) {
+      // The login of a row that is set aside, signed out or without its links, signed in again
+      // through Add account: that row takes this folder, which now holds its login, so it is
+      // listed once and keeps its place. Its old folder stays on disk. Written from this read,
+      // never through `refreshIdentity`: that would re-point the sessions still running in the old
+      // folder of a row set aside, which holds another login, to it.
       repository.setFolderPath(duplicateOf.id, before.folderPath);
       repository.delete(before.id);
       repository.updateIdentity(duplicateOf.id, {
@@ -1580,12 +1696,17 @@ export class AccountService {
       this.changed();
       return { account: repository.getById(duplicateOf.id), duplicateOf: null };
     }
-    if (duplicateOf?.status === 'replaced' && duplicateOf.kind === 'default') {
-      // The agent's own home lost this login to a `/login` and holds another listed one. The
-      // new folder now holds this login, so it keeps the row; the home's row stays set aside
-      // with no email, as a home whose login is listed elsewhere reads.
+    if (duplicateOf?.kind === 'default' && !isSignedIn(duplicateOf)) {
+      // The agent's own home lost this login, to a `/login` with another listed one or to a sign
+      // out. The new folder now holds this login, so it keeps the row; the home's row is set aside
+      // with no email, as a home whose login is listed elsewhere reads. A removed own login stays
+      // off the list: its login is back on the new row.
       this.setAside(duplicateOf, NO_LOGIN);
       await this.applyIdentity(before, read.identity, read.linked);
+      // The refusal was this login's, and its live sessions ran as it, unless the row was set aside
+      // already: then it holds no mark and its sessions run as another row.
+      if (duplicateOf.refusedAt) repository.setRefusal(before.id, duplicateOf.refusedAt, duplicateOf.refusalText);
+      if (duplicateOf.status !== 'replaced') this.repointSessions(duplicateOf.id, before.id);
       this.changed();
       return { account: repository.getById(before.id), duplicateOf: null };
     }
@@ -1617,6 +1738,12 @@ export class AccountService {
     await this.applyIdentity(before, read.identity, read.linked);
     this.changed();
     return { account: repository.getById(before.id), duplicateOf: null };
+  }
+
+  /** The row besides `row` that names `login`, one that is signed in ahead of one that is not. */
+  private otherRowNaming(row: AgentAccount, login: LoginIdentity): AgentAccount | null {
+    const others = this.dependencies.repository.listForAgent(row.agent).filter((other) => other.id !== row.id);
+    return preferSignedIn(others.filter((other) => sameLogin(loginOf(other), login))) ?? null;
   }
 
   /**
@@ -1678,6 +1805,8 @@ export class AccountService {
       repository.delete(accountId);
       this.revealOwnLoginWhenAlone(account.agent);
     }
+    this.rowsBeingSignedIn.delete(accountId);
+    this.setAsideChecks.delete(accountId);
     this.emptyUsageStreaks.delete(accountId);
     this.identityRunFailures.delete(accountId);
     this.changed();
@@ -1837,6 +1966,35 @@ export class AccountService {
       await this.carryConversation(adapter, ordered[0], ordered, resume);
       return { id: ordered[0].id, agent, kind: 'default', env: {} };
     }
+    const prepareFrom = (accounts: readonly AgentAccount[]): Promise<ResolvedAccount | null> =>
+      this.prepareRunnable(adapter, agent, accounts, overrideAccountId, conversationAccountId, resume);
+    let prepared = await prepareFrom(ordered);
+    if (!prepared && (await this.recoverOwnRow(agent))) prepared = await prepareFrom(this.ordered(agent));
+    if (prepared) return prepared;
+    // More than one account and none could be prepared: the spawn runs on the agent's own login,
+    // which is the `default` row, with nothing added to its env. Read from every row: a removed own
+    // login (task #1347) is still what the CLI runs on with nothing added.
+    this.reportProblem('spawn-account-unresolved', agent, {
+      accounts: ordered.length,
+      named: Boolean(overrideAccountId),
+      ...unresolvedStatusFacts(this.dependencies.repository.listForAgent(agent)),
+    });
+    const ownLogin = this.ownLoginRow(agent);
+    // `ordered` is passed on for the folder homes a conversation's files may sit in; the own
+    // login's home is added by `carryConversation` itself, listed or not.
+    if (ownLogin) await this.carryConversation(adapter, ownLogin, ordered, resume);
+    return ownLogin ? { id: ownLogin.id, agent, kind: 'default', env: {} } : null;
+  }
+
+  /** The first account a spawn can run on, with its folder and env ready, or null when none can. */
+  private async prepareRunnable(
+    adapter: AgentAdapter,
+    agent: string,
+    ordered: readonly AgentAccount[],
+    overrideAccountId: string | null | undefined,
+    conversationAccountId: string | null | undefined,
+    resume: SpawnResume | undefined,
+  ): Promise<ResolvedAccount | null> {
     // A named account is taken only while it can run: a session moved onto a signed-out login
     // would start on a refusal.
     const override = overrideAccountId
@@ -1846,7 +2004,7 @@ export class AccountService {
     // Taken while it is signed in, even full: a limit is a wait, a refused resume is a dead end.
     // Read from every row: a removed own login (task #1347) still holds its conversations.
     const support = adapter.accounts;
-    const conversationAccount = support.kind === 'folder' && support.conversationsStayOnAccount && conversationAccountId !== undefined
+    const conversationAccount = support?.kind === 'folder' && support.conversationsStayOnAccount && conversationAccountId !== undefined
       ? this.dependencies.repository.listForAgent(agent)
         .find((account) => (conversationAccountId === null ? account.kind === 'default' : account.id === conversationAccountId) && account.status === 'ok')
       : undefined;
@@ -1862,7 +2020,8 @@ export class AccountService {
         if (candidate.kind === 'folder' && !(await this.refreshFolder(candidate))) continue;
       } catch (error) {
         // One account whose folder cannot be read must not cost the others their turn.
-        this.reportProblem('spawn-account-unresolved', agent, { threw: true, kind: candidate.kind }, error);
+        // `reason` keys the latch, so this never drops the report that no account could run.
+        this.reportProblem('spawn-account-unresolved', agent, { threw: true, kind: candidate.kind, reason: 'folder-refresh-threw' }, error);
         continue;
       }
       const env = this.envFor(candidate, adapter);
@@ -1870,15 +2029,27 @@ export class AccountService {
       await this.carryConversation(adapter, candidate, ordered, resume);
       return { id: candidate.id, agent, kind: candidate.kind, env };
     }
-    // More than one account and none could be prepared: the spawn runs on the agent's own login,
-    // which is the `default` row, with nothing added to its env. Read from every row: a removed own
-    // login (task #1347) is still what the CLI runs on with nothing added.
-    this.reportProblem('spawn-account-unresolved', agent, { accounts: ordered.length, named: Boolean(overrideAccountId) });
-    const ownLogin = this.ownLoginRow(agent);
-    // `ordered` is passed on for the folder homes a conversation's files may sit in; the own
-    // login's home is added by `carryConversation` itself, listed or not.
-    if (ownLogin) await this.carryConversation(adapter, ownLogin, ordered, resume);
-    return ownLogin ? { id: ownLogin.id, agent, kind: 'default', env: {} } : null;
+    return null;
+  }
+
+  /**
+   * With nothing to run a spawn on, checks the agent's own home when its row is set aside, and
+   * returns true when that made the row runnable. A spawn at project open can come before the first
+   * scheduled read, on a list an earlier version left with every row unable to run (Sentry
+   * DESKTOP-8D). The CLI runs only when the home's file names a login that could change the row, and
+   * spawns share that run (`checkSetAsideRow`), so a background run waits on it once a minute at most.
+   */
+  private async recoverOwnRow(agent: string): Promise<boolean> {
+    const own = this.ownLoginRow(agent);
+    if (own?.status !== 'replaced') return false;
+    try {
+      await this.checkHomeIdentity(own.id);
+    } catch (error) {
+      // The spawn still runs on the agent's own login. `reason` keys the latch, so this never drops
+      // the report of each row's status that follows it.
+      this.reportProblem('spawn-account-unresolved', agent, { threw: true, kind: 'default', reason: 'own-home-check-threw' }, error);
+    }
+    return this.ownLoginRow(agent)?.status === 'ok';
   }
 
   /**
@@ -1899,6 +2070,29 @@ export class AccountService {
     }
   }
 }
+
+/**
+ * How many of the agent's rows read each status, for a spawn no account could be prepared for
+ * (Sentry DESKTOP-8D could not say). `all-signed-out` is the reason when no row could have run
+ * whatever Kangentic did: that is the user's own state, sent as a warning.
+ */
+function unresolvedStatusFacts(accounts: readonly AgentAccount[]): AccountProblemFacts {
+  const count = (status: AgentAccountStatus): number => accounts.filter((account) => account.status === status).length;
+  const counts = {
+    status_ok: count('ok'),
+    status_signed_out: count('signed-out'),
+    status_no_subscription: count('no-subscription'),
+    status_not_found: count('not-found'),
+    status_link_failed: count('link-failed'),
+    status_replaced: count('replaced'),
+  } satisfies Record<`status_${UnderscoredStatus}`, number>;
+  const allSignedOut = counts.status_signed_out + counts.status_no_subscription === accounts.length;
+  return { ...counts, ...(allSignedOut ? { reason: ALL_SIGNED_OUT } : {}) };
+}
+
+/** Each status as a fact's name spells it, so a new status fails typecheck until it is counted. */
+type UnderscoredStatus<Status extends string = AgentAccountStatus> =
+  Status extends `${infer Head}-${infer Tail}` ? `${Head}_${UnderscoredStatus<Tail>}` : Status;
 
 /** What an account row keeps of a window: the window itself, without the per-report stamps. */
 function storedWindow(rateLimitWindow: RateLimitWindow): RateLimitWindow {
@@ -1995,7 +2189,7 @@ export async function resolveSpawnAccount(
   } catch (error) {
     // An account that cannot be prepared must not stop the spawn: it runs on the agent's own login.
     console.warn('[ACCOUNTS] Could not resolve an account for the spawn:', error);
-    service?.reportProblem('spawn-account-unresolved', agent, { threw: true }, error);
+    service?.reportProblem('spawn-account-unresolved', agent, { threw: true, reason: 'resolve-threw' }, error);
     return null;
   }
 }
@@ -2022,7 +2216,7 @@ export async function resolveBackgroundRunAccount(agent: string, cliPath: string
     return resolved ? { id: resolved.id, env: resolved.env } : null;
   } catch (error) {
     console.warn('[ACCOUNTS] Could not pick an account for a background run:', error instanceof Error ? error.name : 'unknown');
-    service?.reportProblem('spawn-account-unresolved', agent, { threw: true }, error);
+    service?.reportProblem('spawn-account-unresolved', agent, { threw: true, reason: 'resolve-threw' }, error);
     return null;
   }
 }

@@ -41,6 +41,10 @@ msgstr "有終端機正開啟此對話。"
 msgid "Add terminal"
 msgstr "新增終端機"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+msgid "Agent is driving"
+msgstr "代理正在操控"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -208,10 +212,6 @@ msgstr "對話將從「先前」中移除，且無法再被搜尋。代理會保
 #: src/renderer/components/command-bar/stop-command-terminal.ts
 msgid "Its process may still be running."
 msgstr "其處理程序可能仍在執行。"
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-msgid "Kept alive until you close it"
-msgstr "保持運作，直到你關閉為止"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 msgid "Maximize panel"

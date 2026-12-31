@@ -11,9 +11,11 @@ import type { BrowserPaneVisibility } from '../../shared/types';
 import {
   browserOwnerKind,
   isCommandTerminalBrowserOwner,
+  isDesignAgentBrowserOwner,
   parseCommandTerminalBrowserOwner,
   type BrowserOwnerKind,
 } from '../../shared/browser/browser-owner';
+import { callerMayReachSurface, foreignSurfaceDetail, surfaceIsListedFor } from './surface-reach';
 
 /**
  * Registry mapping an open embedded Browser pane to its guest `<webview>`
@@ -87,6 +89,12 @@ export interface BrowserPaneEntry {
   /** Last known navigated URL (null until the first navigation lands). */
   url: string | null;
   registeredAt: number;
+  /**
+   * When the surface was last used: registered, driven by an agent, or put on
+   * or taken off the user's screen. What the idle sweep measures
+   * (`idle-browser-sweep.ts`).
+   */
+  lastUsedAt: number;
   kind: BrowserSurfaceKind;
   /**
    * The size of the `<webview>` element itself, in CSS pixels, as the renderer
@@ -141,9 +149,10 @@ export interface BrowserPaneStatus extends BrowserPaneEntry {
   /** True when a CDP debugger is currently attached to the guest. */
   debuggerAttached: boolean;
   /**
-   * Who the surface belongs to. A Command Terminal's surface carries its owner
-   * key in `taskId` (`src/shared/browser/browser-owner.ts`), which names no board task,
-   * so an agent reads this rather than treating that value as a task id.
+   * Who the surface belongs to. A Command Terminal's and a Design agent's
+   * surface carry their owner key in `taskId` (`src/shared/browser/browser-owner.ts`),
+   * which names no board task, so an agent reads this rather than treating that
+   * value as a task id.
    */
   owner: BrowserOwnerKind;
   /** The Command Terminal slot (`slot-1`, ...) for a Command Terminal's surface, else null. */
@@ -185,7 +194,9 @@ export type ResolveTargetResult =
   | { ok: true; entry: BrowserPaneEntry }
   | {
       ok: false;
-      kind: 'no-pane-open' | 'multiple-panes' | 'foreign-project' | 'surface-gone';
+      // `foreign-surface`: the named surface is in the caller's project and is
+      // not the caller's to reach (`surface-reach.ts`, #1517).
+      kind: 'no-pane-open' | 'multiple-panes' | 'foreign-project' | 'foreign-surface' | 'surface-gone';
       detail: string;
       candidates?: BrowserPaneEntry[];
     };
@@ -215,7 +226,7 @@ const FOREIGN_PROJECT_HINT =
  * can actually perform. Keep this pointing at the tool, not at the pill.
  */
 const NO_PANE_OPEN_HINT =
-  'Call kangentic_browser_open_pane with a url, a purpose and a reason to open and load your own Browser pane, then retry.';
+  'Call kangentic_browser_open_pane with a url, a purpose and a reason to open and load your own browser, then retry.';
 
 /**
  * Why a pane left the registry. Every deletion names one.
@@ -246,15 +257,21 @@ export type PaneUnregisterReason =
    */
   | 'user-closed'
   /**
-   * Main destroyed an offscreen lane (agent closed it, its session ended, it
-   * went idle, or it was reclaimed because the visible pane returned).
+   * Main destroyed an offscreen lane (agent closed it, its session ended, or
+   * it was reclaimed because the visible pane returned).
    *
    * Distinct from `renderer-unmount` even though both run through `unregister`:
    * a lane has no renderer to unmount, and reporting one would point an
    * investigation at the wrong process - the exact ambiguity this enum exists
    * to remove.
    */
-  | 'lane-destroyed';
+  | 'lane-destroyed'
+  /**
+   * Nobody could see the page and nothing used it for 30 minutes
+   * (`idle-browser-sweep.ts`), pane or lane. No lane is stood up for it: the
+   * close gives its memory back, and a lane would spend it again.
+   */
+  | 'idle-closed';
 
 // `detachAll` is deliberately absent. It bulk-clears on the synchronous
 // `before-quit` path (see .claude/rules/synchronous-shutdown.md), where adding
@@ -272,6 +289,7 @@ const RETIRED_REASON_WORDS = {
   'lane-destroyed': 'the lane was closed',
   'self-heal-dead-guest': 'its tab was destroyed',
   'user-closed': 'the user closed the browser',
+  'idle-closed': 'it was closed after 30 minutes unused',
 } satisfies Record<PaneUnregisterReason, string>;
 
 /** What `forget()` remembers so a later explicit-handle miss can say what happened. */
@@ -321,9 +339,16 @@ function bestRanked(entries: readonly BrowserPaneEntry[]): BrowserPaneEntry[] {
   return winners;
 }
 
-/** "your task <id>" or "your Command Terminal", for a refusal an agent reads. */
+/** "your task <id>", "your Command Terminal" or the Design agent, for a refusal an agent reads. */
 function ownerPhrase(ownerKey: string): string {
-  return isCommandTerminalBrowserOwner(ownerKey) ? 'your Command Terminal' : `your own task ${ownerKey}`;
+  if (isCommandTerminalBrowserOwner(ownerKey)) return 'your Command Terminal';
+  return isDesignAgentBrowserOwner(ownerKey) ? 'you, the Design agent' : `your own task ${ownerKey}`;
+}
+
+/** Whose surface it is, for an error about the surface itself. */
+function surfaceOwnerPhrase(ownerKey: string): string {
+  if (isCommandTerminalBrowserOwner(ownerKey)) return 'a Command Terminal\'s';
+  return isDesignAgentBrowserOwner(ownerKey) ? 'a Design agent\'s hidden page' : `task ${ownerKey}`;
 }
 
 function describeSurface(entry: BrowserPaneEntry): string {
@@ -416,6 +441,7 @@ export class BrowserPaneRegistry {
       existing.projectId = input.projectId;
       existing.url = input.url ?? existing.url;
       if (input.visibility) existing.visibility = input.visibility;
+      existing.lastUsedAt = Date.now();
       console.log(
         `[browser-pane] rebound handle=${existing.sessionId} owner=${shortId(existing.ownerSessionId)} ` +
           `task=${existing.taskId.slice(0, 8)} wc=${existing.webContentsId}`,
@@ -424,6 +450,7 @@ export class BrowserPaneRegistry {
       return existing;
     }
 
+    const now = Date.now();
     const entry: BrowserPaneEntry = {
       sessionId: input.handle ?? `pane_${randomUUID().slice(0, 8)}`,
       ownerSessionId: input.ownerSessionId,
@@ -431,7 +458,8 @@ export class BrowserPaneRegistry {
       projectId: input.projectId,
       webContentsId: input.webContentsId,
       url: input.url,
-      registeredAt: Date.now(),
+      registeredAt: now,
+      lastUsedAt: now,
       kind: input.kind ?? 'pane',
       widgetSize: null,
       visibility: input.visibility ?? (input.kind === 'lane' ? 'offscreen' : 'showing'),
@@ -597,8 +625,30 @@ export class BrowserPaneRegistry {
   setVisibility(webContentsId: number, visibility: BrowserPaneVisibility): boolean {
     const entry = this.findByWebContentsId(webContentsId);
     if (!entry || entry.visibility === visibility) return false;
+    // Leaving the screen starts the idle clock, and coming back restarts it. A
+    // move between two hidden states (the user closing the window of a pane
+    // already behind the terminal) is no use of the page.
+    if (entry.visibility === 'showing' || visibility === 'showing') entry.lastUsedAt = Date.now();
     entry.visibility = visibility;
     return true;
+  }
+
+  /**
+   * Forget that the owner's page closed for being idle. A Command Terminal slot
+   * outlives its terminal, and the next one in it never had that page: told of it,
+   * its agent would look for an address the end of the terminal already dropped.
+   */
+  forgetIdleClose(ownerKey: string): void {
+    for (let index = this.retiredSurfaces.length - 1; index >= 0; index -= 1) {
+      const surface = this.retiredSurfaces[index];
+      if (surface.taskId === ownerKey && surface.reason === 'idle-closed') this.retiredSurfaces.splice(index, 1);
+    }
+  }
+
+  /** An agent uses this surface now, so it is not idle. Unknown handles are ignored. */
+  touch(handle: string): void {
+    const entry = this.panes.get(handle);
+    if (entry) entry.lastUsedAt = Date.now();
   }
 
   /**
@@ -755,10 +805,20 @@ export class BrowserPaneRegistry {
           detail: `Surface ${selector.sessionId} belongs to a different project than this connection. ${FOREIGN_PROJECT_HINT}`,
         };
       }
+      // A Designer's hidden page and the task's Browser pane never cross, even
+      // by a handle read out of `list_panes` (#1517).
+      if (!callerMayReachSurface(selector.callerTaskId, entry.taskId)) {
+        return { ok: false, kind: 'foreign-surface', detail: foreignSurfaceDetail(selector.callerTaskId) };
+      }
       return { ok: true, entry };
     }
 
     if (selector.taskId) {
+      // The same line for a task named outright: a Designer naming the task it
+      // draws for would otherwise drive that task's pane.
+      if (!callerMayReachSurface(selector.callerTaskId, selector.taskId)) {
+        return { ok: false, kind: 'foreign-surface', detail: foreignSurfaceDetail(selector.callerTaskId) };
+      }
       // Query unscoped, then filter, so "no pane for this task anywhere" stays
       // distinguishable from "that task's pane lives in another project".
       const anywhere = this.getByTaskId(selector.taskId);
@@ -789,10 +849,13 @@ export class BrowserPaneRegistry {
       return { ok: true, entry: best[0] };
     }
 
-    // No explicit selector.
+    // No explicit selector. A surface the caller may not reach is not in the
+    // pool at all: a Designer's hidden page is never "the single pane open in
+    // the project", and never one of the "other panes" a refusal offers.
     const inScopePanes: BrowserPaneEntry[] = [];
     let unattributedCount = 0;
     for (const entry of this.panes.values()) {
+      if (!callerMayReachSurface(selector.callerTaskId, entry.taskId)) continue;
       if (this.inScope(entry, scope)) inScopePanes.push(entry);
       else if (entry.projectId === null) unattributedCount += 1;
     }
@@ -823,10 +886,15 @@ export class BrowserPaneRegistry {
       const unattributed = this.getByTaskId(selector.callerTaskId).some((entry) => entry.projectId === null)
         ? ' You have a registered Browser pane with no project recorded, which a scoped caller cannot use. Close and reopen it so it registers against this project.'
         : '';
+      // Nobody closed this one, so a caller that names no handle is told too.
+      const lastRetired = this.retiredSurfaces.findLast((surface) => surface.taskId === selector.callerTaskId);
+      const closedIdle = lastRetired?.reason === 'idle-closed' && this.inScope(lastRetired, scope)
+        ? ` The last one is gone: ${RETIRED_REASON_WORDS['idle-closed']}. open_pane with no url reopens its address on a fresh page.`
+        : '';
       return {
         ok: false,
         kind: 'no-pane-open',
-        detail: `No Browser surface is open for ${ownerPhrase(selector.callerTaskId)}. ${NO_PANE_OPEN_HINT}${others}${unattributed}`,
+        detail: `No Browser surface is open for ${ownerPhrase(selector.callerTaskId)}.${closedIdle} ${NO_PANE_OPEN_HINT}${others}${unattributed}`,
       };
     }
 
@@ -909,11 +977,18 @@ export class BrowserPaneRegistry {
         detail: `Surface ${handle} belonged to a different project than this connection. ${FOREIGN_PROJECT_HINT}`,
       };
     }
+    // A Designer's old handle says nothing to anyone else, as its live page does not.
+    if (!callerMayReachSurface(selector.callerTaskId, retired.taskId)) {
+      return { ok: false, kind: 'foreign-surface', detail: foreignSurfaceDetail(selector.callerTaskId) };
+    }
     const commandTerminal = isCommandTerminalBrowserOwner(retired.taskId);
-    const owner = commandTerminal ? 'a Command Terminal' : `task ${retired.taskId}`;
+    const designAgent = isDesignAgentBrowserOwner(retired.taskId);
+    const owner = commandTerminal ? 'a Command Terminal' : designAgent ? 'the Design agent' : `task ${retired.taskId}`;
     const jar = commandTerminal
       ? "every Command Terminal of a project shares the project's terminals jar"
-      : "every surface of a task shares the task's jar";
+      : designAgent
+        ? "a Design agent's page shares the jar of the task it draws for"
+        : "every surface of a task shares the task's jar";
     return {
       ok: false,
       kind: 'surface-gone',
@@ -932,7 +1007,9 @@ export class BrowserPaneRegistry {
     const surfaces = this.getByTaskId(selector.callerTaskId)
       .filter((entry) => this.inScope(entry, selector.projectId))
       .sort((left, right) => surfaceRank(left) - surfaceRank(right));
-    const owner = isCommandTerminalBrowserOwner(selector.callerTaskId) ? 'Your Command Terminal' : 'Your task';
+    const owner = isCommandTerminalBrowserOwner(selector.callerTaskId)
+      ? 'Your Command Terminal'
+      : isDesignAgentBrowserOwner(selector.callerTaskId) ? 'Your Design agent session' : 'Your task';
     if (surfaces.length === 0) {
       return `${owner} has no Browser surface open now. Call kangentic_browser_open_pane with a url, a purpose and a reason to open one, then pass the handle it returns as sessionId (or omit sessionId to use it).`;
     }
@@ -947,8 +1024,12 @@ export class BrowserPaneRegistry {
    * Panes visible to a caller scoped to `projectId`, plus counts of what was
    * withheld so an empty list is never mistaken for an idle machine. Built over
    * `list()` so the alive / debugger-attached enrichment lives in one place.
+   *
+   * A surface the caller is never told about (another Design agent's hidden
+   * page, `surfaceIsListedFor`) is neither listed nor counted: a count of
+   * something `list_panes` then hides sends the agent looking for it.
    */
-  listForProject(projectId: string): {
+  listForProject(projectId: string, callerOwnerKey: string | undefined): {
     panes: BrowserPaneStatus[];
     otherProjectPaneCount: number;
     unknownProjectPaneCount: number;
@@ -957,6 +1038,7 @@ export class BrowserPaneRegistry {
     let otherProjectPaneCount = 0;
     let unknownProjectPaneCount = 0;
     for (const status of this.list()) {
+      if (!surfaceIsListedFor(callerOwnerKey, status.taskId)) continue;
       if (status.projectId === projectId) panes.push(status);
       else if (status.projectId === null) unknownProjectPaneCount += 1;
       else otherProjectPaneCount += 1;
@@ -976,7 +1058,7 @@ export class BrowserPaneRegistry {
       return {
         ok: false,
         kind: 'pane-destroyed',
-        detail: `Browser surface ${entry.sessionId} (task ${entry.taskId}) was destroyed. Call kangentic_browser_list_panes to see what is open, or kangentic_browser_open_pane to open your task's pane again.`,
+        detail: `Browser surface ${entry.sessionId} (${surfaceOwnerPhrase(entry.taskId)}) was destroyed. Call kangentic_browser_list_panes to see what is open, or kangentic_browser_open_pane to open your own browser again.`,
       };
     }
     return { ok: true, entry, webContents: guest };

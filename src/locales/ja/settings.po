@@ -57,10 +57,20 @@ msgstr "{comboName} は OS または別のアプリで既に使用されてい�
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, other {競合が検出されました}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, other {#件の変更}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, other {# 個のファイル}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, other {#件の変更が削除されます。}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
@@ -810,6 +820,7 @@ msgid "Change foreground"
 msgstr "前景色を変更"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 #, fuzzy
 msgid "Changes"
@@ -943,7 +954,12 @@ msgstr "開いているタスクウィンドウをすべて閉じます"
 msgid "Closes the focused task window"
 msgstr "フォーカス中のタスクウィンドウを閉じます"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "未使用のブラウザーを30分後に閉じます。"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "今閉じると、デザインガイドの編集内容は破棄されます。"
@@ -1396,7 +1412,7 @@ msgid "Description"
 msgstr "説明"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "デザインガイド"
@@ -1475,12 +1491,12 @@ msgstr "クラッシュが繰り返されたため音声入力を停止しまし
 msgid "Diff view"
 msgstr "差分の表示"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard"
 msgstr "破棄"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard unsaved changes?"
 msgstr "未保存の変更を破棄しますか?"
@@ -1723,18 +1739,38 @@ msgstr "フォントサイズ"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "アプリの終了中に起きたクラッシュについて、終了させたのがユーザー、アップデート、システムのどれか"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "削除したプロジェクトのフォルダーを削除できなかった場合、アプリが試行した時間の範囲、そこに実行中のプロセスが残っていたかどうか、およびフォルダーを使用していたのがアプリ自身のものかどうか (プログラム名は含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "起動中に停止したデザイナーについて、そのエージェントが起動していたかどうかと、画面モードがどこで設定されたか (設定の値は含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "失敗した自動化のトリガー、および貼り付けたメッセージについては、貼り付け時に確認された内容を示す固定コードと、その後の出力のサイズ範囲（出力そのものは含まない）"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "失敗した git の処理について、失敗した git コマンド、git が拒否した内容、システムが示した理由、見つかった git ファイルの種類を表す固定コード (git 自体のテキストやそのパスは含みません)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "失敗した git の処理について、失敗した git コマンド、その終了コード、git が拒否した内容、git が出力したテキストの種類、システムが示した理由、見つかった git ファイルの種類、タスクフォルダーが残ったかどうかを表す固定コード (git 自体のテキストやそのパスは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "処理されたエラーについて、その種類、固定の失敗コード、およびインターフェイスのクラッシュの場合は発生元のコンポーネント名 (エラー自体のテキストは含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "タイムアウトしたページのスクリーンショットについて、ページがまだ読み込み中だったかどうか、アプリに応答したかどうか、その間に再読み込みされたかどうか (どのページかは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1748,6 +1784,11 @@ msgstr "削除できなかったタスクフォルダーについて、アプリ
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "サインイン状態を読み取れなかったエージェントアカウントについて、応答の形式を示す固定コードとサイズの範囲 (応答そのものは含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "SSH ホストで起動に失敗したエージェントについて、接続の切断でホストの応答が失われたかどうかと、ホストが要求を受け取っていたかどうか (どのホストかは含みません)"
 
@@ -1755,6 +1796,11 @@ msgstr "SSH ホストで起動に失敗したエージェントについて、�
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "起動に失敗したエージェントについて、シェル自身の起動時に実行できなかったコマンドと、シェルが最後に表示した内容の形を示す固定コード (テキストは含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "起動に失敗したエージェントについて、最後の状態と画面、前回の実行の終わり方、再試行の結果を示す固定コード (テキストは含みません)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1795,6 +1841,11 @@ msgstr "暗号化された通信を中継し、鍵は保持しません。"
 #, fuzzy
 msgid "Full control"
 msgstr "フルコントロール"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "全文"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2007,6 +2058,11 @@ msgstr "各イベントの通知方法。"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
+msgid "Idle browsers"
+msgstr "アイドル状態のブラウザー"
+
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Ignore whitespace"
 msgstr "空白を無視"
 
@@ -2139,7 +2195,7 @@ msgstr "保持"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "最後の単語が途切れないよう、キーを離した後も少しの間録音を続けます。"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Keep editing"
 msgstr "編集を続ける"
@@ -2507,6 +2563,11 @@ msgstr "アカウントを持つエージェントはありません"
 #, fuzzy
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "カメラがない場合は、リンクをコピーしてアプリに貼り付けてください。"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "変更なし"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 #, fuzzy
@@ -3192,6 +3253,11 @@ msgstr "並べ替え"
 msgid "Reorder {name}"
 msgstr "{name} を並べ替え"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset"
+msgstr "リセット"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 #, fuzzy
 msgid "Reset all"
@@ -3201,6 +3267,11 @@ msgstr "すべてリセット"
 #, fuzzy
 msgid "Reset all hotkeys?"
 msgstr "すべてのホットキーをリセットしますか?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "デザインガイドをリセットしますか？"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -3306,8 +3377,8 @@ msgstr "クラウド補正を選択しない限り、このマシン上で実行
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "短いターンを 1 回実行して、{agentName} がこのアカウントを再び受け付けるか確認します"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
 msgid "Save"
@@ -4182,6 +4253,11 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "下線"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Undo"
+msgstr "元に戻す"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
@@ -4205,8 +4281,8 @@ msgstr "使用状況"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "使用状況の分析データは、オープンソースの分析プラットフォーム Umami を実行する Kangentic 独自のサーバーに送信されます。Cookie は使用しません。IP アドレスから国、地域、都市を判定しますが、IP アドレス自体は保存されません。名前、メールアドレス、アカウントとは紐付かない分析 ID が各イベントと共に送信されます。"
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "使用状況の分析データは、オープンソースの分析プラットフォーム Umami を実行する Kangentic 独自のサーバーに送信されます。Cookie は使用しません。IP アドレスから国と地域を判定しますが、IP アドレス自体は保存されません。名前、メールアドレス、アカウントとは紐付かない分析 ID が各イベントと共に送信されます。"
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4351,6 +4427,11 @@ msgstr "収集しない情報"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "残ったタスクフォルダーのクリーンアップが自ら中止したとき、数えたフォルダーとタスクの数と、最も新しいフォルダーの経過時間の範囲 (名前は含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "データベースへの書き込みが待たされたとき、バックグラウンドの書き込みがデータベースを占有していた時間の範囲"
 
@@ -4411,8 +4492,18 @@ msgstr "Done への移動時"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "どのエージェントアカウントでも起動を実行できなかった場合、各サインイン状態のアカウント数 (どのアカウントかは含みません)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "アプリが多数のファイルハンドルを保持しているとき、保持していた数と種類の範囲と、それまでの稼働時間"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "アプリの検索ファイルが見つからないとき、見つからないアプリのパッケージ数の範囲"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

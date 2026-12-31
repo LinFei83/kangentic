@@ -335,6 +335,10 @@ msgid "If this task is resumed, the worktree will be recreated from the branch's
 msgstr "このタスクを再開すると、ブランチの最新のコミットからワークツリーが再作成されます。"
 
 #: src/renderer/components/board/task-card-view.tsx
+msgid "Its folder on the host isn't this task's. Resume says what to do."
+msgstr ""
+
+#: src/renderer/components/board/task-card-view.tsx
 #, fuzzy
 msgid "Its launcher could not be read, so it could not start safely from this shell."
 msgstr "ランチャーを読み取れなかったため、このシェルから安全に起動できませんでした。"
@@ -727,6 +731,10 @@ msgstr "ユーザーの対応待ち ({duration})"
 #, fuzzy
 msgid "Worktree missing"
 msgstr "ワークツリーが見つかりません"
+
+#: src/renderer/components/board/task-card-view.tsx
+msgid "Worktree taken"
+msgstr ""
 
 #: src/renderer/components/board/SendToBacklogDialog.tsx
 #, fuzzy

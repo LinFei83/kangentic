@@ -33,12 +33,33 @@ function toStructuredContent(data: unknown): Record<string, unknown> | null {
  * An error envelope. Extra fields on the error (an `ambiguous-selector`
  * refusal's `total` and `candidates`) ride in both blocks, so an agent reading
  * either one can pick a candidate without another call.
+ *
+ * `note` is the driver's, for a tool whose drive succeeded and whose own answer is
+ * an error, such as a selector that matched nothing.
  */
-export function errorToolResult(error: DriverError): McpToolResult {
+export function errorToolResult(error: DriverError, note?: string): McpToolResult {
+  return withDriverNote(
+    {
+      content: [{ type: 'text', text: JSON.stringify(error, null, 2) }],
+      structuredContent: { error },
+      isError: true,
+    },
+    note,
+  );
+}
+
+/**
+ * The driver's `note` in both blocks, so an agent reading either one sees it. Under
+ * a name of its own, because several tools answer with a `note` about their data.
+ */
+function withDriverNote(toolResult: McpToolResult, note: string | undefined): McpToolResult {
+  if (!note) return toolResult;
   return {
-    content: [{ type: 'text', text: JSON.stringify(error, null, 2) }],
-    structuredContent: { error },
-    isError: true,
+    ...toolResult,
+    content: [...toolResult.content, { type: 'text', text: note }],
+    ...(toolResult.structuredContent
+      ? { structuredContent: { ...toolResult.structuredContent, pageControlNote: note } }
+      : {}),
   };
 }
 
@@ -48,9 +69,12 @@ export function driverToolResult(result: DriverResult<unknown>): McpToolResult {
   const text =
     typeof result.data === 'string' ? result.data : JSON.stringify(result.data, null, 2);
   const structured = toStructuredContent(result.data);
-  return structured
-    ? { content: [{ type: 'text', text }], structuredContent: structured }
-    : { content: [{ type: 'text', text }] };
+  return withDriverNote(
+    structured
+      ? { content: [{ type: 'text', text }], structuredContent: structured }
+      : { content: [{ type: 'text', text }] },
+    result.note,
+  );
 }
 
 function formatBytes(bytes: number): string {
@@ -109,23 +133,23 @@ export function screenshotToolResult(
     if (data.localFilePath) meta.localFilePath = data.localFilePath;
     const summary = `Screenshot persisted to ${data.filePath} (${formatBytes(data.byteLength)}, ${data.width}x${data.height}, ${data.format}). Use Read to view.`;
     const filename = data.filePath.split(/[\\/]/).pop() || 'screenshot';
-    return {
+    return withDriverNote({
       content: [
         { type: 'resource_link', uri: data.fileUri, mimeType, name: filename, description: summary },
         { type: 'text', text: JSON.stringify(meta, null, 2) },
       ],
       structuredContent: meta,
-    };
+    }, result.note);
   }
   if (inlineCopy) {
     meta.filePath = inlineCopy.filePath;
     meta.location = inlineCopy.location;
   }
-  return {
+  return withDriverNote({
     content: [
       { type: 'image', data: data.base64, mimeType },
       { type: 'text', text: JSON.stringify(meta, null, 2) },
     ],
     structuredContent: meta,
-  };
+  }, result.note);
 }

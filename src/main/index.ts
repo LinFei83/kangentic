@@ -62,7 +62,8 @@ import { decideSecondInstanceAction, isStartupComplete, markStartupComplete, sho
 import { beginBoot, disposeBootSettle, noteWindowLoaded, trackBootWork, whenBootSettled } from './boot-settle';
 import { isBenignStreamWriteError } from './diagnostics/benign-stream-error';
 const windowConfigManager = new ConfigManager();
-import { initAnalytics, trackEvent, sanitizeErrorMessage, shouldEmitHeartbeat, setAnalyticsClientId, HEARTBEAT_INTERVAL_MS } from './analytics/analytics';
+import { BUILD_ORIGIN_MARKER } from './analytics/build-origin';
+import { initAnalytics, isAnalyticsEnabled, trackEvent, sanitizeErrorMessage, shouldEmitHeartbeat, setAnalyticsClientId, HEARTBEAT_INTERVAL_MS } from './analytics/analytics';
 import { readOperatingSystemProps } from './analytics/os-props';
 import { initErrorReporting, isErrorReportingActive, reportDescriptorTableHigh, reportHandledError, reportHostMemoryCensus, setErrorReportingUser, setHostMemoryCensusContext, setHostMemoryContext } from './analytics/error-reporting';
 import { classifyTaskAcrossOpenProjects, createHostMemoryCensus, createHostMemoryCensusSendRecord, registeredHostMemoryCensusRequester, reportHostMemoryCensusFailure, setOnDemandHostMemoryCensus } from './diagnostics/host-memory-census';
@@ -76,6 +77,7 @@ import { AppNapHolder, attachToSessionManager } from './platform/app-nap-holder'
 import { appNapReporter, mirrorAppNapHold, runAppNapSelfChecks } from './platform/app-nap-main';
 import { createStayAwakeBlocker } from './platform/stay-awake-blocker';
 import { startStayAwakeOnce, stayAwakeReporter } from './platform/stay-awake-main';
+import { startIdleBrowserSweepOnce } from './browser/idle-browser-sweep';
 import { readPendingGpuEscalation, clearGpuEscalation, isEscalationFromCurrentRun, gpuEndedPreviousRun, summarizeGpuFaults, shouldReportEscalation, buildGpuProcessContext, createWebglAvailabilityGate, readGpuGraphicsStatus } from './diagnostics/gpu-health';
 import { trackSettingsSnapshot } from './analytics/settings-snapshot';
 import { resolveClientId } from './analytics/client-id';
@@ -114,7 +116,7 @@ import { findTaskByWorktreePath } from './worktree-task-lookup';
 import { popOutWindowManager } from './pop-out/pop-out-window-manager';
 import { noteWake } from './browser/wake-clock';
 import { noteCpuSpeedLimit } from './browser/cpu-speed-limit';
-import { destroyAllLanes } from './browser/browser-lane-manager';
+import { announceLaneDrive, destroyAllLanes } from './browser/browser-lane-manager';
 import { markArtifactViewerWebContents, markBrowserGuestWebContents } from './analytics/renderer-classification';
 import { trackGuestCrash } from './browser/guest-crash-state';
 import { sweepOrphanedBrowserPartitions } from './browser/browser-partition-cleanup';
@@ -148,6 +150,8 @@ import { ProjectRepository } from './db/repositories/project-repository';
 import { createWindowNotifier, setSyncWriteFailureNotifier } from './config/write-failure-notice';
 import { sendToRenderer } from './ipc/send-to-renderer';
 import { setWorktreeRemovedListener, setWorktreeRemovingListener } from './git/worktree-manager';
+import { setRemovedWorktreeLeftListener } from './git/removed-worktrees';
+import { createFolderLeftDelivery } from './ipc/helpers/folder-left-delivery';
 import { notifyAdaptersWorktreeRemoved, sweepAdaptersRemovedFolderTrust } from './ipc/helpers/task-cleanup';
 import { writeClipboardImage } from './ipc/helpers/clipboard-image';
 import { showNativeContextMenu } from './native-context-menu';
@@ -164,8 +168,9 @@ import {
   type WebviewPopupPolicy,
 } from './window-open-policy';
 import { installEmbeddedBrowserSessionPolicy } from './browser/guest-session-policy';
-import { applyBrowserUserAgent } from './browser/browser-user-agent';
-import { armGuest, isUnderAgentControl, releaseAgentControl } from './browser/passkey-guard';
+import { dropElectronTokenAppWide } from './browser/browser-user-agent';
+import { armGuest, bindGuestOwner, isGuestUnderAgentControl, releaseAgentControl } from './browser/passkey-guard';
+import { takeGuestOwner, type BrowserGuestOwner } from '../shared/browser/browser-guest-owner';
 
 /** How long after startup the adapters' removed-folder sweep waits, so it never competes with a launch. */
 const ADAPTER_FOLDER_SWEEP_DELAY_MS = 60_000;
@@ -378,8 +383,9 @@ import { initAnnouncements, updateAnnouncementsWindow, stopAnnouncementTimers } 
 import { ensureSpawnHelperPermissions } from './pty/spawn/spawn-helper-permissions';
 
 // Initialize anonymous analytics first, so every event startup tracks waits in
-// the Umami client's queue. The analytics module decides whether to activate
-// based on app.isPackaged and the KANGENTIC_TELEMETRY env var.
+// the Umami client's queue. The analytics module decides whether to activate:
+// KANGENTIC_TELEMETRY when it is set, otherwise only in a packaged build our
+// release workflow made (analytics/build-origin.ts).
 initAnalytics();
 
 // Initialize Sentry error reporting beside it (also pre-ready: the SDK wires
@@ -494,6 +500,15 @@ if (graphicsMode.software) {
   console.warn('[GPU-HEALTH] Starting without graphics acceleration.');
 }
 
+// Says what this build sends. The release reads the marker back out of the
+// packaged bundle (build/verify-build-origin.js), and this use is what keeps the
+// minifier from dropping it. It comes after the graphics decision because the log
+// mirror loads the config for every line, and that decision must load it first.
+console.log(
+  `[telemetry] ${BUILD_ORIGIN_MARKER}, usage events ${isAnalyticsEnabled() ? 'on' : 'off'}, `
+  + `error reports ${isErrorReportingActive() ? 'on' : 'off'}`,
+);
+
 // Armed HERE, at module scope, and not only in the whenReady report block far
 // below. The renderer can invoke as soon as the synchronous createWindow()
 // span ends, and the block that would otherwise be the first to arm this sits
@@ -520,6 +535,11 @@ if (graphicsMode.engagedNow) pendingGpuNotice = true;
 // a user's install does. The incident and the measurements are in
 // docs/architecture/renderer/activity-marks.md; `tests/e2e/os-reduced-motion.spec.ts` covers it.
 app.commandLine.appendSwitch('force-prefers-no-reduced-motion');
+
+// The Browser pane presents without the `Electron/` token (decision 41). Set
+// here, before ready, because a page's shared and service workers read only this
+// app-wide string, and a site that sees two user agents refuses the person.
+dropElectronTokenAppWide(app);
 
 // Registered here rather than in an ipc/handlers module because the answer is
 // a module-scope fact of THIS file: the graphics decision runs before
@@ -562,6 +582,13 @@ crashNoticeHolder.setOnWaiting(() => {
   const window = mainWindow;
   if (!window || window.isDestroyed()) return;
   sendToRenderer(window, IPC.CRASH_NOTICE_READY);
+});
+
+// A Done task's worktree folder that access is refused to (git/removed-worktrees.ts). Made
+// here, so the first window's `did-finish-load` and the listener below share it.
+const folderLeftDelivery = createFolderLeftDelivery<BrowserWindow>({
+  isShuttingDown,
+  send: (window, folderLeft) => sendToRenderer(window, IPC.WORKTREE_FOLDER_LEFT, folderLeft),
 });
 
 // The agents an update's restart would cut off, read when the updater asks: a
@@ -691,6 +718,12 @@ function getPreviewTaskTitle(): string | null {
   return cachedPreviewTaskTitle;
 }
 
+// Whose page the guest being attached is. Electron builds the guest right after
+// `will-attach-webview` returns, in the same turn, so its `web-contents-created`
+// is the next one for a webview. Every attach writes it, null included, so an
+// attach that never built a guest cannot hand its owner to the next one.
+let attachingGuestOwner: BrowserGuestOwner | null = null;
+
 // Harden any <webview> tags attached to the renderer (embedded browser pane).
 // `will-attach-webview` fires before the webview is created and lets us
 // strip dangerous webPreferences and validate the initial src. The
@@ -709,6 +742,7 @@ app.on('web-contents-created', (_event, contents) => {
   // Strip webPreferences and validate src here.
   contents.on('will-attach-webview', (_attachEvent, webPreferences, params) => {
     delete (webPreferences as Record<string, unknown>).preload;
+    attachingGuestOwner = takeGuestOwner(webPreferences as Record<string, unknown>);
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
@@ -781,18 +815,14 @@ app.on('web-contents-created', (_event, contents) => {
   // Its crash is filed apart from a crash in the user's own page.
   if (isArtifactViewerGuest) markArtifactViewerWebContents(contents.id);
 
-  // Drop the `Electron/` token from the guest's user agent, which some web
-  // application firewalls reject as a bot (decision 41). This runs at guest
-  // construction, before `did-attach` loads the first `src`, so the first
-  // request already carries it. It also sets the guest's Session, which is how
-  // the popups below inherit it.
-  applyBrowserUserAgent(contents);
-
   // A guest for a surface an agent controls (`open_pane` mounting it, a pop-out
   // or dock re-creating it, a pane reclaiming a lane) is armed HERE, at
   // construction, before `did-attach` loads the first `src`. A pane only a
-  // person has used is never armed. See `browser/passkey-guard.ts`.
-  if (isUnderAgentControl(contents.session)) void armGuest(contents, 'created');
+  // person has used is never armed, so it has no debugger attached. See
+  // `browser/passkey-guard.ts`.
+  bindGuestOwner(contents, attachingGuestOwner);
+  attachingGuestOwner = null;
+  if (isGuestUnderAgentControl(contents)) void armGuest(contents, 'created');
 
   // Forward the guest's mouse BACK / FORWARD buttons to the host renderer.
   //
@@ -841,16 +871,22 @@ app.on('web-contents-created', (_event, contents) => {
     });
   };
 
+  // The person pressing in the page takes it back from the agent: the debugger
+  // comes off, and their passkey sign-ins reach the OS again. A no-op during a
+  // drive and on a guest with nothing attached. Released before the page gets the
+  // press, so before the click that would ask for a passkey. `input-event` below
+  // cannot do this: measured on a live guest, a press inside a cross-origin
+  // iframe (a CAPTCHA's checkbox, an embedded sign-in) never reaches it, and
+  // reaches this one. See `browser/passkey-guard.ts`.
+  contents.on('before-mouse-event', (_beforeMouseEventHandle, mouse) => {
+    if (mouse.type === 'mouseDown') releaseAgentControl(contents);
+  });
+
   contents.on('input-event', (_inputEventHandle, input) => {
     // Only `button` is widened. Electron types it `'left'|'middle'|'right'`,
     // which the runtime payload contradicts (see the channel comment); `type` is
     // already a correct literal union and stays checked.
     const event = input as Electron.InputEvent & { button?: string };
-    // The person pressing in the page takes it back from the agent, so their
-    // passkey sign-ins reach the OS again. A no-op during a drive and on a guest
-    // with no virtual authenticator. Released on the press, before the click
-    // that would ask for a passkey. See `browser/passkey-guard.ts`.
-    if (event.type === 'mouseDown') releaseAgentControl(contents);
     if (event.type === 'mouseLeave') {
       for (const held of heldGuestButtons) sendGuestMouseButton(held, 'up');
       heldGuestButtons.clear();
@@ -1130,8 +1166,12 @@ app.on('web-contents-created', (_event, contents) => {
 // The active edge carries the reason the owner's agent gave in its last
 // `kangentic_browser_open_pane`, so the pane's label reads "Agent is <reason>"
 // for exactly as long as the agent drives (decision 46).
+//
+// An offscreen page has no pane to tell, so its edges go out with the offscreen
+// set instead, which every window's Browser button reads.
 setAgentInputSender((guest, active) => {
   if (guest.isDestroyed()) return;
+  announceLaneDrive(guest.id);
   const hostWindow = BrowserWindow.fromWebContents(guest.hostWebContents ?? guest);
   if (!hostWindow || hostWindow.isDestroyed()) return;
   hostWindow.webContents.send(IPC.BROWSER_AGENT_INPUT, guest.id, active, agentInputReason(guest.id, active));
@@ -1646,6 +1686,10 @@ const createWindow = () => {
     isEnabled: () => (getOptionalIpcContext()?.configManager ?? windowConfigManager).load().stayAwake !== false,
     createBlocker: () => createStayAwakeBlocker({ platform: process.platform, powerSaveBlocker, reporter: stayAwakeReporter }),
   });
+  // Close pages nobody can see once they sit unused (#1518). Once per run, for the same reason.
+  startIdleBrowserSweepOnce({
+    isEnabled: () => (getOptionalIpcContext()?.configManager ?? windowConfigManager).load().closeIdleBrowsers !== false,
+  });
 
   // Native right-click context menu (Copy / Paste / Select All).
   // xterm.js renders to canvas/WebGL -- standard DOM copy/selectAll don't
@@ -1948,6 +1992,7 @@ const createWindow = () => {
     if (project && !createdWindow.isDestroyed()) {
       createdWindow.webContents.send(IPC.PROJECT_AUTO_OPENED, project);
     }
+    folderLeftDelivery.windowLoaded(createdWindow);
 
     // Activate all other projects' sessions in the background, once per
     // process (see backgroundActivationScheduled). Defer by 5 seconds so the
@@ -2072,6 +2117,10 @@ app.whenReady().then(async () => {
     removalContext?.diffWatcher.releaseUnder(worktreePath);
     removalContext?.mobileBridgeService.releaseDiffHandlesUnder(worktreePath);
   });
+
+  // A Done task's worktree folder that access is refused to stays on disk, and nothing on
+  // the board shows it. Not project-filtered: it is on this computer whichever project is open.
+  setRemovedWorktreeLeftListener(folderLeftDelivery.deliver);
 
   // Redundant AUMID call inside whenReady -- ensures the ID is set even if
   // Electron clears it during app initialization on some Windows versions.

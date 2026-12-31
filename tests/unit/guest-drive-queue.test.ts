@@ -92,7 +92,23 @@ describe('withGuestDriveLock', () => {
     // would get a zod schema error rather than a second pane.
     expect((error as Error).message).toMatch(/Retry/);
     expect((error as Error).message).not.toMatch(/isolated/);
+    expect((error as GuestBusyError).bodyStarted).toBe(false);
     void stuck;
+  });
+
+  it('does not blame another agent for a call whose own body is what did not finish', async () => {
+    // The body is not stopped, so a plain "retry" could send a click twice.
+    vi.useFakeTimers();
+    const running = withGuestDriveLock(7, () => new Promise<void>(() => {}), 1000);
+    const rejection = running.catch((error: unknown) => error);
+
+    await vi.advanceTimersByTimeAsync(1001);
+
+    const error = await rejection;
+    expect(error).toBeInstanceOf(GuestBusyError);
+    expect((error as GuestBusyError).bodyStarted).toBe(true);
+    expect((error as Error).message).not.toMatch(/another agent/i);
+    expect((error as Error).message).toMatch(/may still complete/);
   });
 
   it('does not run a body that already gave up waiting', async () => {
@@ -114,6 +130,41 @@ describe('withGuestDriveLock', () => {
     await holder;
     await vi.advanceTimersByTimeAsync(10);
     expect(ran).toBe(false);
+  });
+});
+
+describe('withGuestDriveLock onIdle', () => {
+  it.each([
+    { ending: 'resolves', fails: false },
+    { ending: 'throws', fails: true },
+  ])('waits for a body that outlived its bound and then $ending', async ({ fails }) => {
+    vi.useFakeTimers();
+    let settleBody: () => void = () => undefined;
+    const body = new Promise<void>((resolve, reject) => {
+      settleBody = () => (fails ? reject(new Error('late failure')) : resolve());
+    });
+    const onIdle = vi.fn();
+    const rejection = withGuestDriveLock(7, () => body, 1000, onIdle).catch((error: unknown) => error);
+
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await rejection).toBeInstanceOf(GuestBusyError);
+    expect(onIdle).not.toHaveBeenCalled();
+
+    settleBody();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not run between two queued calls', async () => {
+    vi.useFakeTimers();
+    const onIdle = vi.fn();
+    let callsBeforeSecond = -1;
+    const first = withGuestDriveLock(7, async () => 'first', undefined, onIdle);
+    const second = withGuestDriveLock(7, async () => { callsBeforeSecond = onIdle.mock.calls.length; }, undefined, onIdle);
+    await Promise.all([first, second]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(callsBeforeSecond).toBe(0);
+    expect(onIdle).toHaveBeenCalledTimes(1);
   });
 });
 

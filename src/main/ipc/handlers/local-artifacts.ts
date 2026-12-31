@@ -25,12 +25,14 @@ import { publishButtonsShown } from '../../artifacts/local/publish-buttons-shown
 import { linkKind, originalFromAnyLink, originalFromFile, originalFromPath, type OriginalInput } from '../../artifacts/local/artifact-originals';
 import { designAgentPublishing, designAgentSessionFor, registerDesignAgentLifecycle, warmDesignAgent } from '../../artifacts/design-agent';
 import { registerDesignGuideDelivery } from '../../artifacts/design-guide-delivery';
+import { saveEditedDesignGuide } from '../../artifacts/design-guide-store';
 import { getProjectDb } from '../../db/database';
 import { TaskRepository } from '../../db/repositories/task-repository';
 import { agentPathsForProject } from '../../remote/host-paths';
 import { announceArtifactsChanged } from '../../artifacts/artifact-linking';
 import { artifactServerKey as serverKey } from '../../artifacts/local/artifact-server';
 import { artifactPicture, artifactStill } from '../../artifacts/local/artifact-still';
+import { imagePng } from '../../artifacts/local/image-png';
 import type { PictureCrop } from '../../artifacts/local/picture-size';
 import { BLANK_CANVAS_NAME, blankCanvasFiles } from '../../artifacts/local/blank-canvas';
 import { artifactPlaceFor, artifactStoreFor, drawingsFsFor, localArtifactEvents, refreshLocalArtifactIndex, type ArtifactPlace } from '../../artifacts/local/local-artifact-service';
@@ -145,7 +147,7 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     const artifact = await recordedArtifact(scope, validArtifactId, drawn === 'original' ? undefined : drawn);
     const picture = await artifactPicture(artifact, () => servedViewerUrl(scope, validArtifactId), drawn, board, 'copy', validCrop);
     if (!picture) return false;
-    await writeClipboardImage(picture.image, clipboard, (payloads) => new ClipboardItem(payloads));
+    await writeClipboardImage(picture.image, clipboard, (payloads) => new ClipboardItem(payloads), (image) => imagePng(image, 'copy'));
     return true;
   });
 
@@ -354,6 +356,9 @@ export function registerLocalArtifactHandlers(context: IpcContext): void {
     }
     mainWindow.webContents.send(IPC.ARTIFACTS_SETTINGS_REQUESTED);
   });
+
+  // Global, like every setting on that tab: it names no project.
+  ipcMain.handle(IPC.ARTIFACTS_SAVE_DESIGN_GUIDE, (_event, edit: unknown) => saveEditedDesignGuide(context, edit));
 }
 
 /** Windows whose end already clears the Publish buttons they show. */

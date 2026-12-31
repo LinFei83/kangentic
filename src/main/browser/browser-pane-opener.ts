@@ -2,6 +2,7 @@ import { IPC } from '../../shared/ipc-channels';
 import { browserUrlStore } from './browser-url-store';
 import {
   browserPaneRegistry,
+  type BrowserPaneEntry,
   type BrowserPaneStatus,
   type BrowserSurfaceKind,
   type ResolveTargetSelector,
@@ -17,11 +18,18 @@ import {
 } from './browser-pane-driver';
 import type { ResolvedBrowserAutomationConfig } from './browser-automation-config';
 import { openLane, destroyLane, hasLaneForTask } from './browser-lane-manager';
-import { parseCommandTerminalBrowserOwner } from '../../shared/browser/browser-owner';
+import {
+  isDesignAgentBrowserOwner,
+  parseCommandTerminalBrowserOwner,
+  parseDesignAgentBrowserOwner,
+} from '../../shared/browser/browser-owner';
+import { closeDesignBrowser, forgetDesignBrowser, isOnServer, isWebUrl, rememberedDesignUrl } from './design-browser';
+import { callerMayReachSurface } from './surface-reach';
 import { NO_CALLER_BROWSER_DETAIL } from './no-caller-refusal';
 import { BROWSER_PANE_OPEN_TIMEOUT_MS, type BrowserPaneOpenPurpose } from '../../shared/types';
 import { setBrowserPaneReason, clearBrowserPaneReason, getBrowserPaneReason } from './browser-pane-reason';
-import { markAgentControl } from './passkey-guard';
+import { forgetAgentControl, markAgentControl } from './passkey-guard';
+import { noteOf } from './driver-note';
 
 /**
  * Opens and closes a task's embedded Browser pane on behalf of the
@@ -80,12 +88,23 @@ export interface BrowserPaneOpenerHost {
    */
   commandTerminalLive(projectId: string, slot: string): boolean;
   /**
-   * Whether the task's OWN agent is live. Its window shows a Browser pane beside
-   * that agent's terminal only, so with no agent of its own a pane cannot mount.
-   * False is how a Design agent meets a To Do, paused or finished task: it is a
-   * separate session (`designAgentFor`) and the task has none.
+   * Whether a `<webview>` guest that has not registered runs on the owner's
+   * jar, which is most likely its pane's page, still loading. Asked only when
+   * the open's wait ran out, to say whether the page or the pane's mount
+   * probably failed.
    */
-  taskAgentLive(taskId: string): boolean;
+  hasUnregisteredGuest(projectId: string, ownerKey: string): boolean;
+  /**
+   * The address of the task's served build once it serves a page
+   * (`design-serve.ts`), or null. Where a Design agent's hidden page opens when
+   * the Designer names no address and has none from an earlier turn (#1517).
+   */
+  designServedUrl(taskId: string): string | null;
+  /**
+   * True while the task's served build has started and does not listen yet. A
+   * capture opens no page then: it would be another page than the build's.
+   */
+  designServeIsStarting(taskId: string): boolean;
   /** The project's `browser` config overrides, if any. */
   browserOverrides(projectPath: string): { enabled?: boolean; defaultUrl?: string } | null;
   /**
@@ -112,6 +131,13 @@ export interface BrowserPaneOpenerHost {
   closeDetachedWindow(projectId: string, taskId: string): boolean;
   /** Drop the owner's saved Browser URL (the sidecar the next open loads). */
   forgetSavedUrl(projectId: string, ownerKey: string): void;
+  /** The owner's saved Browser URL, or null. Takes any project, unlike `currentProjectPath`. */
+  savedUrl(projectId: string, ownerKey: string): string | null;
+  /**
+   * Save an address as the owner's Browser URL. A pane saves its own; an offscreen page has no renderer to.
+   * Saves nothing for a project whose folder is gone.
+   */
+  saveUrl(projectId: string, ownerKey: string, url: string): void;
 }
 
 let readHost: () => BrowserPaneOpenerHost | null = () => null;
@@ -152,6 +178,12 @@ export interface OpenPaneInput {
    */
   capability: BrowserCapability;
   config: ResolvedBrowserAutomationConfig;
+  /**
+   * A kit or Original capture is opening a Design agent's page for it, with no
+   * `url`. The capture draws from the task's served build, so that build wins
+   * over an address the last turn left on another site.
+   */
+  forCapture?: boolean;
 }
 
 export interface OpenPaneData {
@@ -162,9 +194,10 @@ export interface OpenPaneData {
   url: string;
   pane: BrowserPaneStatus;
   /**
-   * Present only when the surface came up OFFSCREEN, which happens when no
-   * visible pane can be mounted (the caller's project is backgrounded). It is
-   * the same value as `pane.sessionId`; both name the task's one surface.
+   * Present only when the surface is OFFSCREEN: no visible pane can be mounted
+   * (the caller's project is backgrounded), or the caller is a Design agent,
+   * whose page is always hidden. It is the same value as `pane.sessionId`; both
+   * name the caller's one surface.
    */
   laneId?: string;
   /**
@@ -173,6 +206,8 @@ export interface OpenPaneData {
    * visible browser the user is not looking at.
    */
   offscreen?: boolean;
+  /** Something the agent should know about how this surface came up. */
+  note?: string;
 }
 
 export interface ClosePaneInput {
@@ -216,8 +251,12 @@ export interface ClosePaneData {
   closedWindows: ClosedWindowSummary[];
   /** Panes it tried to close that were still registered when the wait ended. */
   skipped: (ClosedPaneSummary & { reason: string })[];
-  /** The scope that was actually applied, so a partial close reads honestly. */
-  scope: 'this-project' | 'all-projects';
+  /**
+   * The scope that was actually applied, so a partial close reads honestly.
+   * `own-surface` is a Design agent's `all`: it closes its own hidden page and
+   * nothing else (#1517).
+   */
+  scope: 'this-project' | 'all-projects' | 'own-surface';
   /** Panes in other projects deliberately left alone. Only 0 after a genuine
    *  every-project sweep (`all` + `includeOtherProjects`); a single-target
    *  close still reports what it did not touch, so it cannot read as complete. */
@@ -292,9 +331,9 @@ export function offscreenSurfaceUrl(taskId: string, projectId: string): string |
 /**
  * Bring the task's one surface up OFFSCREEN, because no visible pane can mount.
  *
- * Reached ONLY from the cold path, when the project is in the background or the
- * task has no agent of its own (its Design agent is asking, and a task window
- * shows a Browser pane only beside its own agent's terminal). It is not an
+ * Reached from the cold path when the project is in the background, and from
+ * `openDesignSurface` for a task's Design agent, whose page is always offscreen
+ * under a key of its own (#1517). It is not an
  * agent choice: `kangentic_browser_open_pane` had an `isolated` argument until
  * 2026-09-21 and it came out, because a surface the user cannot see, cannot
  * close, and cannot supervise is not something an agent should be able to ask
@@ -307,10 +346,11 @@ export function offscreenSurfaceUrl(taskId: string, projectId: string): string |
  * drive returns `no-pane-open`, whose hint says to call open_pane, which
  * refused with `project-not-open`. The two composed into a loop.
  *
- * Like the warm path, this reaches no project-scoped state: `callerTaskId` came
- * from the session registry (so a live session is already proof the task is
- * real) and the surface's cookie jar is keyed by that task id, which is what
- * keeps `host.taskExists` - and its stray-database precondition - out of here.
+ * It reads one piece of project-scoped state, the owner's saved URL, and opens
+ * no project database for it: `callerTaskId` came from the session registry (so
+ * a live session is already proof the task is real) and the surface's cookie jar
+ * is keyed by that task id, which is what keeps `host.taskExists` - and its
+ * stray-database precondition - out of here.
  *
  * KNOWN GAP, stated rather than found later: that also means the project's
  * `browser.enabled` override is not consulted, because reading it needs the
@@ -361,6 +401,8 @@ async function openOffscreenSurface(
     const pane = paneStatus(existing.sessionId);
     if (!pane) return failure('pane-destroyed', 'The browser surface closed while opening. Retry.');
     if (pane.url) {
+      // Asking for the page is a use of it. This path never reaches `withGuest`, which marks one.
+      browserPaneRegistry.touch(existing.sessionId);
       return {
         ok: true,
         data: { opened: false, navigated: false, url: pane.url, pane, laneId: existing.sessionId, offscreen: true },
@@ -368,7 +410,7 @@ async function openOffscreenSurface(
     }
     return failure(
       'no-url',
-      'Your task has a browser surface but it is on no page. Pass the `url` argument (for example http://localhost:5173).',
+      'Your browser surface is on no page. Pass the `url` argument (for example http://localhost:5173).',
     );
   }
 
@@ -384,17 +426,25 @@ async function openOffscreenSurface(
   if (hasLaneForTask(callerTaskId)) {
     return failure(
       'surface-opening',
-      'Your task already has a browser surface and it is still loading its first page. Retry in a moment. If that page never loads, the surface is abandoned and a retry opens a new one.',
+      'Your browser surface is already open and still loading its first page. Retry in a moment. If that page never loads, the surface is abandoned and a retry opens a new one.',
     );
   }
 
-  if (!input.url) {
+  // The address the owner's last page left behind, `closeIdleBrowser`'s save
+  // included. Only here, with no live page: a call with no `url` on an open one
+  // reports it and never navigates. A Designer's address is its own owner's, and
+  // `openDesignSurface` has already looked it up.
+  const designAgent = isDesignAgentBrowserOwner(callerTaskId);
+  const url = input.url ?? (designAgent ? null : readHost()?.savedUrl(projectId, callerTaskId) ?? null);
+  if (!url) {
     return failure(
       'no-url',
-      'Pass an explicit `url`. Your project is not the one currently open in Kangentic, so its saved Browser URL and project default cannot be read - but the browser itself will open fine.',
+      designAgent
+        ? 'Call kangentic_browser_open_pane with the `url` of the page to draw from. Kangentic found none to open by itself: no served build is ready, no page is kept from an earlier turn, and it could read no project default URL.'
+        : 'Pass an explicit `url`. You have no saved Browser URL, and your project is not the one currently open in Kangentic, so its default URL cannot be read. The browser itself will open fine.',
     );
   }
-  const validated = validateNavigationUrl(input.url, config);
+  const validated = validateNavigationUrl(url, config);
   if (!validated.ok) return { ok: false, error: validated.error };
 
   const lane = await openLane({
@@ -417,6 +467,79 @@ async function openOffscreenSurface(
       offscreen: true,
     },
   };
+}
+
+/** What a Designer is told when its page came back at the address it was last on. */
+export const DESIGN_PAGE_REOPENED_NOTE =
+  'This is a fresh load of the address your hidden page was last on. Cookies and localStorage were kept. Anything else was not: redo the clicks, scrolls and viewport size that led to the view you were drawing.';
+
+/**
+ * Failures that say nothing about the address: the open was cut short, or
+ * another one holds the surface. The remembered address survives them.
+ */
+const INTERRUPTED_OPEN_KINDS: ReadonlySet<string> = new Set(['lane-swept', 'pane-destroyed', 'surface-opening', 'surface-exists']);
+
+/** What a capture is told while the task's served build has not started listening. */
+export const DESIGN_BUILD_STARTING_DETAIL =
+  'Kangentic is still starting this task\'s serve command, so there is no page to capture yet. Call the tool again in a moment: it opens the page in your browser once the build serves it.';
+
+/**
+ * Open a Design agent's hidden page (#1517, decision 56).
+ *
+ * A Designer draws in the background, so its browser is never a pane: this goes
+ * straight to an offscreen surface under the Designer's own owner key, beside
+ * whatever the task itself has open. It therefore reaches none of the pane
+ * path: no task row is looked up, no saved URL is read or written, no open push
+ * is sent, and no window is mounted or shown. A `for-user` purpose shows
+ * nothing either, and the answer says `offscreen: true`.
+ *
+ * With no `url` the page opens where the Designer's last turn left it, else on
+ * the task's served build, else on the project's default. A capture that opens
+ * the page (`forCapture`) takes the served build ahead of an address the last
+ * turn left on another site, since the kit is built from that build, and opens
+ * nothing while that build is still starting. The project's own
+ * Browser switch is honored when it can be read, which is while the project is
+ * the open one (the same known gap `openOffscreenSurface` states).
+ */
+async function openDesignSurface(
+  input: OpenPaneInput,
+  host: BrowserPaneOpenerHost,
+  ownerKey: string,
+  designedTaskId: string,
+): Promise<DriverResult<OpenPaneData>> {
+  const { projectId } = input;
+  const overrides = host.currentProjectId === projectId && host.currentProjectPath
+    ? host.browserOverrides(host.currentProjectPath)
+    : null;
+  if (overrides?.enabled === false) {
+    return failure(
+      'browser-pane-disabled',
+      'The Browser is turned off for this project. Ask the user to enable it in Settings -> Browser, then retry.',
+    );
+  }
+  // A named address, or a page already up or still loading: the shared path
+  // navigates, answers with the page as it is, or says to retry.
+  if (input.url || liveOffscreenSurface(ownerKey, projectId) || hasLaneForTask(ownerKey)) {
+    return openOffscreenSurface({ ...input, callerTaskId: ownerKey });
+  }
+  // A capture waits for a build that is still starting. Opening the last
+  // address or the project default here would capture another page into the kit.
+  if (input.forCapture === true && host.designServeIsStarting(designedTaskId)) {
+    return failure('served-build-starting', DESIGN_BUILD_STARTING_DETAIL);
+  }
+  const served = host.designServedUrl(designedTaskId);
+  const lastAddress = rememberedDesignUrl(designedTaskId);
+  // A capture reads the served build. It goes back to the last turn's address
+  // only when that is a screen of the same build, or no build is ready.
+  const capturesElsewhere = input.forCapture === true && served !== null && !isOnServer(lastAddress, served);
+  const remembered = capturesElsewhere ? null : lastAddress;
+  const url = remembered ?? served ?? overrides?.defaultUrl ?? undefined;
+  const result = await openOffscreenSurface({ ...input, callerTaskId: ownerKey, url });
+  if (!remembered) return result;
+  if (result.ok) return { ok: true, data: { ...result.data, note: DESIGN_PAGE_REOPENED_NOTE } };
+  // An address that no longer loads is not offered again: the next call opens the served build.
+  if (!INTERRUPTED_OPEN_KINDS.has(result.error.kind)) forgetDesignBrowser(designedTaskId);
+  return result;
 }
 
 /**
@@ -489,6 +612,10 @@ async function openPaneWithReasonStored(
 ): Promise<DriverResult<OpenPaneData>> {
   const { projectId, callerSessionId, config } = input;
 
+  // A Design agent's page is never a pane, so it never enters the paths below.
+  const designedTaskId = parseDesignAgentBrowserOwner(callerTaskId);
+  if (designedTaskId !== null) return openDesignSurface(input, host, callerTaskId, designedTaskId);
+
   const selectorFor = (sessionId?: string): ResolveTargetSelector => ({
     sessionId,
     taskId: sessionId ? undefined : callerTaskId,
@@ -539,6 +666,8 @@ async function openPaneWithReasonStored(
     const pane = paneStatus(live.sessionId);
     if (!pane) return failure('pane-destroyed', 'The Browser pane closed while opening. Retry.');
     if (pane.url) {
+      // Asking for the page is a use of it. This path never reaches `withGuest`, which marks one.
+      browserPaneRegistry.touch(live.sessionId);
       showLivePaneForUser(host, projectId, callerTaskId, input.purpose);
       return { ok: true, data: { opened: false, navigated: false, url: pane.url, pane } };
     }
@@ -564,7 +693,11 @@ async function openPaneWithReasonStored(
     const pane = paneStatus(live.sessionId);
     if (!pane) return failure('pane-destroyed', 'The Browser pane closed while navigating. Retry.');
     showLivePaneForUser(host, projectId, callerTaskId, input.purpose);
-    return { ok: true, data: { opened: false, navigated: true, url: validatedLive.url, pane } };
+    return {
+      ok: true,
+      data: { opened: false, navigated: true, url: validatedLive.url, pane },
+      ...noteOf(navigateResult),
+    };
   }
 
   // COLD PATH: no live pane, so a window has to be mounted. The board window
@@ -642,16 +775,6 @@ async function openPaneWithReasonStored(
   const validated = validateNavigationUrl(resolvedUrl, config);
   if (!validated.ok) return { ok: false, error: validated.error };
 
-  // No agent of the task's own, so this is its Design agent asking: no window can
-  // hold a pane for it. The renderer mounts one beside the task's own terminal
-  // and drops it once that session ends, so a push here would only time out.
-  // With a surface already up, its own URL is not passed on: that would reload
-  // the page under a status-only call.
-  if (!commandTerminal && !host.taskAgentLive(callerTaskId)) {
-    const url = liveOffscreenSurface(callerTaskId, projectId) ? input.url : validated.url;
-    return openOffscreenSurface({ ...input, callerTaskId, url });
-  }
-
   // No live-pane branch here any more: both warm cases are handled above, ahead
   // of the project-not-open guard, so a retained pane in a backgrounded project
   // stays driveable. Do not reintroduce one below the guard.
@@ -674,10 +797,17 @@ async function openPaneWithReasonStored(
   // it loads, and the `withGuest` below runs only after `dom-ready`, too late to
   // keep that request away from the OS dialog. See `passkey-guard.ts`.
   markAgentControl(projectId, callerTaskId);
+  // With no pane there is no surface, so the mark goes, or the person's next
+  // pane here would be armed. An offscreen page still waiting to be reclaimed
+  // is the agent's, and keeps it.
+  const forgetIfNothingOpened = (): void => {
+    if (!hasLaneForTask(callerTaskId)) forgetAgentControl(projectId, callerTaskId);
+  };
 
   // The purpose rides the push: the renderer mounts an own-work pane held,
   // behind the terminal, and a for-user pane showing.
   if (!host.send(IPC.BROWSER_PANE_OPEN_REQUEST, projectId, callerTaskId, input.purpose)) {
+    forgetIfNothingOpened();
     return failure('app-not-ready', 'The Kangentic window is not available.');
   }
 
@@ -686,9 +816,19 @@ async function openPaneWithReasonStored(
     BROWSER_PANE_OPEN_TIMEOUT_MS,
   );
   if (!entry) {
+    // A pane registers on its page's `dom-ready`, so a guest that has not
+    // registered is most likely this pane's page, still loading. With none, the
+    // pane most likely never mounted. Neither is proof (`unregistered-guest.ts`),
+    // so the text names what was found and calls the rest probable.
+    const waited = `${BROWSER_PANE_OPEN_TIMEOUT_MS / 1000}s`;
+    const stillLoading = host.hasUnregisteredGuest(projectId, callerTaskId);
+    if (!stillLoading) forgetIfNothingOpened();
+    const cause = stillLoading
+      ? `A page was still loading when the ${waited} wait ran out, so it may be slow or not answering.`
+      : `No loading page was found after ${waited}, so the Browser pane probably did not mount and the address is probably not the cause.`;
     return failure(
       'pane-open-timeout',
-      `The Browser pane did not come up within ${BROWSER_PANE_OPEN_TIMEOUT_MS / 1000}s, so the page may be slow to load. Retry, or call kangentic_browser_list_panes to see what is open.`,
+      `${cause} Retry, or call kangentic_browser_list_panes to see what is open.`,
     );
   }
 
@@ -737,14 +877,50 @@ export function closeBrowserAfterPageClosed(projectId: string, ownerKey: string)
  * hand-off never reopens that URL offscreen. Then every host closes the pane:
  * a task window, a Command Terminal's host, and a Browser pop-out, whose root
  * never reads the open flag.
+ *
+ * Only a `<webview>` guest reaches this. An offscreen lane's own close is heard
+ * in the lane manager (`setLaneClosedItselfListener`).
  */
 export function retirePageThatClosedItself(webContentsId: number): void {
   const entry = browserPaneRegistry.getByWebContentsId(webContentsId);
   console.log(`[browser-pane] page closed itself wc=${webContentsId} task=${entry?.taskId.slice(0, 8) ?? 'none'}`);
   if (!entry) return;
   clearBrowserPaneReason(entry.taskId);
+  forgetAgentControl(entry.projectId, entry.taskId);
   browserPaneRegistry.unregisterByWebContentsId(webContentsId, 'page-closed');
   if (entry.projectId) closeBrowserAfterPageClosed(entry.projectId, entry.taskId);
+}
+
+/**
+ * Close a page nobody can see and nothing has used for 30 minutes
+ * (`idle-browser-sweep.ts`). Unlike a page that closed itself, the owner keeps
+ * its address, so Browser opens the same page again. Returns whether it closed.
+ *
+ * It retires with `idle-closed`, ahead of the renderer's unmount, so the lane
+ * hand-off never stands the page up again offscreen, and the agent's next call
+ * reads why its handle is gone. The push goes to every window, and carries the
+ * page's OWN project: a detached window closes only for the project it shows.
+ */
+export function closeIdleBrowser(entry: BrowserPaneEntry): boolean {
+  // A Designer's address lives with its page's owner, never in the project's
+  // saved URLs: the next pane of the task would open on the Designer's page.
+  const designedTaskId = parseDesignAgentBrowserOwner(entry.taskId);
+  if (designedTaskId !== null) return closeDesignBrowser(designedTaskId, 'idle-closed') > 0;
+
+  const host = readHost();
+  if (!host || !entry.projectId) return false;
+  if (entry.kind === 'lane') {
+    const url = offscreenSurfaceUrl(entry.taskId, entry.projectId);
+    if (isWebUrl(url)) host.saveUrl(entry.projectId, entry.taskId, url);
+    if (!destroyLane(entry.sessionId, 'idle-closed')) return false;
+  } else {
+    // With no window to unmount it, the pane stays registered as it is.
+    if (!host.send(IPC.BROWSER_PANE_CLOSE_REQUEST, entry.projectId, [entry.taskId])) return false;
+    browserPaneRegistry.unregister(entry.sessionId, 'idle-closed');
+  }
+  clearBrowserPaneReason(entry.taskId);
+  forgetAgentControl(entry.projectId, entry.taskId);
+  return true;
 }
 
 /**
@@ -774,8 +950,13 @@ export async function closePanes(input: ClosePaneInput): Promise<DriverResult<Cl
     );
   }
 
-  const scoped = browserPaneRegistry.listForProject(projectId);
-  const scope = input.includeOtherProjects ? 'all-projects' : 'this-project';
+  const scoped = browserPaneRegistry.listForProject(projectId, callerTaskId);
+  // A Design agent closes its own hidden page and nothing else, whatever it
+  // asks for: the task's Browser pane is the user's and the task's agent's.
+  const callerIsDesigner = callerTaskId !== undefined && isDesignAgentBrowserOwner(callerTaskId);
+  const scope: ClosePaneData['scope'] = callerIsDesigner && input.all
+    ? 'own-surface'
+    : input.includeOtherProjects ? 'all-projects' : 'this-project';
 
   // `includeOtherProjects` widens the `all` sweep and permits an EXPLICITLY
   // named foreign target - exactly what its doc comment promises. It must not
@@ -787,7 +968,7 @@ export async function closePanes(input: ClosePaneInput): Promise<DriverResult<Cl
   // A full sweep is the only case that leaves nothing behind; anything else
   // must keep reporting the panes it did not touch, or a narrow close reads as
   // a comprehensive one.
-  const sweptEveryProject = Boolean(input.all && input.includeOtherProjects);
+  const sweptEveryProject = Boolean(input.all && input.includeOtherProjects && !callerIsDesigner);
   const otherProjectPaneCount = sweptEveryProject ? 0 : scoped.otherProjectPaneCount;
 
   const host = readHost();
@@ -803,7 +984,12 @@ export async function closePanes(input: ClosePaneInput): Promise<DriverResult<Cl
 
   let targets: BrowserPaneStatus[];
   if (input.all) {
-    targets = input.includeOtherProjects ? browserPaneRegistry.list() : scoped.panes;
+    // `all` is every surface the caller may reach (`surface-reach.ts`): a
+    // Designer's hidden page is not a browser anyone else sees, so no other
+    // caller's sweep closes it under a turn in progress, and a Designer's sweep
+    // is its own page.
+    const pool = input.includeOtherProjects && !callerIsDesigner ? browserPaneRegistry.list() : scoped.panes;
+    targets = pool.filter((pane) => callerMayReachSurface(callerTaskId, pane.taskId));
   } else {
     // Reuse the drive tools' resolution so precedence and error kinds match
     // exactly. Caller identity is what makes a bare call resolve to the agent's
@@ -858,11 +1044,19 @@ export async function closePanes(input: ClosePaneInput): Promise<DriverResult<Cl
   // one tool that can put an offscreen surface away.
   const laneTargets = targets.filter((pane) => pane.kind === 'lane');
   const paneTargets = targets.filter((pane) => pane.kind !== 'lane');
-  const closedLanes = laneTargets.filter((lane) => destroyLane(lane.sessionId)).map(summarize);
+  const closedLanes = laneTargets.filter((lane) => {
+    const designedTaskId = parseDesignAgentBrowserOwner(lane.taskId);
+    if (designedTaskId === null) return destroyLane(lane.sessionId);
+    // A Designer putting its own page away keeps the address, as its turn's end does.
+    return closeDesignBrowser(designedTaskId) > 0;
+  }).map(summarize);
 
-  // A closed surface takes its reason with it: the next open_pane says its own.
-  for (const pane of targets) clearBrowserPaneReason(pane.taskId);
-  for (const detachedWindow of windowTargets.values()) clearBrowserPaneReason(detachedWindow.taskId);
+  // A closed surface takes its reason with it, since the next open_pane says its own,
+  // and the agent's control of it, so a page the user opens there next is theirs.
+  for (const surface of [...targets, ...windowTargets.values()]) {
+    clearBrowserPaneReason(surface.taskId);
+    forgetAgentControl(surface.projectId, surface.taskId);
+  }
 
   if (paneTargets.length === 0 && windowTargets.size === 0) {
     return { ok: true, data: { closed: closedLanes, closedWindows: [], skipped: [], scope, otherProjectPaneCount } };

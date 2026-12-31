@@ -1,7 +1,7 @@
 import { type StateCreator } from 'zustand';
 import { isTaskPoppedOut } from '../../pop-out/task-popped-out';
 import { useProjectStore } from '../project-store';
-import type { ArtifactsPlace, ChangesFileGroup, ConversationTabRequest, GitDiffScope, Task, TaskDetailViewState } from '../../../shared/types';
+import type { ArtifactsPlace, BrowserOffscreenSurface, ChangesFileGroup, ConversationTabRequest, GitDiffScope, Task, TaskDetailViewState } from '../../../shared/types';
 import type { SessionStore } from './types';
 import { isViewerFit, type ViewerVersionRef } from '../../../shared/artifacts/artifact-viewer-protocol';
 import type { BrowserCrashKind } from '../../../shared/browser/browser-crash';
@@ -89,13 +89,18 @@ export interface TaskChangesPanelSlice {
    * document). Held, the same guest stays composited at zero opacity behind the
    * full-width terminal, and showing the pane again is a style change.
    *
-   * Only a UI hide holds. An agent's `close_pane` (the request bridge calling
+   * A UI hide holds, and so does an agent's own-work open (`applyAgentPaneOpen`),
+   * which mounts the pane behind the terminal. An agent's `close_pane` (the request bridge calling
    * `setBrowserOpen(taskId, false)`) and a hydration DISCARD: the agent asked for
    * the tab to go. The hold ends when the pane is shown again, when the agent
    * discards it, or when the task's session stops running (the reaper in
    * `window-manager/bridge/window-parking.ts`), so a pane hidden a week ago
    * never re-mounts invisibly under a later session. Never persisted, and
    * never hydrated.
+   *
+   * A Command Terminal's pane is held here too, under its owner key
+   * (`shared/browser/browser-owner.ts`). The reaper skips that key, which names
+   * no task. Main's close push ends the hold when the terminal ends for good.
    */
   browserHeldTasks: Set<string>;
   /**
@@ -103,7 +108,7 @@ export interface TaskChangesPanelSlice {
    * task ID; published by `BrowserPane` when the guest registers and cleared
    * when it unmounts. This is the renderer's "a browser is alive for this task"
    * fact, whichever state the pane is in (showing, hidden, or parked): the
-   * Browser pill's alive dot, the task card's globe, and the kebab's "Close
+   * Browser button's badge, the task card's globe, and the kebab's "Close
    * browser" all read it, and the Close control needs the id to retire the
    * guest's handle in main. An empty-state pane has no guest and so no entry.
    * Never persisted.
@@ -137,6 +142,12 @@ export interface TaskChangesPanelSlice {
    * missed push self-corrects on the next one. Never persisted.
    */
   browserOffscreenTasks: Set<string>;
+  /**
+   * The members of `browserOffscreenTasks` an agent is driving right now. The Browser button's
+   * badge reads it, through `useAgentDriveVeil`. A set of its own, because it changes twice per
+   * tool call and every card on the board subscribes to the other. Never persisted.
+   */
+  browserOffscreenDrivenTasks: Set<string>;
   /**
    * Per-task counter that forces `useBrowserUrl` to refetch, keyed by task ID.
    *
@@ -287,9 +298,14 @@ export interface TaskChangesPanelSlice {
    *
    * Closing here DISCARDS the pane unless `options.hold` is set: this is the
    * agent's `close_pane` and the hydration path, neither of which is a user
-   * putting a pane out of the way. Only `toggleBrowserOpen` passes `hold`.
+   * putting a pane out of the way. Only `toggleBrowserOpen` and an
+   * agent's own-work open (`applyAgentPaneOpen`) pass `hold`.
+   *
+   * `options.projectId` is the task's own project, for a close main pushes: it
+   * can name a task of a project the user has switched away from, and the ambient
+   * one would save the change into the open project's database.
    */
-  setBrowserOpen: (taskId: string, open: boolean, options?: { hold?: boolean }) => void;
+  setBrowserOpen: (taskId: string, open: boolean, options?: { hold?: boolean; projectId?: string }) => void;
   /** End a hold without touching the open flag: the reaper's call when the task's session stops. */
   releaseBrowserHold: (taskId: string) => void;
   /** A pane's guest registered: record its id for the task. */
@@ -308,11 +324,12 @@ export interface TaskChangesPanelSlice {
   /** Read the stopped-page map from main, on mount and from the HMR resync (Pattern B). */
   loadBrowserCrashedTasks: () => Promise<void>;
   /**
-   * Replace the offscreen-surface set from main's push (or the mount-time
-   * read). Takes the WHOLE set, never a delta: main is the only authority, and
-   * a renderer applying deltas would stay wrong forever after one missed push.
+   * Replace the offscreen-surface set, and which of its pages an agent drives,
+   * from main's push (or the mount-time read). Takes the WHOLE set, never a
+   * delta: main is the only authority, and a renderer applying deltas would
+   * stay wrong forever after one missed push.
    */
-  setBrowserOffscreenTasks: (taskIds: string[]) => void;
+  setBrowserOffscreenTasks: (surfaces: BrowserOffscreenSurface[]) => void;
   /**
    * Read the offscreen-surface set from main. Called on mount and from the
    * HMR `vite:afterUpdate` resync (Pattern B), because the push alone leaves a
@@ -404,7 +421,7 @@ export async function flushDetailViewSave(taskId: string): Promise<void> {
   }
 }
 
-/** Write every pending blob now: as a popped-out task's window closes, and on a hot update this module accepts. */
+/** Write every pending blob now, as a popped-out task's window closes. A hot update needs no flush, because the timers and what they save are in the shared state. */
 export function flushAllDetailViewSaves(): void {
   for (const taskId of [...detailViewPendingSaves.keys()]) void flushDetailViewSave(taskId);
 }
@@ -501,6 +518,8 @@ function isArtifactsPlace(value: unknown): value is ArtifactsPlace {
   return typeof place.artifactId === 'string'
     && place.fitted !== true
     && (place.fit === undefined || isViewerFit(place.fit))
+    && (place.fitBoard === undefined || typeof place.fitBoard === 'string')
+    && (place.restBoard === undefined || typeof place.restBoard === 'string')
     && [place.x, place.y, place.zoom].every((part) => typeof part === 'number' && Number.isFinite(part));
 }
 
@@ -536,10 +555,10 @@ function scheduleDetailViewSave(taskId: string, get: () => SessionStore, project
   detailViewSaveTimers.set(taskId, setTimeout(() => void flushDetailViewSave(taskId), DETAIL_VIEW_SAVE_DEBOUNCE_MS));
 }
 
-// HMR (Pattern A flavor): flush every pending save when an update accepts this module. Vite runs
-// no dispose for a module an importer accepts, so there the old module's own timers still save.
-// @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-import.meta.hot?.dispose(flushAllDetailViewSaves);
+/** Whether a set holds these ids and no others. An owner has one page, so the ids never repeat. */
+function hasExactly(held: Set<string>, taskIds: string[]): boolean {
+  return held.size === taskIds.length && taskIds.every((taskId) => held.has(taskId));
+}
 
 function withoutTask(taskIds: Set<string>, taskId: string): Set<string> {
   if (!taskIds.has(taskId)) return taskIds;
@@ -585,6 +604,7 @@ export const createTaskChangesPanelSlice: StateCreator<SessionStore, [], [], Tas
   browserGuestTasks: new Map<string, number>(),
   browserCrashedTasks: new Map<string, BrowserCrashKind>(),
   browserOffscreenTasks: new Set<string>(),
+  browserOffscreenDrivenTasks: new Set<string>(),
   browserUrlRefreshTokens: {},
   browserNavigateRequests: {},
   changesSelectedCommit: {},
@@ -696,7 +716,7 @@ export const createTaskChangesPanelSlice: StateCreator<SessionStore, [], [], Tas
 
   setArtifactsPlace: (taskId, place) => {
     const previous = get().artifactsPlace[taskId];
-    if (previous && previous.artifactId === place.artifactId && previous.x === place.x && previous.y === place.y && previous.zoom === place.zoom && previous.fit === place.fit) return;
+    if (previous && previous.artifactId === place.artifactId && previous.x === place.x && previous.y === place.y && previous.zoom === place.zoom && previous.fit === place.fit && previous.fitBoard === place.fitBoard && previous.restBoard === place.restBoard) return;
     set({ artifactsPlace: { ...get().artifactsPlace, [taskId]: place } });
     scheduleDetailViewSave(taskId, get);
   },
@@ -740,7 +760,7 @@ export const createTaskChangesPanelSlice: StateCreator<SessionStore, [], [], Tas
     }
     set(patch);
     // The hold is never persisted, so only an open-flag change is worth a save.
-    if (openChanges) scheduleDetailViewSave(taskId, get);
+    if (openChanges) scheduleDetailViewSave(taskId, get, options?.projectId);
   },
 
   releaseBrowserHold: (taskId) => {
@@ -786,13 +806,15 @@ export const createTaskChangesPanelSlice: StateCreator<SessionStore, [], [], Tas
     get().setBrowserCrashedTasks(surfaces);
   },
 
-  setBrowserOffscreenTasks: (taskIds) => {
-    // Replace only on a real membership change. Every card on the board
-    // subscribes to this set, so a new Set on each push would re-render the
-    // whole board every time a lane is touched.
-    const current = get().browserOffscreenTasks;
-    if (current.size === taskIds.length && taskIds.every((taskId) => current.has(taskId))) return;
-    set({ browserOffscreenTasks: new Set(taskIds) });
+  setBrowserOffscreenTasks: (surfaces) => {
+    // Each set is replaced only on a real membership change, and the two apart.
+    // Every card on the board subscribes to the first, and a push arrives on both
+    // edges of every tool call.
+    const { browserOffscreenTasks, browserOffscreenDrivenTasks } = get();
+    const taskIds = surfaces.map((surface) => surface.taskId);
+    const drivenTaskIds = surfaces.filter((surface) => surface.driving).map((surface) => surface.taskId);
+    if (!hasExactly(browserOffscreenTasks, taskIds)) set({ browserOffscreenTasks: new Set(taskIds) });
+    if (!hasExactly(browserOffscreenDrivenTasks, drivenTaskIds)) set({ browserOffscreenDrivenTasks: new Set(drivenTaskIds) });
   },
 
   loadBrowserOffscreenTasks: async () => {
@@ -800,9 +822,9 @@ export const createTaskChangesPanelSlice: StateCreator<SessionStore, [], [], Tas
     // Vite full reload can run this before the preload bridge is re-injected.
     // report-ok: main's IPC wrap reports a handler's rejection, and the set stays as the
     // last push left it.
-    const taskIds = await window.electronAPI.browser?.getOffscreenSurfaces?.().catch(() => null);
-    if (!taskIds) return;
-    get().setBrowserOffscreenTasks(taskIds);
+    const surfaces = await window.electronAPI.browser?.getOffscreenSurfaces?.().catch(() => null);
+    if (!surfaces) return;
+    get().setBrowserOffscreenTasks(surfaces);
   },
 
   refreshBrowserUrl: (taskId) => {

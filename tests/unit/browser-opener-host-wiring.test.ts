@@ -1,6 +1,7 @@
 /**
- * The detached-window half of the pane opener host that `registerBrowserHandlers`
- * installs in src/main/ipc/handlers/browser.ts.
+ * The pane opener host that `registerBrowserHandlers` installs in
+ * src/main/ipc/handlers/browser.ts: detached windows, saved URLs, served builds
+ * and the unregistered-guest check.
  *
  * `closePanes` (and through it `kangentic_browser_close_pane`) reaches a task's
  * detached Browser window only through two host callbacks, and
@@ -16,13 +17,29 @@
  * collaborators, register the handlers against a fake context, and read the host
  * back out through the opener's `setBrowserPaneOpenerHost` seam.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { BrowserPaneOpenerHost } from '../../src/main/browser/browser-pane-opener';
 
-const { openerHost, popOutHas, popOutClose } = vi.hoisted(() => ({
+const { openerHost, popOutHas, popOutClose, forgetDesignBrowserMock, servedBuildForMock, hasUnregisteredGuestMock } = vi.hoisted(() => ({
   openerHost: { read: null as (() => BrowserPaneOpenerHost | null) | null },
   popOutHas: vi.fn(),
   popOutClose: vi.fn(),
+  forgetDesignBrowserMock: vi.fn(),
+  servedBuildForMock: vi.fn(),
+  hasUnregisteredGuestMock: vi.fn(),
+}));
+vi.mock('../../src/main/browser/unregistered-guest', () => ({ hasUnregisteredGuest: hasUnregisteredGuestMock }));
+
+vi.mock('../../src/main/browser/design-browser', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/main/browser/design-browser')>()),
+  forgetDesignBrowser: forgetDesignBrowserMock,
+}));
+vi.mock('../../src/main/design-serve/design-serve', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/main/design-serve/design-serve')>()),
+  servedBuildFor: servedBuildForMock,
 }));
 
 vi.mock('electron', () => ({
@@ -71,11 +88,13 @@ vi.mock('../../src/main/browser/browser-pane-registry', () => ({
 vi.mock('../../src/main/browser/browser-lane-handoff', () => ({ installLaneHandoff: vi.fn() }));
 vi.mock('../../src/main/browser/browser-lane-manager', () => ({
   destroyLane: vi.fn(),
-  laneTaskIds: vi.fn(() => []),
+  offscreenSurfaces: vi.fn(() => []),
   setLaneChangeListener: vi.fn(),
+  setLaneClosedItselfListener: vi.fn(),
 }));
 
 import { registerBrowserHandlers } from '../../src/main/ipc/handlers/browser';
+import { setLaneClosedItselfListener } from '../../src/main/browser/browser-lane-manager';
 import { browserUrlStore } from '../../src/main/browser/browser-url-store';
 
 /** An open project that is deliberately NOT the one the host is asked about. */
@@ -149,6 +168,23 @@ describe('opener host detached-window wiring', () => {
     });
   });
 
+  // The real check reads Electron's guests; the host only has to hand it the right owner.
+  describe('hasUnregisteredGuest', () => {
+    beforeEach(() => {
+      hasUnregisteredGuestMock.mockReset();
+    });
+
+    it.each([true, false])('asks with the project then the owner key and relays %s', (answer) => {
+      hasUnregisteredGuestMock.mockReturnValue(answer);
+      const host = installedHost();
+
+      expect(host.hasUnregisteredGuest(PROJECT_ID, TASK_ID)).toBe(answer);
+
+      expect(hasUnregisteredGuestMock).toHaveBeenCalledTimes(1);
+      expect(hasUnregisteredGuestMock).toHaveBeenCalledWith(PROJECT_ID, TASK_ID);
+    });
+  });
+
   // A page that closed itself forgets its saved URL (decision 49). The host
   // must clear exactly that owner's entry, under the path of the project the
   // surface belongs to, which is not necessarily the open one.
@@ -185,6 +221,98 @@ describe('opener host detached-window wiring', () => {
       host.forgetSavedUrl(PROJECT_ID, TASK_ID);
 
       expect(browserUrlStore.clear).not.toHaveBeenCalled();
+    });
+  });
+
+  // An offscreen page closed for being idle leaves its address where the next open reads it (#1518).
+  describe('saveUrl', () => {
+    let otherProjectPath: string;
+
+    beforeEach(() => {
+      vi.mocked(browserUrlStore.set).mockClear();
+      otherProjectPath = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-opener-host-'));
+    });
+
+    afterEach(() => {
+      fs.rmSync(otherProjectPath, { recursive: true, force: true });
+    });
+
+    it("saves under the page's own project, not the open one", () => {
+      const host = installedHost({ projectRepo: { getById: vi.fn(() => ({ path: otherProjectPath })) } });
+      host.saveUrl(PROJECT_ID, TASK_ID, 'http://localhost:4200/');
+      expect(browserUrlStore.set).toHaveBeenCalledTimes(1);
+      expect(browserUrlStore.set).toHaveBeenCalledWith(otherProjectPath, TASK_ID, 'http://localhost:4200/');
+    });
+
+    // The store makes the folders it writes into, so a save would bring a deleted project's folder back.
+    it('saves nothing for a project whose folder is gone', () => {
+      const missing = path.join(otherProjectPath, 'moved-away');
+      const host = installedHost({ projectRepo: { getById: vi.fn(() => ({ path: missing })) } });
+      host.saveUrl(PROJECT_ID, TASK_ID, 'http://localhost:4200/');
+      expect(browserUrlStore.set).not.toHaveBeenCalled();
+    });
+
+    it('saves nothing when the project does not resolve', () => {
+      const host = installedHost({ projectRepo: { getById: vi.fn(() => null) } });
+      host.saveUrl(PROJECT_ID, TASK_ID, 'http://localhost:4200/');
+      expect(browserUrlStore.set).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('savedUrl', () => {
+    it("reads the named project's store, not the open one's", () => {
+      vi.mocked(browserUrlStore.get).mockReturnValueOnce('http://localhost:4200/');
+      const host = installedHost({ projectRepo: { getById: vi.fn(() => ({ path: '/mock/other-project' })) } });
+      expect(host.savedUrl(PROJECT_ID, TASK_ID)).toBe('http://localhost:4200/');
+      expect(browserUrlStore.get).toHaveBeenLastCalledWith('/mock/other-project', TASK_ID);
+    });
+  });
+
+  // A Designer's page that closed itself must not be opened at that address again.
+  describe('the closed-itself lane listener', () => {
+    function installedListener(): (ownerKey: string) => void {
+      vi.mocked(setLaneClosedItselfListener).mockClear();
+      forgetDesignBrowserMock.mockReset();
+      installedHost();
+      const listener = vi.mocked(setLaneClosedItselfListener).mock.calls.at(-1)?.[0];
+      if (!listener) throw new Error('registerBrowserHandlers set no closed-itself listener');
+      return listener;
+    }
+
+    it("forgets the Design agent's browser for its owner key, by task id", () => {
+      installedListener()(`design-agent::${TASK_ID}`);
+
+      expect(forgetDesignBrowserMock).toHaveBeenCalledTimes(1);
+      expect(forgetDesignBrowserMock).toHaveBeenCalledWith(TASK_ID);
+    });
+
+    it("does nothing for a task's own surface", () => {
+      installedListener()(TASK_ID);
+
+      expect(forgetDesignBrowserMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // A Designer is sent to the served build only once it answers.
+  describe('served build lookups', () => {
+    const SERVED_URL = 'http://localhost:4321/';
+
+    beforeEach(() => {
+      servedBuildForMock.mockReset();
+    });
+
+    it.each([
+      { state: 'ready', url: SERVED_URL, starting: false },
+      { state: 'starting', url: null, starting: true },
+      { state: 'failed', url: null, starting: false },
+      { state: null, url: null, starting: false },
+    ])('a build that is $state gives url $url and starting $starting', ({ state, url, starting }) => {
+      servedBuildForMock.mockReturnValue(state === null ? null : { taskId: TASK_ID, url: SERVED_URL, state });
+      const host = installedHost();
+
+      expect(host.designServedUrl(TASK_ID)).toBe(url);
+      expect(host.designServeIsStarting(TASK_ID)).toBe(starting);
+      expect(servedBuildForMock).toHaveBeenCalledWith(TASK_ID);
     });
   });
 });

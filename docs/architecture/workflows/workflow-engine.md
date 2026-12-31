@@ -47,7 +47,7 @@ src/main/workflows/
   workflow-never-started.ts  # a task in To Do with no session, worktree or move out, which a delete may take along
   workflow-limits.ts         # MAX_WORKFLOW_TASKS, imported by the service and the MCP save tool's schema
   workflow-view-service.ts   # the view's read model (detail, summaries) and planned-workflow edits by key
-  workflow-changed.ts        # the coalesced workflow:changed push and the onWorkflowChanged listener
+  workflow-changed.ts        # the coalesced workflow:changed push, to every window that shows a workflow, and the onWorkflowChanged listener
   workflow-complete.ts       # the workflow:completed push, and the phone's workflow-complete push
   workflow-prompt-facts.ts   # what {{workflow_xml}} tells a workflow task's agent
   workflow-tasks.ts          # every created task of a workflow, across projects (a plain read), the other boards
@@ -530,6 +530,16 @@ src/main/workflows/
     1.15 GB of commit on Windows), so the service coming back can move it on.
   - A `waiting` verdict is noticed at once and ends the recovery. A running workflow task's plain
     idle raises neither the desktop idle notice nor the phone's `turn-complete`.
+  - An agent waiting at its account's usage limit is neither judged nor nudged (`heldAtUsageLimit`,
+    `isWaitingAtLimit`). A check is a paid call, and a nudge would only meet the same limit. The
+    attempt looks again a minute on and spends nothing, no stall notice goes out, and the wait
+    does not count toward the 24 hours. The hang check (below) leaves such an agent alone too, since
+    one at its limit can show working and write nothing. A resume's catch-up skips its step check the
+    same way and leaves recovery armed. See
+    [Agent accounts](../../integrations/accounts.md#at-a-usage-limit).
+  - A resume starts the 24 hours again and keeps the nudges counted. The run log cannot tell a day of
+    attempts from a day the task sat paused or waited at its limit, so before this a task resumed a
+    day after its first attempt was dropped with no nudge and no notice.
   - It is armed by a turn end's verdict, by a resume whose reply was already judged (a restart; the
     engine's own boot pass runs before any session resumes, so it cannot see who is idle), by a
     commit to idle with nothing armed (a turn that failed with no Stop), and by sending a nudge.
@@ -689,9 +699,19 @@ src/main/workflows/
   which the runner registers with `setWorkflowCatchUp`): a person may have worked it to the end of
   its column during the pause, and an idle agent ends no turn that would be judged. A paused one (a
   `suspended` registry row or record) comes back through
-  `resumeTaskSession`, in any column, and is awaited (all tasks at once). When the task entered its
-  column after that record was suspended (`currentVisit(...).at` later than `suspended_at`) and the
-  column starts an agent, `resumeTaskSession` goes through `spawnAgent` with `resumesEntry`: the
+  `resumeTaskSession`, and is awaited (all tasks at once). In a column whose profile-folded
+  `auto_spawn` is off, only an agent a pause stopped comes back (`isHeldPause`: `'user'`, `'auto'`
+  or `'low_memory'`), such as one a person resumed at a human gate. The move into such a column
+  suspends the card's session too, as `'system'` on the record and null on the registry row, and
+  that card keeps waiting (#1345). A suspended record decides. Otherwise the registry row does,
+  because a Pause before the agent's session id was captured leaves the record unsuspended. The row
+  counts only when the record's session started after the task entered the column
+  (`visitStartedAt`). An older one has no conversation to resume, so its Resume would open a fresh
+  agent there. That covers a queued start a Pause kept, which the move ends (`endKeptFreshStart`).
+  A failed launch parks the session as `'system'`, so a later workflow Resume skips it in such a
+  column. The card's own Resume still starts it.
+  When the task entered its column after that record was suspended (`currentVisit(...).at` later
+  than `suspended_at`) and the column starts an agent, `resumeTaskSession` goes through `spawnAgent` with `resumesEntry`: the
   column's own strategy (fresh in an always-new column, so #919's resume in Code Review would have
   opened a new conversation) and only its enter rows that need the agent. A task with none, its
   automations on and its column's profile-folded `auto_spawn` on, gets `autoSpawnForTask` without

@@ -60,6 +60,7 @@ import { serializeCliTarget, shellForTarget, toStoredCliTarget } from '../agent/
 import { resolveFreshAgentSessionId } from '../agent/shared/fresh-agent-session-id';
 import { appendCallerSession } from '../agent/mcp-http/caller-url';
 import { resolveBrowserAutomationConfig } from '../browser/browser-automation-config';
+import { closeDesignBrowser } from '../browser/design-browser';
 import { resolveSpawnAccount } from '../accounts/account-service';
 import { buildSessionEnv } from '../accounts/account-env';
 import { resolveSpawnCli } from '../remote/remote-launch';
@@ -71,6 +72,7 @@ import { OPENING_INPUT_WAIT_MS } from '../automations/turn-end/agent-message-del
 import { ensureDesignServe, registerDesignServe, stopDesignServe, stopDesignServesOfProject } from '../design-serve/design-serve';
 import { worktreeSkipBeforeBase } from '../git/worktree-manager';
 import { getProjectRepos } from '../ipc/helpers/project-repos';
+import { AGENT_STARTING_REFUSAL } from '../held-messages/send-target';
 import { sessionOutputPaths } from '../transition-engine/session-paths';
 import { workflowMemoryGate } from '../workflows/workflow-memory-gate';
 import { drawingFolderFor } from './drawing-folder';
@@ -228,7 +230,9 @@ export async function designAgentSessionFor(context: IpcContext, projectId: stri
   const live = liveDesignAgentOf(context, taskId);
   // One nobody messaged, started on a choice changed since, is replaced.
   const replaced = live !== undefined && startedOn !== undefined && startedOn !== chosen && !live.hasUserInput;
-  // One that exited and left its shell open is started again, on its conversation.
+  // One that exited and left its shell open is started again, on its conversation. One whose shell
+  // has not run its launch line is not: it is still starting. Read before the look, which the line can run during.
+  const lineWasPending = live !== undefined && !replaced && context.sessionManager.isLaunchLinePending(live.id);
   if (live && !replaced && !await context.sessionManager.hasAgentLeft(live.id)) {
     if (live.startStalled) {
       // Never pasted into the screen it is stuck on: the paste's Enter would answer it.
@@ -242,6 +246,7 @@ export async function designAgentSessionFor(context: IpcContext, projectId: stri
     return handOver(context, live.id);
   }
   if (stopping.has(taskId)) throw new RefusalError(ENDED_WHILE_STARTING);
+  if (lineWasPending) throw new RefusalError(AGENT_STARTING_REFUSAL);
   // Another start may have begun during the read above.
   return starting.get(taskId) ?? beginStart(context, projectId, taskId, startedBy);
 }
@@ -396,7 +401,7 @@ export function registerDesignAgentLifecycle(context: IpcContext): void {
   // The served build a Design agent captures from (#1495): its seams, and its session's exit and output.
   registerDesignServe(context);
   const record = (sessionId: string): void => recordConversation(context, sessionId);
-  // Its first message, and an id it reports later or moves to (a `/clear`).
+  // Its first message, each turn's start and end, and an id it reports later or moves to (a `/clear`).
   context.sessionManager.on('session-changed', record);
   context.sessionManager.on('agent-session-id', record);
   // Idle too long, with its task closed. It has no task row to pause, so it
@@ -415,6 +420,49 @@ export function registerDesignAgentLifecycle(context: IpcContext): void {
   context.sessionManager.on('transient-turn-ended', (payload: TransientTurnEndedPayload) => {
     const session = context.sessionManager.getSession(payload.sessionId);
     if (session?.designAgentFor) recordDesignAgentTurns(context, session);
+  });
+  registerDesignBrowserEnds(context);
+}
+
+/**
+ * A Design agent's hidden browser page is open only while its turn runs (#1517).
+ * The page is closed when the turn ends, and when the Designer itself ends by
+ * any way: a deliberate end, a natural exit, a sweep, a reap.
+ *
+ * The turn's end is read from `'activity'`, not `'transient-turn-ended'`, which
+ * never fires for a turn the owner interrupted or one that failed, and those
+ * leave a page open just the same.
+ */
+function registerDesignBrowserEnds(context: IpcContext): void {
+  context.sessionManager.on('activity', (sessionId: string, activity: string) => {
+    // activity-state-ok: only a finished turn closes the page. A permission prompt is mid-turn, and the page is still in use.
+    if (activity !== 'idle') return;
+    try {
+      const taskId = context.sessionManager.getSession(sessionId)?.designAgentFor;
+      if (taskId) closeDesignBrowser(taskId);
+    } catch (error) {
+      // report-warning: the emit that calls this guards nothing, and a page left open shows the user nothing; the Designer's end closes it.
+      designAgentReporter.report(error, { tags: { stage: 'browser_turn_end' }, level: 'warning' });
+    }
+  });
+  const designerEnded = (sessionId: string, taskId: string | null | undefined): void => {
+    if (!taskId) return;
+    try {
+      // A Designer that replaced this one (a fresh start after a setting change) may already be using the page.
+      const another = designAgentSessionsOf(context, taskId)
+        .some((session) => session.id !== sessionId && isLiveSessionStatus(session.status));
+      if (!another) closeDesignBrowser(taskId);
+    } catch (error) {
+      // report-warning: a page left open shows the user nothing, and the task's own ends (a move, Done, delete) close it.
+      designAgentReporter.report(error, { tags: { stage: 'browser_agent_end' }, level: 'warning' });
+    }
+  };
+  // The row is gone from the registry by the time a removal's exit lands, so the removal reads its own snapshot.
+  context.sessionManager.on('session-removed', (sessionId: string, session: Session | undefined) => {
+    designerEnded(sessionId, session?.designAgentFor);
+  });
+  context.sessionManager.on('exit', (sessionId: string) => {
+    designerEnded(sessionId, context.sessionManager.getSession(sessionId)?.designAgentFor);
   });
 }
 
@@ -507,6 +555,7 @@ function recordConversation(context: IpcContext, sessionId: string): void {
     cwd: session.cwd,
     cliTarget: serializeCliTarget(context.sessionManager.getSessionCliTarget(sessionId)),
     accountId: session.accountId ?? null,
+    lastTurnMs: session.designAgentLastTurnMs ?? null,
   };
   const written = JSON.stringify(conversation);
   if (recordedConversations.get(sessionId) === written) return;
@@ -674,10 +723,11 @@ async function launchDesignAgent(
       accountKind: commandOptions.account?.kind ?? null,
       permissionMode,
       inputInAlternateScreen: adapter.firstPromptMayBeTyped?.(commandOptions) === true,
+      rendererFrom: adapter.rendererChoiceSource?.(commandOptions) ?? null,
       exitSequence: adapter.getExitSequence?.() ?? ['\x03'],
       agentSessionId: agentSessionId ?? undefined,
       // A resumed one has had a message, so its bar shows and its conversation stays recorded.
-      ...(resumed ? { resuming: true, hasUserInput: true } : {}),
+      ...(resumed ? { resuming: true, hasUserInput: true, designAgentLastTurnMs: resumed.lastTurnMs } : {}),
       shell,
       cliTarget: toStoredCliTarget(cliTarget),
     };
@@ -686,7 +736,7 @@ async function launchDesignAgent(
     hostFiles = null;
     recordDesignAgentEffort(session.id, startedEffort);
     // A resumed one was briefed in the conversation it carries on, and keeps the design guide it
-    // had: its next message carries the guide only when the text changed or it compacted since
+    // had: its next message carries the guide only when it compacted since
     // (`design-guide-delivery.ts`).
     if (!adapter.takesSystemPrompt && !resumed) briefInFirstMessage(session.id);
     // It reloads its conversation with nothing to do, which can read as work.
@@ -725,21 +775,37 @@ async function launchDesignAgent(
       // agent slot, so it never waits in the queue first.
       await untilEnded(context.sessionManager.awaitAgentReady(session.id, AGENT_READY_CEILING_MS), signal);
       await failResume();
-      const atInput = await untilEnded(context.sessionManager.awaitInputReady(session.id, OPENING_INPUT_WAIT_MS), signal);
-      await failResume();
-      if (atInput) await untilEnded(context.sessionManager.awaitStartupDrawn(session.id, signal), signal);
+      const reachInput = async (): Promise<boolean> => {
+        const reached = await untilEnded(context.sessionManager.awaitInputReady(session.id, OPENING_INPUT_WAIT_MS), signal);
+        await failResume();
+        if (reached) await untilEnded(context.sessionManager.awaitStartupDrawn(session.id, signal), signal);
+        return reached;
+      };
+      let atInput = await reachInput();
       const current = context.sessionManager.getSession(session.id);
       if (!current || current.status === 'exited') throw exitedAsItStarted();
       // An agent that exited and left its shell open, as a resume another adapter's CLI refuses does
       // (only some can name the refusal), would take the first message as a shell command.
-      if (await untilEnded(context.sessionManager.hasAgentLeft(session.id), signal)) {
+      // A slow shell that has not run the launch line yet looks the same (Sentry DESKTOP-4Z). Its
+      // agent starts once the line runs, during this look or after it, so everything above is asked
+      // again then.
+      const lineWasPending = context.sessionManager.isLaunchLinePending(session.id);
+      let agentLeft = await untilEnded(context.sessionManager.hasAgentLeft(session.id), signal);
+      const lineMayRunLate = lineWasPending && (agentLeft || !context.sessionManager.isLaunchLinePending(session.id));
+      if (lineMayRunLate && await untilEnded(context.sessionManager.awaitLateLaunchLine(session.id, signal), signal)) {
+        atInput = await reachInput();
+        agentLeft = await untilEnded(context.sessionManager.hasAgentLeft(session.id), signal);
+      }
+      if (agentLeft) {
         if (resumed) throw new ResumeFailedError(adapter.name, 'exited', cliTarget?.kind ?? 'local');
         throw exitedAsItStarted();
       }
       // A shell that ended while that looked answers false there, and is no stall waiting on the person.
       const afterLook = context.sessionManager.getSession(session.id);
       if (!afterLook || afterLook.status === 'exited') throw exitedAsItStarted();
-      if (!atInput) {
+      // Asked again: the person may have answered the screen, and typed a prompt, during the looks
+      // above. A stall set after that prompt would outlast the turn it started.
+      if (!atInput && !await untilEnded(context.sessionManager.awaitInputReady(session.id, 0), signal)) {
         // A sign-in or a trust prompt, most often. It stays up, and its bar shows, for the person to answer.
         stalled = true;
         context.sessionManager.setStartStalled(session.id, true);

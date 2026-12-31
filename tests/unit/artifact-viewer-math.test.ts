@@ -9,25 +9,39 @@ import {
   BOARD_GAP,
   BOARD_HEADER_HEIGHT,
   CANVAS_PADDING,
+  HEADER_LEFT_ROOM,
+  HEADER_RIGHT_ROOM,
+  HEADER_TITLE_ROOM,
+  HEADER_TOP_ROOM,
   MAX_BOARD_HEIGHT_CHANGES,
   MAX_BOARD_HEIGHT,
   MIN_BOARD_HEIGHT,
   MAX_ZOOM,
   MIN_ZOOM,
+  SIDE_TAB_TOP_ROOM,
   acceptBoardHeight,
   boardAtViewTop,
+  boardTabSide,
+  boardToHold,
   boardTops,
   clampPan,
+  fitBoard,
   fitView,
   fitWidth,
   headerScale,
+  headerStep,
+  heldBoard,
+  heldHeader,
+  heldSideTab,
   insetsAtZoom,
+  leastBesideTitle,
   initialView,
   openFit,
   sanitizeView,
   yHeldOnBoard,
   zoomAt,
   zoomFloor,
+  type BoardFrame,
   type BoardSizing,
 } from '../../src/artifact-viewer/view-math';
 
@@ -337,5 +351,271 @@ describe('acceptBoardHeight', () => {
       if (next) sizing = next;
     }
     expect(acceptBoardHeight(sizing, sizing.height + 5000)).toBeNull();
+  });
+});
+
+describe('holding a board header in view', () => {
+  const besideTitleWidth = 120;
+  const origin = { left: 48, top: 98 };
+
+  it('never shifts left of the board, and ends 12px in from the right of the view', () => {
+    const held = heldHeader({
+      view: { x: 0, y: 0, zoom: 1 }, viewportWidth: 800,
+      origin: { left: 48, top: 84 }, boardWidth: 1280, besideTitleWidth,
+    });
+    expect(held.shiftX).toBe(0);
+    expect(held.headerWidth).toBe(800 - HEADER_RIGHT_ROOM - 48);
+    expect(held.headerWidth).toBe(740);
+  });
+
+  it('starts the title 24px in from the left of the view when the board is panned off screen', () => {
+    const view = { x: -500, y: 0, zoom: 1 };
+    const held = heldHeader({ view, viewportWidth: 800, origin, boardWidth: 1280, besideTitleWidth });
+    expect(held.shiftX).toBe((HEADER_LEFT_ROOM - view.x) / view.zoom - origin.left);
+  });
+
+  it('keeps the tab and 96 of title however far the board is panned', () => {
+    const far = heldHeader({
+      view: { x: -1200, y: 0, zoom: 1 }, viewportWidth: 800,
+      origin, boardWidth: 1280, besideTitleWidth,
+    });
+    expect(far.shiftX).toBe(1280 - (besideTitleWidth + HEADER_TITLE_ROOM));
+    expect(far.headerWidth).toBe(besideTitleWidth + HEADER_TITLE_ROOM);
+    // Zoomed out the header is drawn up by 2, so the floor and the cap scale with it.
+    const farOut = heldHeader({
+      view: { x: -2000, y: 0, zoom: 0.5 }, viewportWidth: 800,
+      origin, boardWidth: 1280, besideTitleWidth,
+    });
+    expect(farOut.shiftX).toBe(1280 - (besideTitleWidth + HEADER_TITLE_ROOM) * 2);
+    expect(farOut.headerWidth).toBe(besideTitleWidth + HEADER_TITLE_ROOM);
+  });
+
+  it('draws the full width, with no clip, on a board that fits in the view', () => {
+    const held = heldHeader({
+      view: { x: 0, y: 0, zoom: 1 }, viewportWidth: 800,
+      origin: { left: 48, top: 84 }, boardWidth: 600, besideTitleWidth,
+    });
+    expect(held.headerWidth).toBeNull();
+    expect(held.shiftX).toBe(0);
+  });
+
+  it('never follows the view down a board taller than the view (#1508 B7)', () => {
+    const held = heldHeader({ view: { x: 0, y: -5000, zoom: 1 }, viewportWidth: 800, origin, boardWidth: 600, besideTitleWidth });
+    expect(held).toEqual({ shiftX: 0, headerWidth: null });
+  });
+});
+
+describe('where a board keeps its tab of buttons (#1508 B7)', () => {
+  it('turns the tab on its side only for a board taller than it is wide', () => {
+    expect(boardTabSide(330, 715)).toBe('side');
+    expect(boardTabSide(1084, 1500)).toBe('side');
+    expect(boardTabSide(3252, 520)).toBe('top');
+    expect(boardTabSide(800, 800)).toBe('top');
+  });
+});
+
+describe('holding a side tab in view (#1508 B7)', () => {
+  const origin = { left: 48, top: 98 };
+  const base = { viewportWidth: 1200, bandTop: 62, origin, boardWidth: 600, boardHeight: 2000, tabWidth: 58, tabHeight: 50 };
+
+  it('sits level with the frame\'s top at rest', () => {
+    expect(heldSideTab({ ...base, view: { x: 0, y: 0, zoom: 1 } })).toEqual({ shiftY: 0, shown: true });
+  });
+
+  it('is held 4px under the band once the frame\'s top passes it', () => {
+    const view = { x: 0, y: -1000, zoom: 1 };
+    const held = heldSideTab({ ...base, view });
+    // Its top on screen: the frame's top, moved down by the shift, then panned.
+    expect(view.y + (origin.top + held.shiftY) * view.zoom).toBe(62 + SIDE_TAB_TOP_ROOM);
+  });
+
+  it('is held at the same screen spot zoomed out, and stops with its bottom on the frame\'s', () => {
+    const view = { x: 0, y: -400, zoom: 0.5 };
+    const held = heldSideTab({ ...base, view });
+    expect(view.y + (origin.top + held.shiftY) * view.zoom).toBeCloseTo(62 + SIDE_TAB_TOP_ROOM, 6);
+    // Drawn up by 2 at half zoom, it stops 100 board pixels above the frame's bottom.
+    const bottom = heldSideTab({ ...base, view: { x: 0, y: -50_000, zoom: 0.5 } });
+    expect(bottom.shiftY).toBe(base.boardHeight - base.tabHeight * headerScale(0.5));
+  });
+
+  it('never moves above the frame\'s top on a board shorter than the tab', () => {
+    expect(heldSideTab({ ...base, boardHeight: 20, view: { x: 0, y: -5000, zoom: 1 } }).shiftY).toBe(0);
+  });
+
+  it('shows while the view reaches the canvas right of the board, and hides once it does not', () => {
+    // At Fit width the board ends 64px from the view's right: room for the 58px tab.
+    const fitted = heldSideTab({ ...base, viewportWidth: 48 + 600 + 64, view: { x: 0, y: 0, zoom: 1 } });
+    expect(fitted.shown).toBe(true);
+    const exact = heldSideTab({ ...base, viewportWidth: 48 + 600 + 58, view: { x: 0, y: 0, zoom: 1 } });
+    expect(exact.shown).toBe(true);
+    // The tab's right edge is at 706. Half a screen pixel of slop forgives a rounding, no more.
+    const fortyHundredthsOver = heldSideTab({ ...base, viewportWidth: 706 - 0.4, view: { x: 0, y: 0, zoom: 1 } });
+    expect(fortyHundredthsOver.shown).toBe(true);
+    const sixtyHundredthsOver = heldSideTab({ ...base, viewportWidth: 706 - 0.6, view: { x: 0, y: 0, zoom: 1 } });
+    expect(sixtyHundredthsOver.shown).toBe(false);
+    // Zoomed in, the board's right edge reaches past where the tab would end.
+    const zoomedIn = heldSideTab({ ...base, viewportWidth: 48 + 600 + 64, view: { x: 0, y: 0, zoom: 1.15 } });
+    expect(zoomedIn.shown).toBe(false);
+  });
+});
+
+describe('fitting one board (#1538)', () => {
+  const insets = { top: 38, bottom: 52 };
+  const tabWidth = 70;
+  const viewports = [[700, 500], [964, 600], [1600, 900], [2560, 1300]] as const;
+  const sizes = [[390, 844], [320, 120], [800, 800], [1280, 700], [1100, 1600], [600, 9000], [3000, 500], [2400, 2600]] as const;
+  /** Each size as the last of three boards, where the canvas pan limit would pull a small one off its fit. */
+  const everyFit = viewports.flatMap(([viewportWidth, viewportHeight]) => sizes.map(([width, height]) => {
+    const top = boardTops([900, 700, height])[2];
+    const frame: BoardFrame = { left: CANVAS_PADDING, top: top + BOARD_HEADER_HEIGHT, width, height };
+    const view = fitBoard({ frame, viewportWidth, viewportHeight, insets, tabWidth });
+    if (!view) throw new Error('nothing to fit');
+    return { name: `${width}x${height} in ${viewportWidth}x${viewportHeight}`, view, frame, viewportWidth, viewportHeight, contentWidth: Math.max(1300, width) + CANVAS_PADDING * 2, contentHeight: frame.top + height + CANVAS_PADDING };
+  }));
+  const fitOne = (width: number, height: number, viewportWidth: number, viewportHeight: number) => {
+    const view = fitBoard({ frame: { left: CANVAS_PADDING, top: CANVAS_PADDING + BOARD_HEADER_HEIGHT, width, height }, viewportWidth, viewportHeight, insets, tabWidth });
+    if (!view) throw new Error('nothing to fit');
+    return view;
+  };
+  /** Where the header starts on screen. */
+  const headerTop = (view: { y: number; zoom: number }, frame: BoardFrame) => view.y + (frame.top - 8 - 28 * headerScale(view.zoom)) * view.zoom;
+
+  it('puts the header under the top controls, and the whole board over the bottom ones unless it is read from its top', () => {
+    for (const { name, view, frame, viewportWidth, viewportHeight } of everyFit) {
+      expect(headerTop(view, frame), name).toBeGreaterThanOrEqual(insets.top + HEADER_TOP_ROOM - 1);
+      expect(view.x + frame.left * view.zoom, name).toBeGreaterThanOrEqual(0);
+      expect(view.x + (frame.left + frame.width) * view.zoom, name).toBeLessThanOrEqual(viewportWidth);
+      expect(view.zoom, name).toBeLessThanOrEqual(MAX_ZOOM);
+      const bottom = view.y + (frame.top + frame.height) * view.zoom;
+      if (bottom <= viewportHeight - insets.bottom) continue;
+      expect(frame.height, name).toBeGreaterThan(frame.width);
+      expect(headerTop(view, frame), name).toBeLessThanOrEqual(insets.top + HEADER_TOP_ROOM + 1);
+    }
+  });
+
+  it('always leaves a tall board room for its own side tab', () => {
+    for (const { name, view, frame, viewportWidth } of everyFit) {
+      if (boardTabSide(frame.width, frame.height) !== 'side') continue;
+      const held = heldSideTab({ view, viewportWidth, bandTop: 62, origin: frame, boardWidth: frame.width, boardHeight: frame.height, tabWidth, tabHeight: 86 });
+      expect(held.shown, name).toBe(true);
+    }
+  });
+
+  it('is where the pan limit leaves the view once the fit ends, and a zoom there does not jump', () => {
+    for (const { name, view, viewportWidth, viewportHeight, contentWidth, contentHeight } of everyFit) {
+      const held = (next: typeof view) => clampPan(next, contentWidth, contentHeight, viewportWidth, viewportHeight, insetsAtZoom(insets, next.zoom), null, view);
+      expect(held(view), name).toEqual(view);
+      const zoomed = zoomAt(view, view.zoom * 0.98, viewportWidth / 2, viewportHeight / 2);
+      expect(held(zoomed).x, name).toBeCloseTo(zoomed.x);
+      expect(held(zoomed).y, name).toBeCloseTo(zoomed.y);
+    }
+    // Without the fit, the limit pulls at least one of them away: the last board, small and narrow.
+    expect(everyFit.some(({ view, viewportWidth, viewportHeight, contentWidth, contentHeight }) => (
+      clampPan(view, contentWidth, contentHeight, viewportWidth, viewportHeight, insetsAtZoom(insets, view.zoom)).x !== view.x))).toBe(true);
+  });
+
+  it('grows a small board to 400% and no further', () => {
+    expect(fitOne(200, 60, 1600, 900).zoom).toBe(MAX_ZOOM);
+    expect(fitOne(600, 400, 1600, 900).zoom).toBeGreaterThan(1);
+  });
+
+  it('shows a tall board whole at 50% or more, and its width from the top, up to 100%, under that', () => {
+    const rows = 900 - insets.top - HEADER_TOP_ROOM - insets.bottom - 8;
+    // The height that fits whole at exactly 50%: the header keeps its 28px, and 8 is its margin.
+    const half = (rows - 28) / 0.5 - 8;
+    expect(fitOne(700, half, 1600, 900).zoom).toBeCloseTo(0.5);
+    expect(fitOne(700, half + 20, 1600, 900).zoom).toBe(1);
+    expect(fitOne(3000, 9000, 1600, 900).zoom).toBeCloseTo((1600 - 64 - tabWidth) / 3000);
+    // Wider than tall never reads from its top, however small it comes out.
+    expect(fitOne(9000, 3000, 1600, 900).zoom).toBeLessThan(0.5);
+  });
+
+  it('has nothing to fit while the view has no size', () => {
+    expect(fitBoard({ frame: { left: 48, top: 84, width: 600, height: 400 }, viewportWidth: 0, viewportHeight: 0, insets, tabWidth })).toBeNull();
+  });
+});
+
+describe('the board a kept place holds on (#1538 K1)', () => {
+  const heights = [500, 300, 900];
+  const frames = boardTops(heights).map((top, index) => ({ left: CANVAS_PADDING, top: top + BOARD_HEADER_HEIGHT, width: 1000, height: heights[index] }));
+  const none = { top: 0, bottom: 0 };
+
+  it('is the one filling most of the view, not the one at its top edge', () => {
+    // 100px of the first board shows over all of the second.
+    expect(heldBoard({ x: 0, y: -(frames[0].top + 400), zoom: 1 }, frames, 1200, 560, none)).toBe(1);
+    expect(heldBoard({ x: 0, y: 0, zoom: 1 }, frames, 1200, 700, none)).toBe(0);
+    // With none in view, the one the top edge names.
+    expect(heldBoard({ x: 0, y: -100_000, zoom: 1 }, frames, 1200, 700, none)).toBe(2);
+    expect(heldBoard({ x: 0, y: 0, zoom: 1 }, [], 1200, 700, none)).toBe(-1);
+  });
+
+  const held = (before: string, after: string, file: string) => {
+    const next = boardToHold([...before], [...after], file);
+    return next ? `${after[next.index]}${next.same ? '' : ' takes the spot'}` : null;
+  };
+
+  it('is the same board while it keeps its place, whatever changes around it', () => {
+    expect(held('ABCD', 'XABCD', 'B')).toBe('B');
+    expect(held('ABCD', 'BCD', 'B')).toBe('B');
+    // A settles and goes to the end, or D is opened again and comes forward.
+    expect(held('ABCD', 'BCDA', 'B')).toBe('B');
+    expect(held('ABCD', 'ADBC', 'B')).toBe('B');
+    // Settled where it already was last.
+    expect(held('ABCD', 'ABCD', 'D')).toBe('D');
+  });
+
+  it('gives the spot to the next board that kept its place, else to the one before', () => {
+    expect(held('ABCD', 'ACDB', 'B')).toBe('C takes the spot');
+    expect(held('ABCD', 'ACD', 'B')).toBe('C takes the spot');
+    // D is opened again and comes forward past C.
+    expect(held('ABCD', 'ADBC', 'C')).toBe('C');
+    expect(held('ABCDE', 'ADEBC', 'B')).toBe('D takes the spot');
+    expect(held('AB', 'BA', 'A')).toBe('B takes the spot');
+    expect(held('ABC', 'AB', 'C')).toBe('B takes the spot');
+    expect(held('ABC', 'XY', 'B')).toBeNull();
+  });
+});
+
+describe('boardToHold with boards settled at once', () => {
+  it('gives the spot to the open board after them, not to one that was settled too', () => {
+    const files = (order: string): string[] => [...order];
+    // B and C are settled together and go to the end in the order they had.
+    const held = boardToHold(files('ABCD'), files('ADBC'), 'B', files('BC'));
+    expect(held).toEqual({ index: 1, same: false });
+    // Settled where it already stood, the board has not moved.
+    expect(boardToHold(files('ABC'), files('ABC'), 'C', files('C'))).toEqual({ index: 2, same: true });
+  });
+});
+
+describe('what gives way in a narrow header (#1538 G1)', () => {
+  const parts = { title: 150, chip: 60, chipMark: 18, fidelity: 0, tabWords: 200, tabIcons: 84 };
+
+  it('drops the words first, then shortens the title, then keeps the chip mark alone', () => {
+    expect(headerStep(150 + 60 + 200 + 16, parts)).toEqual({ icons: false, chipMark: false });
+    expect(headerStep(150 + 60 + 200 + 15, parts)).toEqual({ icons: true, chipMark: false });
+    expect(headerStep(HEADER_TITLE_ROOM + 60 + 84 + 16, parts)).toEqual({ icons: true, chipMark: false });
+    expect(headerStep(HEADER_TITLE_ROOM + 60 + 84 + 15, parts)).toEqual({ icons: true, chipMark: true });
+  });
+
+  it('counts no gap for a part the header does not have', () => {
+    expect(headerStep(200, { ...parts, title: 0, chip: 0, chipMark: 0 })).toEqual({ icons: false, chipMark: false });
+  });
+
+  // A tall board's side tab has nothing to give the header back, so losing its words buys nothing.
+  it('keeps the words of a tab on the side, and still shortens the chip', () => {
+    const sideTabbed = { ...parts, tabWords: 0, tabIcons: 0 };
+    expect(headerStep(HEADER_TITLE_ROOM + 60 + 8, sideTabbed)).toEqual({ icons: false, chipMark: false });
+    expect(headerStep(HEADER_TITLE_ROOM + 60 + 7, sideTabbed)).toEqual({ icons: false, chipMark: true });
+  });
+
+  // A header held on a board panned mostly away is never narrower than this plus the short title.
+  it('keeps room beside the title for exactly the chip marks and the icons', () => {
+    const wireframe = { ...parts, fidelity: 70 };
+    const least = leastBesideTitle(wireframe) + HEADER_TITLE_ROOM;
+    const marked = { ...wireframe, chip: wireframe.chipMark };
+    expect(headerStep(least, marked)).toEqual({ icons: true, chipMark: false });
+    expect(headerStep(least - 1, marked)).toEqual({ icons: true, chipMark: true });
+    // A tall board with no chips keeps nothing there, not even a gap.
+    expect(leastBesideTitle({ ...parts, chip: 0, chipMark: 0, tabWords: 0, tabIcons: 0 })).toBe(0);
   });
 });

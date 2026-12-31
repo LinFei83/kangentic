@@ -60,17 +60,25 @@ export class HostInstallError extends Error {
   readonly step: HostInstallStep | null;
   /**
    * How the `ssh` run for that step ended, or null when it was stopped or none ran. `ssh` exits
-   * 255 when the connection or the sign-in failed, and with the remote command's own status
-   * otherwise, so this tells a script that ran on the host and failed from a host never reached.
+   * 255 when the connection or the sign-in failed, and with the remote command's own status, 1 to
+   * 254, when that failed. Anything else is an `ssh` that died (`isScriptExitCode` in `connect-retry.ts`).
    */
   readonly exitCode: number | null;
+  /** The CPU an `unsupported-arch` host reported, when it is one Kangentic has a program for. Null otherwise. */
+  readonly hostArch: HostArch | null;
 
-  constructor(readonly code: HostInstallErrorCode, message: string, detail: { step?: HostInstallStep; exitCode?: number | null } = {}) {
+  constructor(readonly code: HostInstallErrorCode, message: string, detail: { step?: HostInstallStep; exitCode?: number | null; hostArch?: HostArch | null } = {}) {
     super(message);
     this.name = 'HostInstallError';
     this.step = detail.step ?? null;
     this.exitCode = detail.exitCode ?? null;
+    this.hostArch = detail.hostArch ?? null;
   }
+}
+
+/** The error as a `HostInstallError`, or null. By name, so it does not depend on which module made the error. */
+export function asHostInstallError(error: unknown): HostInstallError | null {
+  return error instanceof Error && error.name === 'HostInstallError' ? error as HostInstallError : null;
 }
 
 const MIN_GLIBC: readonly [number, number] = [2, 28];
@@ -156,7 +164,7 @@ export async function installHost(
   const asset = candidates.find((candidate) => candidate.arch === hostArch);
   if (!asset) {
     const carried = candidates.map((candidate) => (candidate.arch === 'x64' ? 'x86_64' : 'arm64')).join(' and ');
-    throw new HostInstallError('unsupported-arch', `This host is ${machine}, and this build carries the helper for ${carried || 'no CPU'}.`, { step: 'probe' });
+    throw new HostInstallError('unsupported-arch', `This host is ${machine}, and this build carries the helper for ${carried || 'no CPU'}.`, { step: 'probe', hostArch });
   }
   if (!glibcAtLeast(libc, MIN_GLIBC)) {
     throw new HostInstallError('unsupported-libc', `Kangentic's helper needs glibc ${MIN_GLIBC.join('.')} or newer. This host reports ${libc && libc !== 'none' ? libc : 'no glibc (Alpine and other musl hosts are not supported)'}.`, { step: 'probe' });

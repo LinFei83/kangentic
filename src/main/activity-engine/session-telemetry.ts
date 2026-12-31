@@ -15,7 +15,7 @@ import {
   type ProcessTreeProbe,
 } from './background-shell/process-tree';
 import { BACKGROUND_HOLD_ID } from './background-shell/background-hold-id';
-import { looksLikeShellId } from './background-shell/looks-like-shell-id';
+import { namedShellIdOf } from './background-shell/looks-like-shell-id';
 import { UsageAccumulator } from './usage-accumulator';
 import { PRCommandDetector } from './pr-command-detector';
 import { PushCommandDetector } from './push-command-detector';
@@ -180,11 +180,12 @@ interface SessionTelemetryCallbacks {
    */
   isActivityHeld?(sessionId: string): boolean;
   /**
-   * Returns the OS PID of the agent CLI for the session, used by the
-   * bg-shell watcher to enumerate descendant processes. Returns
-   * undefined for unknown / not-yet-spawned sessions.
+   * Returns the OS PID of the session's PTY root, used by the bg-shell
+   * watcher to enumerate descendant processes. Null when the PTY runs on an
+   * SSH host: the watcher then reads only the transcript and the holders' time
+   * limits. Undefined for a session with no PTY.
    */
-  getSessionRootPid?(sessionId: string): number | undefined;
+  getSessionRootPid?(sessionId: string): number | null | undefined;
   /**
    * Resolve the on-disk output file for a NAMED background shell, or null
    * when the agent has no such file or it cannot be located. The bg-shell
@@ -652,7 +653,9 @@ export class SessionTelemetry {
    * A host's link came back (#913). The time it was down is not idle time and not silence: an idle
    * session starts its idle clock again, so the sweep does not suspend it for the outage, and a
    * thinking one gets a fresh liveness anchor, so the watchdog measures from now rather than from the
-   * last signal before the drop.
+   * last signal before the drop. One held only by background shells has an anchor of its own, which a
+   * signal never moves, so it is moved too: the five minute cap would otherwise end the turn before
+   * the host's records of the outage arrive.
    */
   noteLinkRestored(sessionIds: Iterable<string>): void {
     const now = Date.now();
@@ -661,6 +664,7 @@ export class SessionTelemetry {
       if (!state) continue;
       if (state.activity === 'idle' && state.idleTimestamp) state.idleTimestamp = now;
       this.activityEngine.markThinkingSignal(sessionId);
+      this.activityEngine.markBackgroundShellsAlive(sessionId);
     }
   }
 
@@ -1276,6 +1280,12 @@ export class SessionTelemetry {
     this.userInterrupts.cancelIdlePrompt(sessionId);
   }
 
+  /** Is this session's activity read from its terminal output now, where the echo of typing reads as work? */
+  isActivityReadFromOutput(sessionId: string): boolean {
+    const kind = this.sessionParsers.get(sessionId)?.runtime?.activity?.kind;
+    return (kind === 'pty' || kind === 'hooks_and_pty') && !this.ptyTracker.isSuppressed(sessionId);
+  }
+
   notifyPtyIdle(sessionId: string): void {
     // Live hooks make the tracker ignore the prompt. An agent whose prompt
     // paints only between turns says a turn is over by drawing it, which an
@@ -1492,11 +1502,9 @@ export class SessionTelemetry {
       // resolve the shell's OS PID (tree-diff or the foreground-tool memo) so
       // it can confirm liveness even when the count heuristic is out of sync.
       // Agent-agnostic (keyed on the generic event shape, not an agent name).
-      if (
-        event.type === EventType.BackgroundShellStart
-        && looksLikeShellId(event.detail)
-      ) {
-        this.bgShellWatcher?.noteBackgroundShellStarted(sessionId, event.detail, { movedFromForeground });
+      const startedShellId = event.type === EventType.BackgroundShellStart ? namedShellIdOf(event) : undefined;
+      if (startedShellId !== undefined) {
+        this.bgShellWatcher?.noteBackgroundShellStarted(sessionId, startedShellId, { movedFromForeground });
       }
     }
     if (cached.length > MAX_EVENTS_PER_SESSION) {
@@ -1650,7 +1658,7 @@ export class SessionTelemetry {
   /**
    * What the session still has open, from its hook events (`open-work-ledger.ts`).
    * A holder past its own time limit is left out here as well as ended by the
-   * watcher (`endExpiredHolders`): a session on an SSH host has no pid to watch.
+   * watcher (`endExpiredHolders`), which runs on a poll and can be switched off.
    */
   getOpenWork(sessionId: string): OpenWork {
     const work = this.openWork.get(sessionId);
@@ -1759,8 +1767,16 @@ export class SessionTelemetry {
    * `timeoutMs`, `SessionEvent.expiresAfterMs`). The CLI's own end notice
    * normally lands first and closes them; this is what holds when its wording
    * changes again. Asked once a watcher cycle.
+   *
+   * While the session's SSH link is down its end notice cannot arrive, nor a
+   * start that moves the limit. So a limit that runs out then moves with the
+   * clock, and the holder gets a whole grace after the link returns.
    */
   private endExpiredHolders(sessionId: string): void {
+    if (this.callbacks.isActivityHeld?.(sessionId)) {
+      this.openWork.deferExpiry(sessionId, Date.now());
+      return;
+    }
     for (const shellId of this.openWork.expiredShellIds(sessionId, Date.now() - HOLDER_EXPIRY_GRACE_MS)) {
       const state = this.activityEngine.getState(sessionId);
       if (state?.activeBackgroundShellIds.has(shellId) || state?.exemptBackgroundShellIds.has(shellId)) {
@@ -1778,10 +1794,11 @@ export class SessionTelemetry {
    */
   private noteOpenWork(sessionId: string, event: SessionEvent): void {
     this.openWork.observe(sessionId, event);
-    if (event.type === EventType.BackgroundShellStart && looksLikeShellId(event.detail)) {
-      if (this.activityEngine.getState(sessionId)?.activeBackgroundShellIds.has(event.detail)) {
-        this.openWork.noteHoldingShell(sessionId, event.detail, event.ts, event.expiresAfterMs);
-      }
+    const startedShellId = event.type === EventType.BackgroundShellStart ? namedShellIdOf(event) : undefined;
+    if (startedShellId !== undefined && this.activityEngine.getState(sessionId)?.activeBackgroundShellIds.has(startedShellId)) {
+      // This computer's clock, not `event.ts`: a record from an SSH host carries the host's, and a
+      // host a few minutes behind would end a live Monitor early.
+      this.openWork.noteHoldingShell(sessionId, startedShellId, Date.now(), event.expiresAfterMs);
     }
   }
 

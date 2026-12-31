@@ -86,7 +86,9 @@ call it.
   snapshot carries it.
 - **A person's message to an agent that is still starting.** A session's shell takes input seconds
   before the agent in it does, so `isWritable` alone let a phone's message be pasted into nothing
-  and lost (Sentry DESKTOP-7P, GitHub #1267). While `SessionManager.agentStartPending` is true, the
+  and lost (Sentry DESKTOP-7P, GitHub #1267). `SessionManager.agentStartPending` is true until the
+  agent makes a sign of its own. An event Kangentic made from the shell's output counts too, but only
+  once the shell ran the typed line, because before that no agent is there. While it is true, the
   phone's chat, a saved prompt, a Changes comment, a pull request's problems, and the Artifacts
   view's notes and Edit are held for that session (`sentToSession`), and it gets them once its agent
   is up, after the first turn when the start had a prompt. The phone hears
@@ -164,7 +166,8 @@ adapter's `resumePromptDelivery` and `resumePromptRidesCommandLine`
 one on resume, a multi-line prompt keeps its lines (a `.cmd` shim under PowerShell or Git Bash, a
 cmd.exe shell, or no known shell flattens one), it does not open with `-`, and it fits under
 `RESUME_PROMPT_COMMAND_LINE_CAP`. Everything else is reported back in `SpawnOutcome.unsentPrompt`
-and typed.
+and typed, as is a message whose built line a `.cmd` shim would refuse
+([Resume](resume.md#how-the-resume-prompt-arrives)).
 
 Two places build an opening message, and only they claim held messages, with the one exception
 below for a replayed queued resume (pinned by `tests/unit/spawn-entry-point-parity.test.ts`):
@@ -198,6 +201,10 @@ below for a replayed queued resume (pinned by `tests/unit/spawn-entry-point-pari
   it is queued or starting (`sentToSession`) is the exception: they asked for a turn, so it goes
   once the agent runs, and older held messages go with it in the same paste. That opens the session
   for the one hand-over. A message held later, that nobody sent to it, waits for the turn end.
+  A `kangentic_resume_task` that finds a start already under way counts as sent to it as well.
+  `handOverWhenStartSettles` (`src/main/ipc/handlers/session-resume-for-agent.ts`) checks every
+  500 ms, for up to 10 minutes, and hands the message over once the agent takes input. If the start
+  ends with no such agent, the message stays held for the next one.
 - **A startup recovery that replays a queued resume's owed column message** (see
   [Resume](resume.md#a-queued-resume-owes-its-columns-message)) builds no opening of its own. It
   reuses the queued record's prompt, which already carries the held messages that rode the queued
@@ -207,7 +214,8 @@ below for a replayed queued resume (pinned by `tests/unit/spawn-entry-point-pari
   commit when it runs, so the flush below does not paste them again. A message held since the
   queued command was built is in no prompt, and stays held for the flush.
 
-Every other start, and a message held while a start was already under way, gets them from
+Every other start, and a message held while a start was already under way (except by a
+resume call, above), gets them from
 **`registerHeldMessageFlush`**: on a task session's first `running` status (a direct spawn, a
 queued session's promotion, startup recovery, the legacy Start agent row) it waits a beat, then
 pastes what is still held once the agent's turn has settled and the keystroke scheduler holds
@@ -248,7 +256,8 @@ rather than being lost. A claim settles exactly once:
   ride once its session first runs (`commitWhenSessionRuns`). A queued session bakes its opening
   message into a command that runs later, so a ride commits at the promotion, and a session removed
   before it runs puts the messages back. A running PTY is only a shell, so for an adapter that
-  reports its start a ride waits for its agent to show it started (`agent-ran`). A launch that ended
+  reports its start a ride waits for its agent to show it started (`agent-ran`, sent when
+  `agentStartPending` turns false, the test the one retry also uses). A launch that ended
   with no such sign puts them back, since a failed resume replays no prompt, unless it is a fresh
   launch marked failed. That one replays its record's prompt, which holds them, so they commit and
   go once. An adapter with no start signal commits at the first run, as it cannot say more.

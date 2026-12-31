@@ -1,5 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { WebContents } from 'electron';
+import type { BrowserOffscreenSurface } from '../../src/shared/types';
 import { browserPartitionForTask } from '../../src/shared/browser/browser-partition';
+import {
+  AGENT_INPUT_BURST_QUIET_MS,
+  beginAgentInput,
+  endAgentInput,
+  resetAgentInputSignalForTests,
+  setAgentInputSender,
+} from '../../src/main/browser/agent-input-signal';
 import {
   ARTIFACT_VIEWER_RENDERER_NAME,
   BROWSER_GUEST_RENDERER_NAME,
@@ -18,10 +27,6 @@ import {
  * Electron 41.1.1 build and the results are recorded in the plan.
  */
 
-/** A fresh partition's default user agent: Electron's, token included. */
-const DEFAULT_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Kangentic/0.43.0 Chrome/146.0.7680.216 Electron/41.10.7 Safari/537.36';
-
 interface FakeWindow {
   id: number;
   destroyed: boolean;
@@ -30,10 +35,7 @@ interface FakeWindow {
     setFrameRate: (fps: number) => void;
     setAudioMuted: (muted: boolean) => void;
     setWindowOpenHandler: (handler: () => unknown) => void;
-    setUserAgent: (userAgent: string) => void;
     session: {
-      getUserAgent: () => string;
-      setUserAgent: (userAgent: string) => void;
       setPermissionRequestHandler: (
         handler: (contents: unknown, permission: string, callback: (granted: boolean) => void) => void,
       ) => void;
@@ -72,10 +74,7 @@ vi.mock('electron', () => ({
           setFrameRate: vi.fn(),
           setAudioMuted: vi.fn(),
           setWindowOpenHandler: vi.fn(),
-          setUserAgent: vi.fn(),
           session: {
-            getUserAgent: () => DEFAULT_USER_AGENT,
-            setUserAgent: vi.fn(),
             setPermissionRequestHandler: vi.fn(),
             setPermissionCheckHandler: vi.fn(),
             registerPreloadScript: vi.fn(() => 'kangentic-guest-passkey'),
@@ -118,12 +117,13 @@ vi.mock('electron', () => ({
 
 const registered: Array<Record<string, unknown>> = [];
 const unregistered: Array<{ sessionId: string; reason?: string }> = [];
+const fakeUnregisterByWebContentsId = vi.fn();
 
 vi.mock('../../src/main/browser/browser-pane-registry', () => ({
   browserPaneRegistry: {
     register: (input: Record<string, unknown>) => { registered.push(input); },
     unregister: (sessionId: string, reason?: string) => { unregistered.push({ sessionId, reason }); },
-    unregisterByWebContentsId: vi.fn(),
+    unregisterByWebContentsId: fakeUnregisterByWebContentsId,
   },
 }));
 
@@ -141,31 +141,35 @@ vi.mock('../../src/main/browser/jar-seeder', () => ({
 // load waits for it. The guard itself runs for real in browser-passkey-guard.test.ts.
 const fakeArmGuest = vi.fn(async () => true);
 const fakeMarkAgentControl = vi.fn();
+const fakeForgetAgentControl = vi.fn();
 
 vi.mock('../../src/main/browser/passkey-guard', () => ({
   armGuest: fakeArmGuest,
   markAgentControl: fakeMarkAgentControl,
+  forgetAgentControl: fakeForgetAgentControl,
 }));
 
 const {
   openLane,
   destroyLane,
   destroyLanesForSession,
-  destroyIdleLanes,
   destroyLanesForTask,
   hasLaneForTask,
-  touchLane,
-  LANE_IDLE_RECLAIM_MS,
   destroyAllLanes,
   laneIdForTask,
-  laneTaskIds,
+  announceLaneDrive,
+  offscreenSurfaces,
   setLaneChangeListener,
+  setLaneClosedItselfListener,
   isLaneId,
   resetLanesForTests,
   LANE_FRAME_RATE,
   withSnapshotPage,
   withArtifactStillPage,
 } = await import('../../src/main/browser/browser-lane-manager');
+
+/** The owners the push lists, for a case that is not about the drive. */
+const offscreenTaskIds = () => offscreenSurfaces().map((surface) => surface.taskId);
 
 /** How many surfaces a task holds. One, always - see `laneIdForTask`. */
 const laneCountForTask = (taskId: string) => (laneIdForTask(taskId) ? 1 : 0);
@@ -188,6 +192,8 @@ beforeEach(() => {
   resetLanesForTests();
   fakeSyncJarFromIdentity.mockReset();
   fakeSyncJarFromIdentity.mockResolvedValue(undefined);
+  fakeUnregisterByWebContentsId.mockReset();
+  fakeForgetAgentControl.mockClear();
 });
 
 afterEach(() => {
@@ -319,24 +325,6 @@ describe('openLane', () => {
     // 60fps against a lane nobody is watching is the real cost risk.
     await openLane(input());
     expect(created[0].window.webContents.setFrameRate).toHaveBeenCalledWith(LANE_FRAME_RATE);
-  });
-
-  it('presents without the Electron token, set before its first load', async () => {
-    // A lane is not a <webview>, so the guest hook in web-contents-created never
-    // sees it, and it can open before any pane has set this task's jar. A
-    // firewall that rejects `Electron/` would otherwise block it (decision 41).
-    await openLane(input());
-    const guest = created[0].window.webContents;
-    const setUserAgent = vi.mocked(guest.setUserAgent);
-    expect(setUserAgent).toHaveBeenCalledTimes(1);
-    const laneUserAgent = setUserAgent.mock.calls[0][0];
-    expect(laneUserAgent).toContain('Kangentic/0.43.0');
-    expect(laneUserAgent).not.toContain('Electron/');
-    expect(guest.session.setUserAgent).toHaveBeenCalledWith(laneUserAgent);
-    expect(
-      setUserAgent.mock.invocationCallOrder[0],
-      'the user agent must be set before loadURL, or the first request still carries the token',
-    ).toBeLessThan(vi.mocked(guest.loadURL).mock.invocationCallOrder[0]);
   });
 
   /**
@@ -668,6 +656,25 @@ describe('lane cleanup backstops', () => {
     expect(laneCountForTask('task-2')).toBe(1);
   });
 
+  it("ends the agent's control of each page a session's end destroys, and no other's", async () => {
+    fakeForgetAgentControl.mockClear();
+    await openLane(input({ ownerSessionId: 'session-a' }));
+    await openLane(input({ taskId: 'task-2', projectId: 'project-2', ownerSessionId: 'session-a' }));
+    await openLane(input({ taskId: 'task-3', ownerSessionId: 'session-b' }));
+
+    destroyLanesForSession('session-a');
+
+    expect(fakeForgetAgentControl.mock.calls).toEqual([['project-1', 'task-1'], ['project-2', 'task-2']]);
+  });
+
+  it("keeps the agent's control through a reclaim, which hands the page to a pane it still drives", async () => {
+    await openLane(input());
+    fakeForgetAgentControl.mockClear();
+
+    expect(destroyLanesForTask('task-1')).toBe(1);
+    expect(fakeForgetAgentControl).not.toHaveBeenCalled();
+  });
+
   it('reclaims the task"s offscreen surface when its visible pane comes back', async () => {
     // The RECLAIM. A task has one surface, so a pane registering for this task
     // means the offscreen form of it has stopped being the answer. Scoped to
@@ -686,7 +693,7 @@ describe('lane cleanup backstops', () => {
     // pill read `browserGuestTasks`, which only a real <webview> writes. An
     // agent ran a whole verification in one with nothing on screen saying so.
     const seen: string[][] = [];
-    setLaneChangeListener(() => { seen.push(laneTaskIds()); });
+    setLaneChangeListener(() => { seen.push(offscreenTaskIds()); });
 
     const lane = await openLane(input());
     if (!lane.ok) throw new Error('expected a lane');
@@ -696,53 +703,133 @@ describe('lane cleanup backstops', () => {
     expect(seen.at(-1), 'and the close announces it going away').toEqual([]);
   });
 
-  it('reclaims only lanes idle past the threshold', async () => {
+  describe('an agent driving an offscreen page', () => {
+    const guestOf = (index: number) => created[index].window.webContents as unknown as WebContents;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      // What `src/main/index.ts` wires: every edge asks the lanes whether it is theirs.
+      setAgentInputSender((guest) => announceLaneDrive(guest.id));
+    });
+
+    afterEach(() => {
+      resetAgentInputSignalForTests();
+      vi.useRealTimers();
+    });
+
+    it('is announced at both edges, on that page alone', async () => {
+      // No pane hosts the page, so the pane's own drive signal reaches nobody.
+      // Without these two pushes the Browser button drew a clock while an agent clicked.
+      await openLane(input());
+      await openLane(input({ taskId: 'task-2' }));
+      const seen: BrowserOffscreenSurface[][] = [];
+      setLaneChangeListener(() => { seen.push(offscreenSurfaces()); });
+
+      beginAgentInput(guestOf(0));
+      expect(seen).toEqual([[{ taskId: 'task-1', driving: true }, { taskId: 'task-2', driving: false }]]);
+
+      endAgentInput(guestOf(0));
+      expect(seen, 'the burst is still open').toHaveLength(1);
+      vi.advanceTimersByTime(AGENT_INPUT_BURST_QUIET_MS);
+      expect(seen.at(-1)).toEqual([{ taskId: 'task-1', driving: false }, { taskId: 'task-2', driving: false }]);
+      expect(seen).toHaveLength(2);
+    });
+
+    it('leaves the set with a page that closes mid-drive', async () => {
+      const lane = await openLane(input());
+      if (!lane.ok) throw new Error('expected a lane');
+      beginAgentInput(guestOf(0));
+      destroyLane(lane.laneId);
+      expect(offscreenSurfaces()).toEqual([]);
+    });
+
+    it("announces nothing for a visible pane, or for a Design agent's page", async () => {
+      await openLane(input({ taskId: 'design-agent::task-1' }));
+      const announced = vi.fn();
+      setLaneChangeListener(announced);
+      beginAgentInput(guestOf(0));
+      announceLaneDrive(999_999);
+      expect(announced).not.toHaveBeenCalled();
+    });
+
+    it('skips a lane whose window is already gone, whose guest cannot be read', async () => {
+      await openLane(input());
+      created[0].window.destroyed = true;
+      Object.defineProperty(created[0].window, 'webContents', { get: () => { throw new Error('Object has been destroyed'); } });
+      expect(offscreenSurfaces()).toEqual([]);
+      expect(() => announceLaneDrive(1)).not.toThrow();
+    });
+  });
+
+  /**
+   * A task's Design agent has a hidden page under a key of its own (#1517), so
+   * the task's surface and the Designer's are two lanes that never stand in
+   * for each other, and the Designer's lights nothing on the board.
+   */
+  describe("a Design agent's page beside the task's", () => {
+    const DESIGNER = 'design-agent::task-1';
+
+    it("opens beside the task's offscreen surface, since one surface per OWNER is the rule", async () => {
+      const taskLane = await openLane(input());
+      const designerLane = await openLane(input({ taskId: DESIGNER, ownerSessionId: 'session-design' }));
+
+      expect(taskLane.ok && designerLane.ok).toBe(true);
+      expect(laneIdForTask('task-1')).not.toBe(laneIdForTask(DESIGNER));
+      // And the Designer still gets only one.
+      expect(await openLane(input({ taskId: DESIGNER }))).toMatchObject({ ok: false, kind: 'surface-exists' });
+    });
+
+    it("leaves the Designer's page when the task's pane comes back, and the task's when the Designer's closes", async () => {
+      await openLane(input());
+      await openLane(input({ taskId: DESIGNER, ownerSessionId: 'session-design' }));
+
+      // The reclaim, when the task's visible pane registers.
+      expect(destroyLanesForTask('task-1')).toBe(1);
+      expect(hasLaneForTask(DESIGNER)).toBe(true);
+
+      await openLane(input());
+      expect(destroyLanesForTask(DESIGNER)).toBe(1);
+      expect(hasLaneForTask('task-1')).toBe(true);
+    });
+
+    it('is never in the offscreen set the card globe and the Browser button read', async () => {
+      // Red before: the Designer's lane was pushed under the task's id, so the
+      // globe and the button lit for a browser the task itself did not have.
+      const seen: string[][] = [];
+      setLaneChangeListener(() => { seen.push(offscreenTaskIds()); });
+
+      const designerLane = await openLane(input({ taskId: DESIGNER, ownerSessionId: 'session-design' }));
+      if (!designerLane.ok) throw new Error('expected a lane');
+      expect(seen.at(-1)).toEqual([]);
+
+      await openLane(input());
+      expect(seen.at(-1), "the task's own surface is still announced").toEqual(['task-1']);
+
+      destroyLane(designerLane.laneId);
+      expect(seen.at(-1)).toEqual(['task-1']);
+    });
+  });
+
+  it('retires a lane with the reason its closer gives, so the agent reads why it is gone', async () => {
     const lane = await openLane(input());
     if (!lane.ok) throw new Error('expected a lane');
-    expect(destroyIdleLanes(60_000, Date.now())).toBe(0);
-    expect(destroyIdleLanes(60_000, Date.now() + 61_000)).toBe(1);
+    destroyLane(lane.laneId, 'idle-closed');
+    expect(unregistered.at(-1)).toEqual({ sessionId: lane.laneId, reason: 'idle-closed' });
+    expect(created[0].window.destroyed).toBe(true);
   });
 
-  it('spares a lane a drive has touched', async () => {
-    // Without touchLane, `lastUsedAt` would be frozen at creation and the
-    // reclaim would close lanes an agent is actively working in. withGuest
-    // calls it on every drive, which is what makes the threshold mean "idle"
-    // rather than "old".
-    const lane = await openLane(input());
-    if (!lane.ok) throw new Error('expected a lane');
+  it("retires every lane of a task with the closer's reason, and as destroyed with none given", async () => {
+    const idle = await openLane(input());
+    const ended = await openLane(input({ taskId: 'task-2' }));
+    if (!idle.ok || !ended.ok) throw new Error('expected two lanes');
 
-    // Age it past the threshold, then drive it. The touch has to move the clock
-    // forward WITH the lane, which is why the system time advances before it
-    // rather than the check being handed a future timestamp.
-    vi.setSystemTime(Date.now() + 61_000);
-    expect(destroyIdleLanes(60_000)).toBe(1);
+    destroyLanesForTask('task-1', 'idle-closed');
+    destroyLanesForTask('task-2');
 
-    const second = await openLane(input());
-    if (!second.ok) throw new Error('expected a second lane');
-    vi.setSystemTime(Date.now() + 61_000);
-    touchLane(second.laneId);
-    expect(destroyIdleLanes(60_000)).toBe(0);
-  });
-
-  it('touching an unknown session is a harmless no-op', () => {
-    // Every drive calls this, and most drives are against ordinary panes.
-    expect(() => touchLane('session-that-is-not-a-lane')).not.toThrow();
-  });
-
-  it('reclaims an abandoned surface rather than refusing the task a new one', async () => {
-    // A long-lived session that opened a surface an hour ago and forgot it must
-    // not leave the task unable to open another. The sweep runs on the way in,
-    // so the stale one is gone before the one-per-task check.
-    const stale = await openLane(input());
-    if (!stale.ok) throw new Error('expected a lane');
-
-    vi.setSystemTime(Date.now() + LANE_IDLE_RECLAIM_MS + 1_000);
-
-    const fresh = await openLane(input());
-    expect(fresh.ok, 'a surface nothing has touched for an hour must not block a new one').toBe(true);
-    if (!fresh.ok) throw new Error('expected a lane');
-    expect(fresh.laneId).not.toBe(stale.laneId);
-    expect(laneCountForTask('task-1')).toBe(1);
+    expect(unregistered).toEqual([
+      { sessionId: idle.laneId, reason: 'idle-closed' },
+      { sessionId: ended.laneId, reason: 'lane-destroyed' },
+    ]);
   });
 
   it('destroys everything synchronously on shutdown', async () => {
@@ -802,13 +889,181 @@ describe('lane cleanup backstops', () => {
   });
 });
 
+/**
+ * An owner can end while its open is still seeding the cookie jar (a Design
+ * agent's turn, a task moved to Done). The open must then build no window.
+ */
+describe('closing or reopening an owner whose lane is still opening', () => {
+  /** Hold every seed open; each open's release lands in call order. */
+  const holdSeeds = (): Array<() => void> => {
+    const releases: Array<() => void> = [];
+    fakeSyncJarFromIdentity.mockImplementation(
+      () => new Promise<void>((resolve) => { releases.push(resolve); }),
+    );
+    return releases;
+  };
+
+  it('builds no window for an owner closed during the seed', async () => {
+    const releases = holdSeeds();
+    const pending = openLane(input());
+
+    expect(destroyLanesForTask('task-1'), 'no window existed to count').toBe(0);
+    releases[0]();
+
+    expect(await pending).toMatchObject({ ok: false, kind: 'lane-swept' });
+    expect(created).toHaveLength(0);
+    expect(hasLaneForTask('task-1')).toBe(false);
+    // A reclaim cancels an open this way, and the pane that replaces it is the agent's.
+    expect(fakeForgetAgentControl).not.toHaveBeenCalled();
+  });
+
+  it('keeps only the reopened surface when the first seed is still pending at the reopen', async () => {
+    const releases = holdSeeds();
+    const first = openLane(input());
+    destroyLanesForTask('task-1');
+    const second = openLane(input());
+
+    // The first settles FIRST, while the second's reservation is in place.
+    releases[0]();
+    expect(await first).toMatchObject({ ok: false, kind: 'lane-swept' });
+    expect(created, 'the cancelled open must not take the reopen\'s reservation').toHaveLength(0);
+
+    releases[1]();
+    expect((await second).ok).toBe(true);
+    expect(created).toHaveLength(1);
+  });
+
+  it('answers surface-opening to a second open, and holds the surface with no handle yet', async () => {
+    const releases = holdSeeds();
+    const first = openLane(input());
+    const second = openLane(input());
+
+    expect(hasLaneForTask('task-1')).toBe(true);
+    expect(laneIdForTask('task-1')).toBeNull();
+    for (const release of releases) release();
+
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.ok).toBe(true);
+    expect(secondResult).toMatchObject({ ok: false, kind: 'surface-opening' });
+    expect(created).toHaveLength(1);
+  });
+
+  it("cancels the ending session's open and leaves another session's", async () => {
+    const releases = holdSeeds();
+    const ending = openLane(input({ ownerSessionId: 'session-a' }));
+    const staying = openLane(input({ taskId: 'task-2', ownerSessionId: 'session-b' }));
+
+    expect(destroyLanesForSession('session-a')).toBe(0);
+    for (const release of releases) release();
+
+    expect(await ending).toMatchObject({ ok: false, kind: 'lane-swept' });
+    expect((await staying).ok).toBe(true);
+    expect(created).toHaveLength(1);
+    expect(hasLaneForTask('task-2')).toBe(true);
+    // The ended agent's surface never existed, so no mark is left for the person's next pane.
+    expect(fakeForgetAgentControl.mock.calls).toEqual([['project-1', 'task-1']]);
+  });
+});
+
+describe('a lane whose first load is cut short or fails', () => {
+  it('answers lane-swept, not lane-load-failed, when its owner closed it mid-load', async () => {
+    let releaseLoad = (): void => undefined;
+    loadGate = () => new Promise<void>((resolve) => { releaseLoad = resolve; });
+    loadShouldFail = true;
+
+    const pending = openLane(input());
+    await vi.waitFor(() => expect(vi.mocked(created[0].window.webContents.loadURL)).toHaveBeenCalled());
+    expect(destroyLanesForTask('task-1')).toBe(1);
+    // The destroyed page's load rejects.
+    releaseLoad();
+
+    expect(await pending).toMatchObject({ ok: false, kind: 'lane-swept' });
+    expect(registered).toHaveLength(0);
+    expect(fakeForgetAgentControl).not.toHaveBeenCalled();
+  });
+
+  it('answers lane-load-failed for a plain failure, and the owner can open again', async () => {
+    loadShouldFail = true;
+    expect(await openLane(input())).toMatchObject({ ok: false, kind: 'lane-load-failed' });
+    expect(hasLaneForTask('task-1')).toBe(false);
+    expect(fakeForgetAgentControl).toHaveBeenCalledWith('project-1', 'task-1');
+
+    loadShouldFail = false;
+    expect((await openLane(input())).ok).toBe(true);
+  });
+});
+
+describe('a lane page that closes itself', () => {
+  const DESIGNER = 'design-agent::task-1';
+
+  /** Fire every `destroyed` handler on the guest, as Electron's emit would. */
+  const destroyGuest = (window: FakeWindow): void => {
+    for (const [event, handler] of vi.mocked(window.webContents.once).mock.calls) {
+      if (event === 'destroyed') handler();
+    }
+  };
+
+  it('tells the listener its owner once, and unregisters it as page-closed', async () => {
+    const listener = vi.fn();
+    setLaneClosedItselfListener(listener);
+    await openLane(input({ taskId: DESIGNER }));
+
+    destroyGuest(created[0].window);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith(DESIGNER);
+    expect(fakeUnregisterByWebContentsId).toHaveBeenCalledWith(created[0].window.webContents.id, 'page-closed');
+    expect(hasLaneForTask(DESIGNER)).toBe(false);
+  });
+
+  it('tells the listener when the page closes itself during its first load', async () => {
+    // The opener keeps a remembered address on lane-swept, so this call is the
+    // only thing that drops the address of a page that closed itself mid-load.
+    let releaseLoad = (): void => undefined;
+    loadGate = () => new Promise<void>((resolve) => { releaseLoad = resolve; });
+    loadShouldFail = true;
+    const listener = vi.fn();
+    setLaneClosedItselfListener(listener);
+
+    const pending = openLane(input({ taskId: DESIGNER }));
+    await vi.waitFor(() => expect(vi.mocked(created[0].window.webContents.loadURL)).toHaveBeenCalled());
+    destroyGuest(created[0].window);
+    // The destroyed page's load rejects.
+    releaseLoad();
+
+    expect(await pending).toMatchObject({ ok: false, kind: 'lane-swept' });
+    expect(listener.mock.calls).toEqual([[DESIGNER]]);
+    expect(registered).toHaveLength(0);
+  });
+
+  it("drops the agent's control of a task's page that closed itself", async () => {
+    await openLane(input());
+
+    destroyGuest(created[0].window);
+
+    expect(fakeForgetAgentControl).toHaveBeenCalledWith('project-1', 'task-1');
+  });
+
+  it('says nothing for a page destroyLane destroyed', async () => {
+    const listener = vi.fn();
+    setLaneClosedItselfListener(listener);
+    const lane = await openLane(input({ taskId: DESIGNER }));
+    if (!lane.ok) throw new Error('expected a lane');
+
+    destroyLane(lane.laneId);
+    destroyGuest(created[0].window);
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(fakeUnregisterByWebContentsId).not.toHaveBeenCalledWith(expect.anything(), 'page-closed');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Jar seeding: openLane syncs the task's cookie jar from the project identity
 // jar BEFORE the offscreen guest attaches, bounded by JAR_SEED_TIMEOUT_MS so a
 // stalled sync degrades to an unseeded lane rather than hanging
-// kangentic_browser_open_pane. Appended last (fake-timer block) so it cannot
-// interact with the vi.setSystemTime drift the idle-reclaim tests above rely
-// on; vi.useRealTimers() at the end restores real timers for any later file.
+// kangentic_browser_open_pane. Runs on fake timers; vi.useRealTimers() at the
+// end restores real ones.
 // ---------------------------------------------------------------------------
 
 describe('openLane jar seeding', () => {

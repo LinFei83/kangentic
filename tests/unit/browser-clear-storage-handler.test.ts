@@ -170,8 +170,8 @@ vi.mock('../../src/main/browser/browser-pane-registry', () => ({
     unregister: fakeRegistryUnregister,
     unregisterByWebContentsId: fakeRegistryUnregisterByWebContentsId,
     // BROWSER_PANE_USER_CLOSE looks up the guest's owner to clear the reason the
-    // agent gave (decision 46) before it retires the guest.
-    ownerKeyForWebContents: vi.fn(() => null),
+    // agent gave (decision 46) and its control (decision 58) before it retires the guest.
+    getByWebContentsId: vi.fn(() => undefined),
     setVisibility: fakeRegistrySetVisibility,
     // registerBrowserHandlers installs the lane hand-off, which subscribes to
     // both registry callbacks. Omitting them makes every test in this file
@@ -190,6 +190,7 @@ vi.mock('../../src/main/browser/browser-pane-registry', () => ({
 // Import under test (must come after all vi.mock() calls)
 // ---------------------------------------------------------------------------
 
+import { webContents, type WebContents } from 'electron';
 import { registerBrowserHandlers } from '../../src/main/ipc/handlers/browser';
 import {
   BROWSER_PARTITION,
@@ -198,6 +199,7 @@ import {
   partitionDirName,
 } from '../../src/shared/browser/browser-partition';
 import { browserUrlStore } from '../../src/main/browser/browser-url-store';
+import { bindGuestOwner, forgetAgentControl, isGuestUnderAgentControl, markAgentControl } from '../../src/main/browser/passkey-guard';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -536,6 +538,27 @@ describe('BROWSER_PANE_REGISTER IPC handler', () => {
     expect(fakeRegistryRegister).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: 'proj-real' }),
     );
+  });
+
+  // A drive marks its control under the registry's project. A guest left under the pane's stale one
+  // reads as the person's, so an agent's read would take the debugger off a page it controls.
+  it('binds the guest to the project it registered, over the stale one the pane named', async () => {
+    const guest = { isDestroyed: () => false } as unknown as WebContents;
+    bindGuestOwner(guest, { projectId: 'proj-stale', ownerKey: 'task-1' });
+    vi.mocked(webContents.fromId).mockReturnValueOnce(guest);
+    fakeGetSessionProjectId.mockReturnValue('proj-real');
+    await invokeRegisterPane({
+      sessionId: VALID_SESSION_ID,
+      taskId: 'task-1',
+      projectId: 'proj-stale',
+      webContentsId: 42,
+      url: null,
+    });
+
+    markAgentControl('proj-real', 'task-1');
+    expect(isGuestUnderAgentControl(guest)).toBe(true);
+    forgetAgentControl('proj-real', 'task-1');
+    expect(isGuestUnderAgentControl(guest)).toBe(false);
   });
 
   it('falls back to the renderer value for a session the registry does not know', async () => {

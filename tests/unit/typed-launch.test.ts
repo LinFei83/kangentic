@@ -31,7 +31,8 @@ import {
   AgentCommandTooLongError,
   type AgentStartRefusedError,
 } from '../../src/main/pty/spawn/agent-start-refused';
-import type { BatchShimGiveUpDetail } from '../../src/main/agent/shared/npm-shim-target';
+import { directLaunchOfBatchShim, type BatchShimGiveUpDetail } from '../../src/main/agent/shared/npm-shim-target';
+import { npmCmdShim } from '../fixtures/npm-shim-fixtures';
 import { classifyLaunchOutput } from '../../src/main/pty/agent-launch-report';
 import { buildSpawnClearPrelude, quoteArg } from '../../src/main/shared/paths';
 import { accountHomeEnvOf } from '../../src/main/pty/spawn/account-home-env';
@@ -793,6 +794,62 @@ describe('buildTypedLaunch', () => {
           .toBe("clear; echo 'The command line is too long.'");
       });
 
+      // Sentry DESKTOP-3Y on 0.74.0. cmd's limit is in characters and the budget in bytes, so text in
+      // any script but plain ASCII was refused at a length that always ran in ASCII.
+      describe('a line past the budget only in bytes, whose shim it cannot get past', () => {
+        /** A command whose typed line is `characters` long with its Enter, about half of it past ASCII. */
+        const lineOf = (characters: number, shell: string, tail = ''): string => {
+          const head = `${quoteArg(shim, shell)} -- `;
+          const empty = cmdLaunch(`${head}${quoteArg('å b', shell)}`, { shell }).typedLine.length + 1 - 'å b'.length;
+          const wanted = characters - empty;
+          return `${head}${quoteArg(`å b${'日x'.repeat(wanted)}`.slice(0, wanted - tail.length) + tail, shell)}`;
+        };
+
+        it.each([
+          ['PowerShell', POWERSHELL],
+          ['Git Bash', GIT_BASH],
+        ])('runs the shim up to the budget in characters under %s, says so, and refuses one character more', (_label, shell) => {
+          const command = lineOf(CMD_TYPED_LINE_BYTE_BUDGET, shell);
+          const launch = cmdLaunch(command, { shell });
+          expect(launch.typedLine.length + 1).toBe(CMD_TYPED_LINE_BYTE_BUDGET);
+          expect(launch.typedLineBytes).toBeGreaterThan(CMD_TYPED_LINE_BYTE_BUDGET);
+          expect(launch).toMatchObject({ throughUnreadShim: true, refusedShimPath: null, refusedFor: null, route: 'typed', launcher: null });
+          expect(launch.typedLine).toContain('claude.cmd');
+          expect(launch.typedLine.endsWith(command.slice(quoteArg(shim, shell).length))).toBe(true);
+          expect(launchRefusal({ command, shell, platform: 'win32', typedLaunch: launch, shimGiveUpDetailOf: () => ({ gaveUp: 'node_path' }) })).toBeNull();
+
+          const longer = cmdLaunch(lineOf(CMD_TYPED_LINE_BYTE_BUDGET + 1, shell), { shell });
+          expect(longer).toMatchObject({ throughUnreadShim: false, refusedShimPath: shim, refusedFor: 'too_long' });
+        });
+
+        it('starts what the shim would have when its target can be read, as before', () => {
+          const launch = cmdLaunch(lineOf(CMD_TYPED_LINE_BYTE_BUDGET, POWERSHELL), { shell: POWERSHELL, batchShimLaunch: direct });
+          expect(launch).toMatchObject({ route: 'shim_direct', throughUnreadShim: false });
+        });
+
+        it('is still refused with something cmd would act on, and as a raw command', () => {
+          const percent = cmdLaunch(lineOf(CMD_TYPED_LINE_BYTE_BUDGET, POWERSHELL, ' 50%'), { shell: POWERSHELL });
+          expect(percent).toMatchObject({ throughUnreadShim: false, refusedShimPath: shim });
+          const raw = cmdLaunch(lineOf(CMD_TYPED_LINE_BYTE_BUDGET, POWERSHELL), { shell: POWERSHELL, rawCommand: true });
+          expect(raw).toMatchObject({ throughUnreadShim: false, refusedShimPath: shim });
+        });
+
+        it('runs the shim under cmd itself up to the same length, and refuses one character more or a raw command', () => {
+          const longest = lineOf(CMD_TYPED_LINE_BYTE_BUDGET, CMD_SHELL);
+          const launch = cmdLaunch(longest);
+          expect(launch.typedLine).toBe(`cls & ${longest}`);
+          expect(launch.typedLine.length + 1).toBe(CMD_TYPED_LINE_BYTE_BUDGET);
+          expect(launch).toMatchObject({ throughUnreadShim: true, refusedShimPath: null, route: 'typed', launcher: null });
+          expect(cmdLaunch(lineOf(CMD_TYPED_LINE_BYTE_BUDGET + 1, CMD_SHELL))).toMatchObject({ throughUnreadShim: false, refusedShimPath: shim });
+          expect(cmdLaunch(longest, { rawCommand: true })).toMatchObject({ throughUnreadShim: false, refusedShimPath: shim });
+          expect(cmdLaunch(longest, { batchShimLaunch: direct })).toMatchObject({ route: 'launcher', throughUnreadShim: false });
+        });
+
+        it('says nothing of a line under the budget, which was never at the limit', () => {
+          expect(cmdLaunch(`"${shim}" --resume abc`, { shell: POWERSHELL }).throughUnreadShim).toBe(false);
+        });
+      });
+
       it('echoes a sentence the launch report classifies as a line too long, once the shell\'s quotes are off', () => {
         const launch = cmdLaunch(`"${shim}" ${longArguments}`, { shell: POWERSHELL });
         const prelude = buildSpawnClearPrelude(POWERSHELL.toLowerCase());
@@ -842,6 +899,31 @@ describe('buildTypedLaunch', () => {
         it('starts it under Git Bash too', () => {
           const launch = cmdLaunch(`'${shim}' -c ${quoteArg(hookState, GIT_BASH)}`, { shell: GIT_BASH, batchShimLaunch: direct });
           expect(launch.typedLine).toBe(`clear; '/c/tools/npm/node.exe' 'C:\\tools\\npm\\cli.js' -c ${quoteArg(hookState, GIT_BASH)}`);
+        });
+
+        // Sentry DESKTOP-3Y on 0.75.0. Read by the real shim reader, since a stub that answers node
+        // and a script would pass whatever the reader makes of a script with no extension.
+        it.each([
+          ['a bare < under PowerShell', POWERSHELL, 'a<b'],
+          ['a percent under PowerShell', POWERSHELL, 'Reach 50% of the <task>'],
+          ['a bare < under Git Bash', GIT_BASH, 'a<b'],
+          ['a percent under Git Bash', GIT_BASH, 'Reach 50% of the <task>'],
+        ])('starts an npm shim whose node script has no extension, for %s', (_label, shell, prompt) => {
+          const directory = path.join(os.tmpdir(), 'npm');
+          const kiloShim = path.join(directory, 'kilo.cmd');
+          const script = path.join(directory, 'node_modules', '@kilocode', 'cli', 'bin', 'kilo');
+          const shimRest = ` --prompt ${quoteArg(prompt, shell)}`;
+          const launch = cmdLaunch(`${quoteArg(kiloShim, shell)}${shimRest}`, {
+            shell,
+            batchShimLaunch: (shimPath) => directLaunchOfBatchShim(shimPath, {
+              readFile: () => npmCmdShim('node_modules\\@kilocode\\cli\\bin\\kilo'),
+              fileExists: (candidate) => candidate === script,
+            }),
+          });
+          expect(launch.refusedFor).toBeNull();
+          expect(launch.route).toBe('shim_direct');
+          expect(launch.typedLine).toContain(`node ${quoteArg(script, shell, { multiline: true })}${shimRest}`);
+          expect(launch.typedLine).not.toContain('kilo.cmd');
         });
 
         it('starts it for a prompt holding a percent, which cmd would expand', () => {

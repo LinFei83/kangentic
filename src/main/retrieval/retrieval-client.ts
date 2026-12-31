@@ -42,6 +42,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { app, utilityProcess, type UtilityProcess } from 'electron';
 import { PATHS } from '../config/paths';
+import { isSqliteError, isSqliteStatementDefect } from '../db/sqlite-error';
 import { recordRelayedSyncSpan } from '../diagnostics/event-loop-lag';
 import { recordRetrievalWriteHold } from '../diagnostics/sqlite-busy-holders';
 import { MAIN_TIMER_LATE_MS, lateTimerBucket } from '../utility-process/late-timer';
@@ -63,7 +64,7 @@ import { noteAppNapProcessFailure, runStateTags } from '../analytics/run-state-t
 import { firstRunAfterUpdate } from '../analytics/usage';
 import { appMayBeDescheduled } from '../pty/host/pty-host-report';
 import { isProcessAppNapState, type AppNapCheckResult, type ProcessAppNapState } from '../platform/app-nap-activity';
-import { RETRIEVAL_APP_NAP_FAILURE_CODES } from './worker/protocol';
+import { RETRIEVAL_APP_NAP_FAILURE_CODES, UNPACKED_MISSING_BUCKETS } from './worker/protocol';
 import type {
   AppNapHeldMessage,
   FromWorkerMessage,
@@ -490,7 +491,7 @@ export class RetrievalClient extends EventEmitter<RetrievalClientEvents> {
       // Reported here, the one place every failed call passes, because its
       // callers degrade and carry on (`reportFailedCall`).
       const method = this.pending.get(record.id)?.method;
-      if (failure && method) reportFailedCall(method, failure);
+      if (failure && method) reportFailedCall(method, failure, record.ok ? undefined : record.dbFileExists);
       this.settle(record.id, failure, record.ok ? record.result : undefined);
       return;
     }
@@ -784,17 +785,17 @@ function workerFailure(reply: Extract<FromWorkerMessage, { type: 'reply'; ok: fa
  * `sqlite_vec_load` relay below did.
  *
  * Reported for the two classes that are never an expected answer: a runtime
- * defect (`TypeError`, `RangeError`, `ReferenceError`) and a SQLite failure,
- * which is the environment and groups by its code. A plain `Error` a handler
- * throws on purpose (a project that closed mid-call, a file that is gone) is not
- * reported here, since the worker's handlers do not yet say which of theirs are
+ * defect (`TypeError`, `RangeError`, `ReferenceError`) and a SQLite failure.
+ * `reportFailedCall` picks the level. A plain `Error` a handler throws on
+ * purpose (a project that closed mid-call, a file that is gone) is not reported here, since the worker's handlers do not yet say which of theirs are
  * refusals. A worker that is down rejects with `RetrievalUnavailableError`, an
  * expected class, and never comes through this path at all.
  *
  * The error is rebuilt in main from the reply (`workerFailure`), so every
  * failure carries the same frames and Sentry's stack grouping would fold them
- * into one issue. It groups by method, name and code instead, the same exception
- * the relayed worker failure below takes. `method` is a fixed `RetrievalMethod`.
+ * into one issue. It groups by method, name and code instead, with a `warning`
+ * word for a warning, the same exception the relayed worker failure below takes.
+ * `method` is a fixed `RetrievalMethod`.
  * The reply's message never leaves: the copy is path-free like every other.
  */
 const retrievalCallReporter: ChokepointReporter = createChokepointReporter('retrieval_call', {
@@ -808,21 +809,65 @@ const retrievalCallReporter: ChokepointReporter = createChokepointReporter('retr
  */
 const writeLockProbeReporter: ChokepointReporter = createChokepointReporter('retrieval_write_lock_probe');
 
-function reportFailedCall(method: RetrievalMethod, error: Error): void {
+/**
+ * The methods only the app's own passes call: indexing, the archive, storage upkeep, embedding,
+ * writing summaries and naming map regions. No person or agent waits on one, and each caller
+ * catches the failure and carries on. Only the summary pass shows anything: Settings says a call
+ * failed and when it is tried again. A method that is not here has someone waiting on it, or has
+ * not been sorted yet, and stays an error.
+ */
+const BACKGROUND_METHODS: ReadonlySet<RetrievalMethod> = new Set<RetrievalMethod>([
+  'index.session',
+  'index.sweep',
+  'index.commandTerminalConversation',
+  'index.offTaskAgentTurns',
+  'index.buildWhenQuiet',
+  'archive.session',
+  'archive.sweep',
+  'transcripts.convertLegacy',
+  'vec.migrateLayout',
+  'embed.nextBatch',
+  'embed.write',
+  'summary.fingerprint',
+  'summary.candidates',
+  'summary.save',
+  'graph.requestRegionNames',
+]);
+
+/**
+ * The level follows who was waiting. A background pass the machine stopped (a lock, a full disk,
+ * a file that would not open) is a warning in an issue of its own (Sentry DESKTOP-8K), and
+ * anything else is an error. The latch needs no word for the level: the method, the name and the
+ * code decide it, and all three are in the key. `dbFileExists` is checked, since a type does not
+ * survive the wire.
+ */
+function reportFailedCall(method: RetrievalMethod, error: Error, dbFileExists: unknown): void {
+  const code = errorCodeOf(error);
+  const stoppedInBackground = BACKGROUND_METHODS.has(method) && isSqliteError(error) && !isSqliteStatementDefect(error);
   retrievalCallReporter.report(error, {
     tags: { method },
-    fingerprint: ['retrieval-call', method, errorNameOf(error), errorCodeOf(error) ?? 'none'],
+    detailTags: typeof dbFileExists === 'boolean' ? { db_file_exists: dbFileExists ? 'yes' : 'no' } : {},
+    fingerprint: ['retrieval-call', method, errorNameOf(error), code ?? 'none', ...(stoppedInBackground ? ['warning'] : [])],
+    // report-warning: only the app's own passes call these methods, so nobody waits on one and the pass that called it carries on.
+    level: stoppedInBackground ? 'warning' : 'error',
   });
 }
 
 const reportedWorkerFailures = new Set<string>();
 
-/** A failure the worker relayed by a fixed code (`HandledErrorMessage`), reported once per code per run. */
+/**
+ * A failure the worker relayed by a fixed code (`HandledErrorMessage`), reported once per code and
+ * level per run. A sqlite-vec that came late and loaded is a warning in an issue of its own: search
+ * by meaning worked, and nobody saw the gap (Sentry DESKTOP-4Q). The level is in the latch key
+ * because a restarted worker loads again, and a load that recovered must not silence one that did not.
+ */
 function reportRetrievalWorkerFailure(message: Extract<FromWorkerMessage, { type: 'handledError' }>): void {
   // The worker's App Nap opt-out failed: every event says so, whatever main holds.
   if (RETRIEVAL_APP_NAP_FAILURE_CODES.has(message.code)) noteAppNapProcessFailure();
-  if (reportedWorkerFailures.has(message.code)) return;
-  reportedWorkerFailures.add(message.code);
+  const recovered = message.code === 'sqlite_vec_load' && message.lateLoad === 'loaded';
+  const latchKey = recovered ? `${message.code}:recovered` : message.code;
+  if (reportedWorkerFailures.has(latchKey)) return;
+  reportedWorkerFailures.add(latchKey);
   const error = new Error(`The retrieval worker reported ${message.code}`) as NodeJS.ErrnoException;
   error.name = message.errorName ?? 'Error';
   if (message.errorCode) error.code = message.errorCode;
@@ -833,10 +878,18 @@ function reportRetrievalWorkerFailure(message: Extract<FromWorkerMessage, { type
   if (message.loadCause !== undefined) tags.load_cause = isVecLoadCause(message.loadCause) ? message.loadCause : 'other';
   if (typeof message.fileExists === 'boolean') tags.vec_file_exists = message.fileExists ? 'yes' : 'no';
   if (typeof message.dirExists === 'boolean') tags.vec_dir_exists = message.dirExists ? 'yes' : 'no';
+  if (message.unpackedMissing !== undefined && UNPACKED_MISSING_BUCKETS.has(message.unpackedMissing)) tags.unpacked_missing = message.unpackedMissing;
+  if (typeof message.fileAppeared === 'boolean') tags.vec_file_appeared = message.fileAppeared ? 'yes' : 'no';
+  if (message.lateLoad !== undefined) {
+    tags.vec_late_load = message.lateLoad === 'loaded' || isVecLoadCause(message.lateLoad) ? message.lateLoad : 'other';
+  }
   // Read in main: whether an installer just ran is main's to know, not the worker's.
   if (message.code === 'sqlite_vec_load') tags.first_run_after_update = firstRunAfterUpdate();
-  // The fingerprint leaves the cause out, so DESKTOP-4Q keeps grouping its events.
-  sendHandledFailure('retrieval_worker', error, tags, {}, ['retrieval-worker', message.code, message.errorCode ?? message.errorName ?? 'none']);
+  // The fingerprint leaves the cause and the file facts out, so DESKTOP-4Q keeps grouping its events.
+  // Only the recovered load splits off, since a warning never shares an issue with an error.
+  const fingerprint = ['retrieval-worker', message.code, message.errorCode ?? message.errorName ?? 'none', ...(recovered ? ['warning'] : [])];
+  // report-warning: the extension loaded seconds later, so search by meaning works and nobody saw it missing.
+  sendHandledFailure('retrieval_worker', error, tags, {}, fingerprint, recovered ? 'warning' : 'error');
 }
 
 /** A worker log line into main's log. An error also went to the worker's

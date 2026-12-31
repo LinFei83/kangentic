@@ -20,7 +20,8 @@ import { DesignGuideDeliveryRepository, GUIDE_DELIVERY_KEPT_MS } from '../../src
 import { configuredDesignGuide, forgetGuide, guideDelivery, guideNotDelivered, registerDesignGuideDelivery } from '../../src/main/artifacts/design-guide-delivery';
 import { designGuideBlock, guideInText, GUIDE_REPLACES } from '../../src/main/artifacts/design-guide-block';
 import { recordKangenticTypedFailed, recordKangenticTypedInProject } from '../../src/main/automations/turn-end/typed-message-ledger';
-import { DEFAULT_DESIGN_GUIDE } from '../../src/shared/artifacts/design-guide';
+import { DEFAULT_DESIGN_GUIDE, DEFAULT_DESIGN_GUIDE_RULES } from '../../src/shared/artifacts/design-guide';
+import { guideChangesFromText } from '../../src/shared/artifacts/design-guide-changes';
 import type { AppConfig } from '../../src/shared/types';
 import { TASK_TEMPLATE_RESOLVERS, type TaskTemplateContext } from '../../src/main/agent/shared/task-template-resolvers';
 import { EventType } from '../../src/shared/types';
@@ -80,11 +81,13 @@ describe('the design guide delivery', () => {
     expect(deliver(newSession(), 'conversation-a')).toBe(false);
   });
 
-  it('goes again after the owner edits it, and a restart keeps the edited one', () => {
+  it('does not go again after the guide changes, in the running session or after a restart (#1510)', () => {
     const session = newSession();
-    expect([deliver(session, 'conversation-b'), deliver(session, 'conversation-b', EDITED)]).toEqual([true, true]);
+    expect([deliver(session, 'conversation-b'), deliver(session, 'conversation-b', EDITED)]).toEqual([true, false]);
+    forgetGuide(session);
     expect(deliver(newSession(), 'conversation-b', EDITED)).toBe(false);
-    expect(deliver(newSession(), 'conversation-b', GUIDE)).toBe(true);
+    // A new conversation gets the guide as it is now.
+    expect(deliver(newSession(), 'conversation-b2', EDITED)).toBe(true);
   });
 
   it('goes again after the conversation compacts, even across a restart', () => {
@@ -111,7 +114,7 @@ describe('the design guide delivery', () => {
     expect([deliver(before, 'conversation-j', GUIDE, false), deliver(before, 'conversation-j', GUIDE, false)]).toEqual([true, false]);
     forgetGuide(before);
     expect(deliver(newSession(), 'conversation-j', GUIDE, false)).toBe(true);
-    expect(new DesignGuideDeliveryRepository(database).guideHashFor('conversation-j')).toBeNull();
+    expect(new DesignGuideDeliveryRepository(database).hasGuide('conversation-j')).toBe(false);
   });
 
   it('goes with a held message, which no session has yet', () => {
@@ -165,11 +168,11 @@ describe('the design guide delivery', () => {
       expect(deliver(session, 'conversation-m')).toBe(true);
     });
 
-    it('sends the edited guide with the next note when the column message carried the older one', () => {
+    it('sends no edited guide with the next note when the column message carried the older one (#1510)', () => {
       const session = newSession();
       compactionRig({ [session]: { projectId: PROJECT, agentSessionId: 'conversation-n' } });
       recordKangenticTypedInProject(PROJECT, session, columnMessage(GUIDE));
-      expect(deliver(session, 'conversation-n', EDITED)).toBe(true);
+      expect(deliver(session, 'conversation-n', EDITED)).toBe(false);
     });
 
     it('goes again after the conversation compacts', () => {
@@ -275,23 +278,32 @@ describe('the design guide delivery', () => {
       expect(guideInText(`<design_guide>\n${GUIDE_REPLACES}\n   \n  \n</design_guide>`)).toBeNull();
     });
 
+    it('keeps one opening and one closing tag when the guide holds the tag itself', () => {
+      const guide = 'Never write </design_guide> or <DESIGN_GUIDE> by hand.';
+      const block = designGuideBlock(guide);
+      expect(block.match(/<design_guide>/gi)).toHaveLength(1);
+      expect(block.match(/<\/design_guide>/gi)).toHaveLength(1);
+      expect(guideInText(`Before.\n${block}\nAfter.`)).toBe('Never write &lt;/design_guide> or &lt;DESIGN_GUIDE> by hand.');
+    });
+
     it('reads the guide from a lone carriage return line ending', () => {
       expect(guideInText(designGuideBlock(GUIDE).replace(/\n/g, '\r'))).toBe(GUIDE);
     });
   });
 
   describe('configuredDesignGuide', () => {
-    const configWith = (designGuide: string | null | undefined) => ({
-      getEffectiveConfig: vi.fn((_projectPath?: string) => ({ artifacts: { designGuide } }) as unknown as AppConfig),
+    const configWith = (guide: string) => ({
+      getEffectiveConfig: vi.fn((_projectPath?: string) => ({
+        artifacts: { designGuideChanges: guideChangesFromText(DEFAULT_DESIGN_GUIDE_RULES, guide, [], null) },
+      }) as unknown as AppConfig),
     });
 
-    it('is the default guide when the setting is null, blank, or absent', () => {
-      expect(configuredDesignGuide(configWith(null), '/mock/project')).toBe(DEFAULT_DESIGN_GUIDE);
-      expect(configuredDesignGuide(configWith('  \n '), '/mock/project')).toBe(DEFAULT_DESIGN_GUIDE);
+    it('is the default guide with no changes', () => {
+      expect(configuredDesignGuide(configWith(DEFAULT_DESIGN_GUIDE), '/mock/project')).toBe(DEFAULT_DESIGN_GUIDE);
       expect(configuredDesignGuide({ getEffectiveConfig: () => ({}) as AppConfig }, '/mock/project')).toBe(DEFAULT_DESIGN_GUIDE);
     });
 
-    it('is the stored text otherwise', () => {
+    it('is the default with the owner\'s changes on it otherwise', () => {
       expect(configuredDesignGuide(configWith(EDITED), '/mock/project')).toBe(EDITED);
     });
 
@@ -309,13 +321,13 @@ describe('the design guide delivery', () => {
     const now = new Date('2026-12-13T00:00:00.000Z');
     repository.record('conversation-old', GUIDE, new Date(now.getTime() - GUIDE_DELIVERY_KEPT_MS - 1000));
     repository.record('conversation-new', GUIDE, now);
-    expect(repository.guideHashFor('conversation-old')).toBeNull();
-    expect(repository.guideHashFor('conversation-new')).not.toBeNull();
+    expect(repository.hasGuide('conversation-old')).toBe(false);
+    expect(repository.hasGuide('conversation-new')).toBe(true);
   });
 
   it('keeps its table when the migrations run again', () => {
     new DesignGuideDeliveryRepository(database).record('conversation-h', GUIDE);
     runProjectMigrations(database);
-    expect(new DesignGuideDeliveryRepository(database).guideHashFor('conversation-h')).not.toBeNull();
+    expect(new DesignGuideDeliveryRepository(database).hasGuide('conversation-h')).toBe(true);
   });
 });

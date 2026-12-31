@@ -84,7 +84,9 @@ reveals what that one cannot avoid.
     automation - but it is not what makes a keystroke land. Do **not** hoist that call into
     `attachDebugger`: the dev inspection bridge attaches through the same function against
     Kangentic's OWN window (`src/devtools/install.ts`), where a permanently-focused page changes
-    `document.hasFocus()` under the app itself.
+    `document.hasFocus()` under the app itself. `withGuest` skips it for an `observe` call on a page
+    the person has (`isPersonsPage`), which attaches and detaches each time: the page got a `focus`
+    and a `blur` nobody made on every poll (decision 58).
 
   The consequence: `kangentic_browser_type` and `_keypress` WITHOUT a selector work only while the
   pane already holds focus, and are REFUSED otherwise (next bullet). The selector forms work
@@ -407,7 +409,10 @@ reveals what that one cannot avoid.
   owner's decision, not a stamp.
 - **A Command Terminal panel stays hidden the same way.** `CommandTerminalBrowserHost` already keeps
   a hidden panel's pane mounted at `opacity: 0`, so `useCommandTerminalBrowserBridge` only sets the
-  open flag (or, for an `own-work` call, the hold), and the user opening the panel shows it.
+  open flag (or, for an `own-work` call, the hold), and the user opening the panel shows it. The
+  board's parked window reaper leaves that hold alone ([[retained-pane-never-remounts]]). The
+  reaper used to release that hold as soon as it was set, so the own-work call timed out with
+  nothing mounted.
 - **`resolveFocusedWindowTerminal` stays ONE resolver,** shared between dictation and arrival focus;
   the two differ in POLICY. Dictation is a later user action and must resolve a target; arrival focus
   must abstain.
@@ -477,8 +482,8 @@ reveals what that one cannot avoid.
   the old reader accepted, now fails the scan by name.
 - **Test (chokepoint, load-bearing):** `tests/unit/browser-pane-driver.test.ts` pins that `withGuest`
   arms `ensureFocusEmulation` (on both the attaching and already-attached paths, and never when the
-  gate refuses) and brackets `fn` with the begin/end signal at every tier that takes the pane,
-  including the throwing path. It pins the converse too: an observe call raises no signal, marks and
+  gate refuses or an observe call reads a page the person has) and brackets `fn` with the begin/end
+  signal at every tier that takes the pane, including the throwing path. It pins the converse too: an observe call raises no signal, marks and
   arms nothing, and `isAgentDriving` is false inside its body, and a page action inside an observe
   body is refused while the same action inside an interact body runs. Verified red-green: forcing
   the gate on fails the observe cases. It also pins that the driver never calls `focus()` on the

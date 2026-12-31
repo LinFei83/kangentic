@@ -5,13 +5,8 @@ import { applyStructuralSharing, applySwimlaneStructuralSharing, keepIfSameJson,
 import { applyTaskListPayload } from './lane-pins';
 import { ARCHIVED_PREVIEW_LIMIT } from './archived-tasks-slice';
 import { ensureIcons } from '../../utils/icon-registry';
-import { useProjectStore } from '../project-store';
+import { currentProjectId } from './current-project-id';
 import { reportRendererFailure } from '../../utils/renderer-failure';
-
-/** The open project's id, read when a load starts and again before it publishes. */
-function currentProjectId(): string | null {
-  return useProjectStore.getState().currentProject?.id ?? null;
-}
 
 export interface BoardHydrationSlice {
   loading: boolean;
@@ -85,6 +80,8 @@ export const createBoardHydrationSlice: StateCreator<BoardStore, [], [], BoardHy
           : keepIfUnchanged(state.archivedTasks, applyStructuralSharing(state.archivedTasks, archivedPreview.tasks)),
         archivedFullyLoaded: keepFull,
         archivedTotalCount: archivedPreview.totalCount,
+        // Paired with archivedTasks. The full archive leaves no Done card out.
+        olderLabelCounts: keepIfSameJson(state.olderLabelCounts, keepFull ? [] : archivedPreview.olderLabelCounts),
         loading: false,
         hydrated: true,
       }));

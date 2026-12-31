@@ -87,9 +87,10 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   caller's project by default. The pane's registered `projectId` is backfilled in
   `BROWSER_PANE_REGISTER` from the session registry, since the renderer's value is ambient
   `currentProject` and a pop-out window's separate store holds it stale across a project switch.
-- **A surface's owner is a task or a Command Terminal, and every caller with a session resolves
-  only its own.** A Command Terminal's owner key is `command-terminal::<projectId>::<slot>`
-  (`src/shared/browser/browser-owner.ts`). It rides every field the pipeline already keys by task id: the
+- **A surface's owner is a task, a Command Terminal or a task's Design agent, and every caller
+  with a session resolves only its own.** A Command Terminal's owner key is
+  `command-terminal::<projectId>::<slot>` and a Design agent's is `design-agent::<taskId>`
+  (`src/shared/browser/browser-owner.ts`). A Command Terminal's rides every field the pipeline already keys by task id: the
   registry entry, the lanes, the URL sidecar, the open and close pushes, the Browser pop-out key,
   and the renderer's sets. A Command Terminal's MCP URL names its session (`transient-sessions.ts`),
   and `resolveMcpCaller` (`mcp-http/caller-task.ts`) resolves it to its slot. It never hands out the
@@ -99,6 +100,45 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   names no session at all. `pop_out` from a Command Terminal whose panel is already in its own
   window is refused with `pop-out-unavailable`, because that window cannot see a Browser window
   beside it and the page would show twice.
+- **A Design agent's browser is a hidden page of its own, and it never crosses with the task's.**
+  A Designer used to resolve to the task, so it opened, navigated and locked the pane the user was
+  looking at, and its captures were capped by that pane's size (#1517, decision 56). Its page is
+  an offscreen lane under its own key, open only while a turn uses it. Four things keep it apart,
+  and a change that drops one puts the bug back:
+  - **Reach.** `callerMayReachSurface` (`src/main/browser/surface-reach.ts`) is the one rule: a
+    Designer's page answers only its Designer, and a Designer reaches only its own page.
+    `resolveTarget` refuses across that line with `foreign-surface` for an explicit `sessionId` or
+    `taskId`, and the no-session single-pane rule ignores Designer pages. `list_panes` and the
+    server instructions hide a Designer's page from every other caller (`surfaceIsListedFor`), and
+    a Designer sees the project's panes with `driveable: false` on all but its own. `close_pane`
+    with `all` follows the same rule in both directions. A new reader of the registry that names
+    surfaces to an agent asks one of those two functions, never the key's prefix.
+  - **Opening.** `open_pane` from a Designer key goes to `openDesignSurface` before anything else
+    in `openPaneWithReasonStored`. It never reaches `taskExists`, `browserUrlStore`, the open push,
+    `markAgentControl` or the task's pane, and `for-user` shows nothing. With no `url` it opens the
+    page its last turn ended on, else the task's ready served build, else the project default. A
+    kit or Original capture that opens the page (`forCapture`) takes the served build ahead of an
+    address on another site, and opens nothing while that build is still starting
+    (`served-build-starting`). `pop_out` answers `pop-out-unavailable`.
+  - **Lifetime.** `design-browser.ts` closes the page: at the turn's end and the Designer's end
+    (`registerDesignBrowserEnds`, read from `'activity'` going idle, since an interrupted turn
+    fires no turn-ended event), when the task leaves its column, in `closeTaskWindows`, and before
+    a parked Stop script. A turn or Designer end, and the Stop script, keep the address for the
+    next turn (`closeDesignBrowser`); a column move and `closeTaskWindows` drop it
+    (`forgetDesignBrowser`). A served build that stops closes the page and drops the address only
+    when they are on that server (`closeDesignBrowserOnServer`): a serve command that fails
+    seconds into a turn must not close a page the Designer has open on another site. All three are
+    synchronous and never throw. A page that closes itself drops its address too, through
+    `setLaneClosedItselfListener`, wired in `ipc/handlers/browser.ts`. An end that lands while
+    `openLane` is still seeding the jar cancels that open (`openingLanes`), and a cancelled open
+    keeps the address. There is no control that closes it, by the owner's decision: the
+    Artifacts badge is the sign that the Designer works, and with the view open the canvas's edge and
+    the mark in its bar are.
+  - **Indicators and passkeys.** `offscreenSurfaces()` leaves Designer keys out of the offscreen push
+    and `crashedSurfaces()` out of the crashed one, so the card globe and the Browser button mean
+    the task's own browser. The page uses the task's cookie jar ([[cookie-jar-sharing]]), so
+    `markAgentControl` skips a Designer key: no person ever presses that page, so nothing would end
+    the mark. The lane itself is still armed directly, at its first load and at each drive.
 - **A surface handle names one tab for its lifetime, and a task-bound caller resolves only its own
   task's surfaces.** The registry (`browser-pane-registry.ts`) keys an entry by a handle bound to the
   guest webContents (`pane_<8hex>` minted by main, `lane_<8hex>` by the lane manager), never by the
@@ -115,12 +155,15 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   owner key exactly as a task's agent does. The renderer unregisters by the guest id it registered
   (`BROWSER_PANE_UNREGISTER` takes a `webContentsId`), which is what makes an out-of-order unmount
   structurally unable to clobber a newer registration.
-- **A task has exactly ONE browser surface, and no tool argument can create a second.** It is the
+- **A task has exactly ONE browser surface, and no tool argument can create a second.** Its Design
+  agent's hidden page (above) is that agent's surface, not a second one of the task's: no caller
+  chooses it, and the task's agent can neither see nor drive it. The task's surface is the
   `<webview>` pane, shown or parked, or - when no pane can mount, which is only ever a backgrounded
   project - the OFFSCREEN form of the same surface. A live offscreen surface stays one until a detail
   is open to reclaim it into: reclaiming into a parked window would reload the page for nothing. A
-  Command Terminal's has no detail to wait for, so its `open_pane` always reclaims. `openLane` refuses a second for a task
-  (`surface-exists`), so the invariant is structural rather than a convention the callers keep.
+  Command Terminal's has no detail to wait for, so its `open_pane` always reclaims.
+  `openLane` refuses a second for a task (`surface-exists`, or `surface-opening` while the first is
+  still seeding its jar), so the invariant is structural rather than a convention the callers keep.
 
   `open_pane` had an `isolated: true` argument until 2026-09-21 and it came out. An offscreen
   surface sets no entry in `browserGuestTasks` (written only in `BrowserPane.tsx` on the guest's
@@ -131,12 +174,20 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
 
   Three things keep the remaining fallback honest, and a change that drops any of them puts the bug
   back: main pushes the offscreen set to the renderer (`BROWSER_OFFSCREEN_SURFACES`, the whole set
-  per change) and the card globe and Browser pill read it alongside `browserGuestTasks`; the task
+  per change, each with whether an agent is driving it) and the card globe and Browser pill read it
+  alongside `browserGuestTasks`; the task
   menu's Close destroys it (`BROWSER_OFFSCREEN_CLOSE`, since the ordinary close path retires a guest
   id and clears a pane flag and an offscreen surface has neither); and a pane registering for the
   task reclaims it. The reclaim's URL comes from the LIVE guest, never `browserUrlStore` - that
   sidecar is written by the pane on its own `did-navigate`, and main's guest-side bridge is gated on
   `getType() === 'webview'`, so nothing writes it for an offscreen surface.
+- **A page nobody can see closes after 30 idle minutes, and "used" is decided in one place.**
+  `idle-browser-sweep.ts` closes a hidden, parked or offscreen page once its registry entry's
+  `lastUsedAt` is that old and no drive is running or queued (decision 57). `withGuest` marks every
+  drive with `browserPaneRegistry.touch`, so a tool that drove a guest any other way would have its
+  page closed under it. The close reason is `idle-closed`, which stays out of `HANDOFF_REASONS`, or the
+  page would come straight back offscreen. An offscreen page's live address is saved before it is
+  destroyed, and a Design agent's page closes only through `closeDesignBrowser`.
 - **A capture works with Kangentic out of sight, and a capture that cannot must fail fast, never
   hang.** Chromium stops compositing a window that is minimized, hidden or fully occluded, and
   `Page.captureScreenshot` then never resolves. Two layers:
@@ -171,12 +222,21 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
      captured on Electron 45.6.1 in a minimized app. Also counted is a timeout inside which the pty
      host's watchdog says the OS did not run it, read once the host runs again, since it writes that
      line only then. A focused app still reports (decision 44, macOS).
+     A timeout of a page still loading is counted last (`page_loading`), so the shapes above keep
+     naming the machine. It still reports when the hold armed and the host side never answered,
+     which no page can cause. Never key it on the guest side, which reads `none` or `settled` for a
+     loading page depending on the window (decision 44).
      A capture in flight when the page commits a new document (a reload, a cross-site load, a
      redirect) never answers, on a lane or a pane, and no hold cures it: the page paints on. So
      `captureScreenshot` sends the capture again at each `did-navigate`, up to
      `MAX_CAPTURE_RESTARTS`, inside the one bound, and a timeout says whether a commit happened
      (`document_commits`). A same-document `pushState` does not hang and does not restart. Keep the
      listener whatever the hold does (decision 44, Windows lanes).
+     The reads BEFORE a capture need their own limit, since a page busy in its own code answers none
+     of them and the capture's bound never starts. Each goes through `answeredBefore`
+     (`cdp/page-read.ts`), and a miss is `page-not-answering`, never reported. Limit each read where
+     it is made, not the whole function from outside: `readSettledPageState` holds the guest drawing,
+     and abandoning it leaves that hold running until the page answers.
      The hold cannot help a subtree that is not drawn, so nothing that hides a pane uses
      `visibility: hidden`: the Backlog view hides the board's overlay with `opacity-0` and `inert`.
   No drive is refused for a minimized host: `withGuest` used to, at every tier, and that stopped
@@ -263,8 +323,10 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   enables are fire-and-forget, so the FIRST drive on a guest used to run while `Page.enable` was
   still in flight - and a click that opened a `confirm()` in that window raced ahead of the
   interceptor. `withGuest` therefore awaits `waitForDialogInterception` before running any tool
-  body. Every later call finds it already settled. Do not move the enable back to fire-and-forget,
-  and do not add a drive path that skips the await.
+  body. Every later call on that attachment finds it already settled. A page busy in its own code
+  answers late, so the wait ends at the call's own bound with `page-not-answering` and the body never
+  runs. Do not move the enable back to fire-and-forget, and do not add a drive path that skips the
+  await.
 
   **Electron draws its OWN dialog too, so the guest is created with `disableDialogs: true`.**
   Measured on Electron 41, and it is not what the CDP docs imply: enabling `Page` and answering
@@ -290,10 +352,36 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   `web-contents-created`. An observe call arms nothing (decision 50): it leaves the pane to the
   user, so the OS passkey dialog can open for the user while an agent only watches, which is
   right. It comes off at the person's first trusted mouse press or key on the guest outside a
-  drive, never on a timer, and the disable goes out in the same tick as the press, ahead of the
-  click that asks for a passkey. `ensureVirtualAuthenticator` is never called from `attachDebugger`, for the same reason as focus emulation: the dev bridge
-  attaches through it against Kangentic's own window. Measured, and the rejected alternatives, in
-  decision 47 of `docs/architecture/embedded-browser/decision-log.md`.
+  drive, never on a timer, and in the same tick as the press, ahead of the click that asks for a
+  passkey. `ensureVirtualAuthenticator` is never called from `attachDebugger`, for the same reason
+  as focus emulation: the dev bridge attaches through it against Kangentic's own window. Measured,
+  and the rejected alternatives, in decision 47 of
+  `docs/architecture/embedded-browser/decision-log.md`.
+- **A page only a person uses has no debugger attached** (decision 58). The mark that arms a new
+  guest is keyed by the surface's OWNER (project and task id, or a Command Terminal's owner key),
+  never by its cookie jar, which a project's Command Terminals share. `BrowserPane` names the owner on
+  its `<webview>` (`src/shared/browser/browser-guest-owner.ts`), and `index.ts` binds it to the guest
+  before it asks whether to arm. `BROWSER_PANE_REGISTER` binds it again under the registry's project,
+  which is the one a drive marks. The person's press detaches the debugger, and so does the end of the
+  last queued call on a page the person has, so an observe call leaves nothing behind
+  (`letGoOfPersonsPage`). Five things hold it:
+  - A pane is handed to a lane only while an agent controls it. A new path that opens a lane or marks
+    an owner for a page no agent used puts the bug back.
+  - The press is read from `before-mouse-event`. `input-event` never reports one inside a cross-origin
+    iframe, where a CAPTCHA's checkbox and many sign-in forms are.
+  - `withGuest` attaches and arms the guest only once it holds the drive lock and has raised the
+    agent-input signal (`prepareGuest`). The call ahead of it may detach at its end, and a press
+    after the signal is ignored. A prepare ahead of either loses the mark or the debugger.
+  - Every way a surface ends drops the mark (`forgetAgentControl`), or the next pane the person opens
+    there is armed at construction. So does an open that produced no page: a lane that failed to
+    load, or a pane that never mounted. A lane reclaimed into a pane is the exception: the agent has
+    it, so a failed reclaim keeps the mark too.
+  - What a detach resets is told to the agent on its next call (`pageControlNote`), once. A caller of
+    `withGuest` that builds its own answer, an error included, passes the note on (`noteOf`,
+    `src/main/browser/driver-note.ts`). New state kept on the CDP session joins that sentence.
+  A pane under an emulated viewport stays attached until Reset, which then detaches. Never "simplify"
+  that away: the page would lay out again between the person's press and release. A press during a
+  running call, a `wait` of up to 45 s included, detaches only when that call ends.
 - **A passkey AUTOFILL request never reaches the browser, on any surface, a person's included.**
   The load-time request is `mediation: 'conditional'`. Chrome keeps it silent, and Electron hands
   it to Windows, which drew "Choose a passkey" on every sign-in page a person opened. The guest
@@ -306,6 +394,12 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   nothing to the page: no `exposeInMainWorld`, no `ipcRenderer`. Its main-world function is sent
   as source text, so it imports nothing. Never set a renderer preload on a guest instead;
   `will-attach-webview` keeps stripping one. Decision 51.
+- **A page can close at any wait inside `withGuest`, and that is `surface-gone`, never a report.**
+  The guest is asked `isDestroyed()` again after each wait, on lock entry, and first in the catch,
+  through the one `goneAnswer` helper. A new `await` before the body gets the same check after it.
+  Every method of a destroyed guest throws a `TypeError`, so without it a closed tab reads as our
+  defect (Sentry DESKTOP-8J). `browser-pane-driver.test.ts` pins each wait, and that a `TypeError`
+  from an open page still reports.
 - **Detach is synchronous on shutdown.** `browserPaneRegistry.detachAll()` runs in the synchronous
   `before-quit` path (see [[synchronous-shutdown]]); never make it async.
 
@@ -321,23 +415,36 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   may not be loaded when it is written. Run in CI via `npm run test:unit`.
 - **Test (one surface per task):** `tests/unit/browser-lane-manager.test.ts` pins that `openLane`
   refuses a second surface for a task and names the one that exists, that a pane's return reclaims
-  it, and that every change announces the offscreen set.
-  `tests/unit/browser-pane-opener.test.ts` pins the routing either side of it: a new offscreen
-  surface never starts while the project is open, an existing one is returned rather than duplicated,
-  stays put with no open detail, gives way to a pane with one, and the reclaim resolves the LIVE
-  guest's URL over the saved sidecar (red-green: deleting that preference fails the case).
+  it, and that every change announces the offscreen set, a drive's two edges included.
+  `tests/unit/browser-pane-opener.test.ts` pins the routing either side of it: a task's own
+  agent never starts an offscreen surface while the project is open, an existing one is returned
+  rather than duplicated, stays put with no open detail, gives way to a pane with one, and the
+  reclaim resolves the LIVE guest's URL over the saved sidecar (red-green: deleting that preference fails the case).
   `tests/unit/mcp-server-instructions-browser.test.ts` fails if `isolated: true` reappears in the
   server instructions, where it would send an agent to a zod schema error instead of a browser.
+- **Test (idle pages):** `tests/unit/idle-browser-sweep.test.ts` pins which pages the sweep closes and
+  which it leaves. `browser-pane-opener.test.ts` ("closeIdleBrowser") pins that the address is kept
+  and that a Designer's never reaches the saved URLs, and ("openPaneForCallerTask") that a url-less
+  open reads it back in a backgrounded project. `browser-lane-handoff.test.ts` pins that no lane
+  replaces the page, and `idle-browser-wiring.test.ts` that the app starts the sweep.
 - **Test (passkeys):** `tests/unit/browser-passkey-guard.test.ts` drives the real `cdp.ts` and pins
   that `attachDebugger` sends no `WebAuthn.*`, the install's exact commands once per session, the
   re-arm after a detach, and that a press outside a drive disarms while one during a drive does not.
+  It also pins decision 58: a press detaches in the same tick, waits for a call still running and for
+  a viewport override, never touches a lane or Kangentic's own window, and one Command Terminal's
+  agent never arms another's pane. `browser-lane-handoff.test.ts` pins that a pane no agent controls
+  is not handed off, and `browser-pane-driver.test.ts` ("a page the person has") that an observe call
+  ends detached, a queued call attaches again, and the agent is told once per detach.
   `browser-lane-manager.test.ts` pins that a lane's load waits for the arm (red-green: arming after
   the load fails it), and `browser-pane-driver.test.ts` that `withGuest` installs before the body
   and never when the gate refuses. The marks that arm a new guest at construction are pinned where
   they are set: `browser-pane-opener.test.ts` (before the open push), `browser-pane-detach.test.ts`
   (before a pop-out opens and before a dock closes), and `task-windows.test.ts` (dropped when a
   task's work ends). `passkey-guard-wiring.test.ts` reads `src/main/index.ts` and pins the arm in
-  the webview branch of `web-contents-created` and the release in the mouse and key handlers.
+  the webview branch of `web-contents-created`, after the owner is bound, and the release in the
+  `before-mouse-event` and key handlers.
+  `tests/e2e/browser-agent-key-focus.spec.ts` reads the debugger on a live guest: off on a page only
+  a person opened, on after an agent's click, off at the person's press.
   Whether Chromium honours the arm is Windows-only: re-run `node scripts/probe-passkey-dialog.js`
   on an Electron upgrade.
 - **Test (passkey autofill):** `tests/unit/passkey-conditional-shim.test.ts` runs the shim rebuilt
@@ -352,6 +459,25 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
 - **Test (Command Terminal caller):** `tests/unit/mcp-caller-command-terminal.test.ts` pins that a
   Command Terminal session resolves to its slot and never to its synthetic task id, and that its
   bare drive call never reaches a task's pane.
+- **Test (Design agent's page):** `mcp-caller-command-terminal.test.ts` and
+  `mcp-http-server-browser-scope.test.ts` pin that a Designer's calls carry its own key while its
+  caller task stays the designed one. `browser-pane-registry.test.ts` pins both refusals and the
+  no-session rule, and `mcp-browser-tools-project-scope.test.ts` and
+  `mcp-server-instructions-browser.test.ts` the listing in each direction.
+  `browser-pane-opener.test.ts` pins that a Designer's open sends no push, writes no saved URL and
+  sets no mark with the task's pane live, the order its address comes from, and `all` in both
+  directions. `design-browser.test.ts` pins what a close keeps and a forget drops, and that
+  neither throws. `design-agent.test.ts` pins the turn end (idle only, never a permission prompt)
+  and the Designer's end; `task-move-clear-archived.test.ts`, `design-serve.test.ts`,
+  `task-windows.test.ts` and `stop-script-parked.test.ts` the other ends.
+  `browser-lane-manager.test.ts` pins that the two lanes coexist, that the push leaves the key
+  out, that an end during the seed or the first load builds or leaves no window, and that a page
+  closing itself is announced once,
+  `browser-crashed-surfaces-push.test.ts` that a crash of the page is never pushed,
+  `browser-passkey-guard.test.ts` that no mark is set, `pane-original.test.ts` that a capture
+  opens the page for a Designer and never for a task's agent, and
+  `tests/ui/browser-offscreen-surface.spec.ts` that the globe and the Browser button stay dark for
+  the key.
 - **Test (detached window):** `tests/unit/browser-pane-detach.test.ts` pins that every failure
   after the window opens closes it, before waiting for the pane to come back, and names the surface
   left (red-green: returning the failure as is fails every case in its "cannot finish" block).
@@ -363,7 +489,10 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   host hidden outright, and stops stacking calls that do not settle. It also pins that a document
   commit mid-capture sends the capture again and answers with it, that a replaced attempt's failure
   does not end the capture, that a page committing past the cap ends at the bound with no listener
-  or timer left (`over_cap`), and that a lane's timeout makes no claim about a window. Verified
+  or timer left (`over_cap`), and that a lane's timeout makes no claim about a window.
+  `devtools-screenshot-budget.test.ts` pins that a viewport and an element capture each end at the
+  read limit whichever read never answers, with no capture sent and no timer left, and that the
+  zoom wait's hold ends with it. Verified
   red-green: against the shipped capture the restart case hangs to the test's own timeout. No
   unit tier has a composited guest, so whether Chromium still draws is the probe's to answer:
   re-run it on an Electron upgrade.
@@ -372,14 +501,18 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   returned (`host_hold`, `guest_hold`), the time since the last wake, the display server
   (`display_server`, from `--ozone-platform`, never an env value), and the latest CPU speed limit
   (`cpu_speed_limit`, bucketed, `unknown` with none recorded), and whether a document committed
-  while it waited (`document_commits`). It also pins that a visible host or a lane under a limit
+  while it waited (`document_commits`), whether the page was still loading (`page_loading`) and
+  whether it answered the capture's newest question (`page_answered`, asked after each attempt and
+  again halfway, since the reads before a capture mean the page has just answered when it starts).
+  It also pins that a visible host or a lane under a limit
   below half is counted once per surface per run and not reported, that a minimized host and one
   whose window cannot be read still report under the same limit, that an armed timeout in a
   background app with App Nap activity held counts as `not_scheduled` whichever hold sides settled
   while the same timeout in a focused app reports, that a lane timeout there counts the same way
   and reports in a focused app or with no activity held, and that a host hidden outright in the
   background counts when a pty host gap line lands after the timeout and reports with `host_gap`
-  when none does.
+  when none does. A page still loading counts as `page_loading` with the guest side either way, and
+  reports once it had finished loading, with the host side `none`, or behind a hidden host.
   `tests/e2e/browser-parked-capture.spec.ts` opens a pane through `open_pane` as the task's own
   agent, so its window is born parked, asserts `list_panes` reads `parked`, and captures it, then
   captures again once the user's click un-parks it. On CI that is the X11 measurement under xvfb,
@@ -406,7 +539,7 @@ the two surfaces forking the CDP driver (so click/type/screenshot semantics drif
   stay out of the latch key. The required `surface` field makes a new call site
   decide at typecheck.
 - **Test (visible in the UI):** `tests/ui/browser-offscreen-surface.spec.ts` drives the real board
-  and task detail: the card globe and the pill's alive dot light for an offscreen surface and go
+  and task detail: the card globe and the Browser button's badge light for an offscreen surface and go
   dark when it closes, only the holding task lights, the set is read on mount as well as pushed,
   and the task menu's Close reaches it with this task's project. Each case carries its converse,
   because both indicators render on a boolean OR and a one-sided test passes against a component

@@ -7,7 +7,7 @@ import { gitBinaryOnPath } from './git-detector';
 import { UserConfigurationError } from '../../shared/error-reporting/user-configuration-error';
 import { isKangenticWorktree } from './kangentic-worktree-path';
 import { remoteGitRunnerFor, type RemoteGitRunner } from './remote-git';
-import { unquoteGitPath } from './git-quoted-path';
+import { unquoteGitStatPath } from './git-quoted-path';
 
 /**
  * `gitAt(directory)`: the git client for the task lifecycle's git calls, with
@@ -94,6 +94,7 @@ export interface GitClient {
 /** What `execFileAsync` rejects with: promisify's Error, or the host's copy of it. */
 type ExecFailure = Error & {
   code?: number | string | null;
+  killed?: boolean;
   signal?: string | null;
   stdout?: string;
   stderr?: string;
@@ -147,8 +148,20 @@ export async function runGitCommand(directory: string, args: readonly string[]):
     // Killed by a signal: no exit code, which simple-git never counted as a failure.
     if (failure.code == null && typeof failure.signal === 'string') return stdout;
     if (failure.code === 'ENOENT') throw await gitSpawnFailure(failure, directory);
+    if (couldNotStart(failure)) throw Object.assign(failure, { gitCouldNotStart: true });
     throw error;
   }
+}
+
+/**
+ * Whether the OS refused to start git for a reason other than ENOENT, such as EACCES or EPERM.
+ * `gitCouldNotStart` marks it for `gitFailureText`, which shows it. No report reads the mark.
+ */
+function couldNotStart(failure: ExecFailure): boolean {
+  return typeof failure.code === 'string'
+    && failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+    && failure.killed !== true
+    && typeof failure.signal !== 'string';
 }
 
 /**
@@ -267,7 +280,7 @@ export function parseDiffStatSummary(output: string): GitDiffSummary {
     if (textMatch) {
       const alterations = textMatch[3] ?? '';
       summary.files.push({
-        file: unquoteGitPath(textMatch[1].trim()),
+        file: unquoteGitStatPath(textMatch[1].trim()),
         changes: asNumber(textMatch[2]),
         insertions: alterations.replace(/[^+]/g, '').length,
         deletions: alterations.replace(/[^-]/g, '').length,
@@ -278,7 +291,7 @@ export function parseDiffStatSummary(output: string): GitDiffSummary {
     const binaryMatch = STAT_BINARY_LINE.exec(line);
     if (binaryMatch) {
       summary.files.push({
-        file: unquoteGitPath(binaryMatch[1].trim()),
+        file: unquoteGitStatPath(binaryMatch[1].trim()),
         before: asNumber(binaryMatch[2]),
         after: asNumber(binaryMatch[3]),
         binary: true,

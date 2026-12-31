@@ -45,7 +45,6 @@ import { TerminalSubmit } from '../pty/terminal-submit';
 import { recordKangenticTyped, recordKangenticTypedFailed } from '../automations/turn-end/typed-message-ledger';
 import {
   registerProjectHandlers,
-  cleanupProject as cleanupProjectImpl,
   deleteProjectFromIndex as deleteProjectFromIndexImpl,
   pruneStaleWorktreeProjects as pruneStaleWorktreeProjectsImpl,
   openProjectByPath as openProjectByPathImpl,
@@ -237,8 +236,9 @@ export function registerAllIpc(mainWindow: BrowserWindow, mcpServerHandle: McpHt
       // An entry with a download address instead of a file is fetched into configDir on first use.
       const found = readHostAssets(directory, app.getVersion(), { cacheDirectory: path.join(PATHS.configDir, 'host-assets') });
       if (found.problem) console.warn(`[remote] ${found.problem}`);
-      return found.assets;
+      return found;
     },
+    programMayArrive: app.isPackaged,
     onHostsChanged: () => {
       const mainWindow = requireContext().mainWindow;
       if (!mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.SSH_HOSTS_CHANGED);
@@ -774,10 +774,6 @@ export function getConfigManager(): ConfigManager {
 
 export function getCurrentProjectId(): string | null {
   return requireContext().currentProjectId;
-}
-
-export async function cleanupProject(projectId: string, projectPath: string): Promise<void> {
-  return cleanupProjectImpl(requireContext(), projectId, projectPath);
 }
 
 export function deleteProjectFromIndex(id: string): void {

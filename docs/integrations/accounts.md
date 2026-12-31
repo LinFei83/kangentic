@@ -10,6 +10,7 @@ sources:
   - resource: src/main/accounts/account-continuation.ts
   - resource: src/main/accounts/account-identity.ts
   - resource: src/main/accounts/account-login-watch.ts
+  - resource: src/main/accounts/limit-wait.ts
   - resource: src/main/accounts/inherited-home-env.ts
   - resource: src/main/pty/spawn/account-home-env.ts
   - resource: src/main/shell-env.ts
@@ -28,6 +29,8 @@ sources:
   - resource: src/main/agent/adapters/grok/accounts.ts
   - resource: src/main/db/repositories/agent-account-repository.ts
   - resource: src/main/ipc/handlers/accounts.ts
+  - resource: src/main/ipc/handlers/sessions.ts
+    title: the idle pause skipping a session that waits at its limit
   - resource: src/renderer/components/settings/tabs/AccountsTab.tsx
   - resource: src/renderer/components/settings/accounts/
   - resource: src/renderer/stores/accounts-store.ts
@@ -411,7 +414,9 @@ Each candidate account is tried once, in order. One whose folder cannot be prepa
 over, and a refresh that throws does not stop the rest. When an agent has accounts and none can be
 prepared, the spawn runs on the agent's own login and `spawn-account-unresolved` is reported. The
 same holds for an account a continuation or a Switch to named: it is taken only while its status
-is `ok`. Switch to refuses an account that is not, and one at its usage limit (task #1247), since
+is `ok`. Before that fallback, when the agent's own row is `replaced`, its home is checked once
+(`recoverOwnRow`) and the list ranked again, because the first spawn after a launch can come before
+the first sign-in read. Switch to refuses an account that is not, and one at its usage limit (task #1247), since
 each moved session's next turn would hit the limit and move away again. `kangentic_switch_account`
 refuses a full account the same way.
 
@@ -454,8 +459,8 @@ their next pause, that new sessions start on the account when none was running, 
 not move. A task session that could not move stays on its account; a Command Terminal or workflow
 agent whose start failed after its stop is ended or paused, with its conversation kept.
 A spawn or a continuation skips an account that is signed out or `replaced`, has no plan, or has a
-window at 100%. A window at 100% stays there until its reset, whatever a later report says (see
-"Usage").
+window at 100%. A window at 100% stays there until its reset, whatever a running session reports.
+Only an idle read can lower it sooner (see "Usage").
 
 No spawn chooses from a reading that has run out, in either order mode. Manual skips a full
 account, so the read below runs in both modes and an old reading is refreshed before it ranks.
@@ -653,15 +658,19 @@ It is listed again, with no UI of its own, when:
 
 - its home takes a login no row lists (`applyIdentity`'s `to-new` or `merged`, or any read whose
   login differs from the stored one). The removed login is kept on no row: `to-new` adds no
-  set-aside row, and in `merged` the set-aside row that named the new login is left with no login.
+  set-aside row, and in `merged` the row that named the new login is left with no login.
+- another row takes the hidden row's login because the hidden row cannot run (`merged` naming it).
+  The hidden row is handed that row's old login, which the user never removed.
 - another row's home takes its login (`already-listed` or `to-listed` naming the hidden row). That
   home's sessions now run as the hidden row, so it is listed again.
-- Add account signs in its login. The duplicate check lists the hidden row again and removes the
-  new one, and the dialog names it.
+- Add account signs in its login while its own home is signed in too. The duplicate check lists the
+  hidden row again and removes the new one, and the dialog names it. With the home signed out, the
+  new row keeps the login and the hidden row stays hidden, naming none, until its home takes another.
 - it is the agent's only account again (`revealOwnLoginWhenAlone`): after a Remove of another
   row, or a sign-in that did not finish and removed the row Add account made.
 
-When the hidden row's own home takes a login another row lists, it stays hidden (`to-listed`).
+When the hidden row's own home takes a login that another row lists and is signed in to, it stays
+hidden (`to-listed`).
 
 ## Usage
 
@@ -708,7 +717,7 @@ first launch or the first after this file was added, the first answer is empty a
 A read that gives no windows keeps the last values and its read time, and is logged and reported
 (`usage-read-empty`) with why: the run failed, the state file was missing or unreadable
 (`state-unreadable`), it was not a record (`state-not-record`), it held no usage cache
-(`no-cache`), the cache was older than 10 minutes, it held no window, or the adapter returned no
+(`no-cache`), the installed CLI is too old for the read (`cli-too-old`), the cache was older than 10 minutes, it held no window, or the adapter returned no
 answer at all (`no-answer`). An empty list counts too, since storing it would wipe the windows and
 still mark the reading fresh. The local log says it again only when the reason changes.
 
@@ -736,12 +745,21 @@ with no `utilization` record at all, with the cache's keys. Either is a Claude C
 the fields, which would empty every Claude account's reading.
 
 A failed run (`run-failed`) is reported from the second read in a row that fails for the same
-account. One failed run during a network drop is not a defect. A flag the CLI does not know
-(`--safe-mode` was measured on 2.1.319 only) fails every run, so it still reports, one read
-later. A good read, or any read whose run worked, starts the count again. The adapter hands on
+account. One failed run during a network drop is not a defect. A good read, or any read whose run
+worked, starts the count again. The adapter hands on
 the error it caught and how the run ended (`EmptyUsageReadError`'s `cause` and `runFailure`, from
 `execRunFailureOf`), and the report carries that as tags with the CLI's version, so a timeout,
 an exit and a CLI that would not start no longer read the same.
+
+Claude Code before 2.1.169 does not know `--safe-mode`. In a Linux container 2.1.138 and 2.1.168
+answer `unknown option` and exit 1, and 2.1.169 takes it. Through 0.74.0 every read there failed and
+one report was filed, Sentry DESKTOP-4E on 2.1.138. Now `safe-mode.ts` in the Claude adapter holds
+that version, and the runs that pass the flag ask it first: this read, the plan check below, and the
+model list (its handshake and the `/model` picker). On an older CLI none of them runs. They are not
+run without the flag, since that would start the user's hooks and MCP servers in the background.
+The read says `cli-too-old`, which is counted in usage analytics once per streak (`cli_too_old`)
+and never reported. A CLI whose version nothing could read still gets the flag. Such an account
+shows its last usage, as it did before, and Kangentic shows no notice to update.
 
 The CLI runs in the pty host, so a timeout can be the OS not running the host (a hidden Mac with
 no agent working holds no App Nap activity). The service marks the host's `process not scheduled`
@@ -771,7 +789,8 @@ Two calls to `accounts:refreshUsage` that overlap, as a tab that mounts twice se
 in-flight batch of sign-in and usage reads instead of running each CLI twice.
 
 **A full window holds until its reset** (`keepFullWindows`, `account-order.ts`). Both writers of a
-row apply it: a live report (`recordUsage`) and an idle read (`refreshUsage`). A report that would
+row apply it: a live report (`recordUsage`), and an idle read (`refreshUsage`) with the one
+exception below. A report that would
 lower a stored 100 is dropped while that window's reset is ahead, unless the report names a later
 reset, which is the next window. The two may round the reset apart by up to 10 minutes
 (`SAME_WINDOW_SLACK_SECONDS`) and still be one window. A window with no reset time is never held.
@@ -779,6 +798,22 @@ Measured on Claude Code 2.1.330 (task #1147): with a weekly allowance spent, the
 session on that account kept reporting 99, while Claude's own cache read 100. The continuation's
 read stored 100 and moved the session. Another session still on the account wrote 99 over it
 within 72 seconds, and the next column move spawned on the spent account again.
+
+**An idle read can find an early reset** (`keepFullWindowsOfIdleRead`, task #1541). The provider can
+reset an account before its time. Its usage goes to 0% and its reset time stays as it was, so the
+hold above kept a freed account at 100, and no session at a limit moved to it. An idle read now
+lowers a stored 100 when both of these hold:
+
+- It reads under 95% (`NEAR_FULL_PERCENT`), since a 99 can be a spent window.
+- It was fetched after the stored reading was written. Claude's cache can be up to 10 minutes old,
+  and an 80 from before the account filled is not a reset. The adapter says when with `fetchedAtMs`;
+  a reading without it is held.
+
+A live report still never lowers a stored 100. If an old session on the account repeats 100 after
+the reset, the account reads full again until the next idle read. Because live reports keep a row's
+time recent and cannot free it, the refresher skips a full account only when a read of its own
+settled within the last minute. So an early reset is found by the next 15-minute pass, or when a
+session reaches a limit, if that is sooner.
 
 Claude's cache also says outright when a window is spent: `cachedUsageUtilization.limits[]` holds
 entries with a `kind`, a `percent`, a `severity` and `is_active`. `readClaudeCachedUsage` reads an
@@ -794,7 +829,9 @@ before its usage. `refreshUsage` skips an account that is signed out, so without
 nothing but the tab set one back. A sign-in read that gives no answer (a timeout, a CLI
 mid-update, JSON with no `loggedIn`) throws `IdentityReadError` from the adapter: the account keeps
 the status it had. An answer the adapter cannot read (`unreadable`) is reported as
-`identity-read-failed` on the first read, since it means the CLI changed what it prints. A failed
+`identity-read-failed` on the first read, since it means the CLI changed what it prints. The report
+says the answer's shape and a size range (`describeUnreadableCliOutput`) and the CLI's version, never
+any of the answer, which holds an email. A failed
 run (`run-failed`) is reported from the second in a row for the account, as a usage read's failed
 run is, because one timeout on a host out of memory is not a defect (Sentry DESKTOP-60). Two reads
 of one account that run at once count as one: the tab reads outside the scheduler's queue, and
@@ -841,14 +878,39 @@ which is pure and idempotent, and the service applies its answer:
 |---|---|---|
 | Its own login | Unchanged; a `replaced` row runs again | |
 | A login another row names | Keeps its email, `replaced`, usage dropped | The other row is the login's only row |
+| A login that runs there, named by a row that is `signed-out`, `link-failed` or `not-found` | Takes the new login, usage dropped | That row takes the old login instead, `replaced` |
 | A login no row names | Takes the new login, usage dropped | The old login moves to a new folder row, `replaced` |
 | A login only a `replaced` row names | Takes the new login | That row takes the old login instead |
 
 A `replaced` row reads as signed out in the tab, with its email and Sign in, and takes no session
-and no usage. The new folder row in the third case is there so its Sign in lands in a folder of its
+and no usage. The new folder row in the fourth case is there so its Sign in lands in a folder of its
 own and never replaces the login the home holds now. Nothing on disk is moved or deleted. A user
 with one account is the exception: their row is whatever their CLI is signed in to, as before
-accounts, so a new login there adds no row. A list that already names one login twice (written
+accounts, so a new login there adds no row.
+
+**The login goes to the row that can run.** The third case of the table is there because of Sentry
+DESKTOP-8D. The agent's own home took a login that a signed-out folder row listed. The own row was set
+aside for that row, which could not run, and later reads changed nothing. Every account read Not
+signed in while the own home was signed in. Now the home that holds the login takes it, whichever
+happened first: the folder signing out or the own home taking its login. A list stored in that state
+settles at the next read. Five limits apply:
+
+- The found login has to run (`ok`). A login with no plan moves nothing, so two rows that both cannot
+  run never trade a login back and forth.
+- A listed row that is signed in keeps the login, on a plan or not.
+- A folder row with no email yet is set aside as before (`already-listed`): it can be in the middle
+  of its sign-in. Once it is set aside and its sign-in has ended it takes the login like any other
+  row, and so does the agent's own row with no email.
+- A row that Add account made takes no listed login while its sign-in is open, with or without an
+  email. The read at the end of that sign-in decides (`rowsBeingSignedIn`).
+- A `replaced` row whose links fail stays `replaced`, so it is not reconciled again on every pass.
+
+A refusal mark on the login moves with it, so a lapsed plan is still checked on its new row. Live
+sessions in both homes run as the row that took the login. When the folder signs back in to the same
+login, its row stays set aside and the login keeps one row. A session's stored record keeps naming
+the home it ran in.
+
+A list that already names one login twice (written
 before this) is settled on the next read: the agent's own home yields, else the newer row, set aside
 with no email since the login it held before cannot be known.
 
@@ -875,8 +937,8 @@ folder account's own Claude process writing into the default home (probe P5 belo
   that already ended, or a folder account's own process.
 - `listed_home_holds: yes` says the home of the row that named the login still records it, so one
   login is live in two homes: a copy. `no` is a move. `unknown` means that home's login could not
-  be read. For `merged` that row is the set-aside one, which takes the replaced login in the same
-  step.
+  be read. For `merged` that row is the one that could not run, which takes the replaced login in
+  the same step.
 - `since_own_read` says how long before the change the row last read its own login.
 
 Route (b), a folder account's own Claude process writing the default home's login, cannot happen:
@@ -916,7 +978,11 @@ watches each home's login file (`account-login-watch.ts`, debounced two seconds,
 after registration by the usage refresher, since registration reads no database), and checks a
 session's home at each turn end and when the session ends. Every scheduled pass checks every `ok`
 row the same way. A check runs `claude auth status` only when the state file names another login
-than the row. Startup and the tab opening read every row through the CLI, as before. The state file
+than the row. A `replaced` row whose home names a login listed on a row that cannot run is asked at
+most once a minute while the answer leaves it set aside (`checkSetAsideRow`), and spawns that
+overlap share the run. A new login in the home or a new status on the listed row asks at once.
+Signing in again to the same login inside that minute is noticed at the next check after it.
+Startup and the tab opening read every row through the CLI, as before. The state file
 is parsed again only when its size or time changed. A CLI in a WSL distro keeps its login in the
 distro, so its homes get no cheap check and its own home no Sign in from this side.
 
@@ -924,10 +990,12 @@ distro, so its homes get no cheap check and its own home no Sign in from this si
 the user's own terminal does, and `loginEmailArgs` fills in the row's email (`claude auth login
 --email`). The browser still signs in whatever claude.ai login it holds. A Sign in that lands
 another listed login leaves the row set aside and the dialog names the row that login belongs to.
-An Add account that signs in a set-aside row's login hands that row the new folder. Sessions still
-running in its old folder keep following the login that folder holds. For the agent's
-own home, which cannot move, the new folder keeps the login and the home's row stays set aside with
-no email. The tab offers
+An Add account that signs in the login of a row that is set aside, signed out or without its links
+hands that row the new folder, so it runs and keeps its place. Sessions still
+running in a set-aside row's old folder keep following the login that folder holds. The agent's own
+home cannot move. The CLI is asked about it again first, since it may have been signed in since; if
+it still cannot run the login, the new folder keeps the login, with any refusal mark and live
+sessions, and the home's row is set aside with no email. The tab offers
 Sign in on a signed-out or set-aside folder row, and on the agent's own row while it reads Not
 signed in (task #1347), except where the CLI runs in WSL (`unsupportedTarget`).
 
@@ -989,7 +1057,7 @@ With `autoSwitchAtLimit` on, a task's session that reaches its account's limit c
 next account (`account-continuation.ts`). A failed turn triggers it when two facts hold together:
 
 1. The turn failed, and the adapter reads the failure as a usage limit.
-2. A read of that account, made then, shows it has no room.
+2. A read of that account, at most a minute old, shows it has no room.
 
 A percentage alone never moves a session. The value moves while a turn runs, and a CLI reports a
 momentary rate limit with the same error as a spent plan and retries those by itself. The next
@@ -998,13 +1066,60 @@ conversation with the prompt `Continue.`, and a toast names where it continues. 
 starts on a full account is the second trigger, described below, and carries its own opening
 prompt instead.
 
+**Full accounts are read before the session waits** (task #1541). When no account has room by its
+stored reading, each signed-in account that reads full is read too, in list order after the
+session's own, and the first with room takes the session. Sessions that reach a limit together share
+one read per account (`AccountUsageRefresher.readShared`). A read that is queued, running, or settled
+within the last minute counts, a failed one included, so 16 sessions never queue 16 timeouts.
+
 When every account is full, the session waits where it is, one toast names the first reset, and it
-continues once a later read shows room. A Command Terminal or a workflow's own agent is not
+continues once a later read shows room, on another account or on its own. `recheck` runs after every
+read and every change to the accounts or their settings. It decides a waiting session only when an
+account has room by its stored reading. That decision can read full accounts, and each read runs
+`recheck` again. That ends, because a session being decided is not decided twice and an account is
+read at most once a minute.
+
+**A wait with no way on ends.** `recheck` drops a session waiting at its limit when Automatically
+switch is turned off, when its own account is removed, or when no other account is listed and its own
+is still full. Usage is read on a schedule only for an agent with two or more accounts, so nothing
+would notice the last one's reset. The session then stays where it is until someone prompts it, and
+the idle timeout and workflow recovery treat it as any other.
+
+**A waiting session keeps running.** The idle timeout does not pause it, and workflow recovery sends
+it no step check and no nudge (`isWaitingAtLimit`, `limit-wait.ts`). Before this, the idle pause
+ended the session, the continuation dropped it, and nothing resumed it. The cost is that each
+waiting agent keeps its process and its place under `agent.maxConcurrentSessions` until an account
+frees, which for a weekly limit can be days. Pausing it by hand still works. A session waiting
+because its account was refused (below) is paused as usual, since no reset ends that wait. A waiting
+session that starts a tool or finishes a turn by itself, because someone prompted it after a reset,
+stops waiting and is not restarted (`noteAnswered`), even when a decision was already reading
+accounts for it. A subagent's tool does not count, since the provider may have answered it before the
+limit.
+
+**An account that still reads near full is decided at its next read.** The read at the limit can
+fail and leave a session's live 99 stored, or find a spent window at 99. The percentage alone still
+moves nothing. The session is remembered, and moves once a later read finds the account full. It is
+dropped when a read finds the account under 95%, the agent is answered, or the session ends. Until
+then nothing shows it is at its limit, so the idle timeout and workflow recovery treat it as any
+other session.
+
+With one account listed, no session moves or waits. A session at its limit stays there until someone
+prompts it.
+
+**Each outcome is logged** in the task's project log, with row ids and never an email:
+`[ACCOUNTS] session <id> on account <id> waits: ...` or `left alone: ...`, with the reason. A
+session waits because no other account can take it (with the first reset), or because its account was
+refused and no other has room. It is left alone because Automatically switch is off, no other account
+is listed, its account was removed, or its own account has room or reads near full (with the
+percentages and when they were read). A move or a failed restart has its own line. A session that
+goes on waiting is logged once.
+
+A Command Terminal or a workflow's own agent is not
 continued: at its limit it waits as before. A session the continuation is deciding, or holds
 waiting, is left to it by a move that follows the order (`isHandling`).
 
-The read that proved an account full is the stored 100, which holds until the window resets (see
-"Usage"). So every later spawn, a column move included, passes over that account.
+The read that proved an account full is the stored 100, which holds until the window resets or an
+idle read finds it was reset early (see "Usage"). So every later spawn, a column move included, passes over that account.
 
 **A resume that starts on a full account is continued too.** A resume Claude refuses at a spent
 limit can end with no hook but its start. Measured in task #1147 on 2.1.330: the resumed session's
@@ -1081,7 +1196,8 @@ which every check that keys on `status === 'ok'` already passes over: `hasRoom`,
 moves the agent's other running sessions off it by itself. A marked account is not read for idle
 usage. A sign-in read cannot clear the mark, since it writes only `status`; a sign-in that lands
 another login in the home (`to-new`, `merged`, or a one-account home's first read) clears it, since
-the refusal was the old login's. A row set aside (`replaced`) loses its mark too, so the next login
+the refusal was the old login's. In `merged`, a mark on the row that named the new login moves with
+that login. A row set aside (`replaced`) loses its mark too, so the next login
 its home takes starts unmarked, and the row that keeps a replaced login starts unmarked.
 
 **The continuation.** A refused task session is moved on its own branch (`decideRefused`): its
@@ -1189,8 +1305,8 @@ Add account runs the CLI's own sign-in (`claude auth login`) in a terminal of it
 (`account-login.ts`), pointed at a new account folder. It is a raw PTY in the pty host and not an
 agent session, so it has no registry row, no hooks and no task tag. Kangentic reads nothing from
 that screen. When the terminal ends, `identify` asks the CLI who signed in. A login already in the
-list (the same email and, when both report one, the same organization) adds nothing, and the dialog
-names the existing account. A sign-in that did not finish removes the row it made, and so does one
+list (the same email and, when both report one, the same organization) adds no row. The dialog
+names the existing account, or that account takes the new folder when its own is not signed in. A sign-in that did not finish removes the row it made, and so does one
 whose terminal could not start. The folder stays. The dialog opens on the click, with the
 terminal's box empty, because main may first have to find the CLI. Closing it before main answers
 cancels the sign-in that then starts.
@@ -1294,21 +1410,22 @@ Researched and not built as folder accounts:
 
 Most of these declarations could not be run on a real second account, so a wrong guess first
 shows on a user's machine. `account-report.ts` sends each of these to error reporting once per
-run, tagged with the agent and the problem, and grouped as one issue per agent and problem:
+run, tagged with the agent and the problem, and grouped as one issue per agent and problem. The one
+exception is `spawn-account-unresolved`, whose `all-signed-out` reason has its own issue and level:
 
 | Problem | When |
 |---|---|
 | `folder-link-failed`, `folder-entry-user-owned`, `folder-entries-kept-aside` | An account folder's link or copy could not be made, an entry there was not Kangentic's to replace, or what the folder held was the account's own and was kept aside (a clashing entry, a `CLAUDE.md` a person wrote). With the entry's name, `blocksAccount` and `default_home`. A `folder-entry-user-owned` also carries `shape` (`link-elsewhere`, `file`, `link` or `not-a-file`, sent as its `reason` too) and, for a link, `link_target`: where the link points by the path it names, as `builtin-home`, `kangentic-account`, `recorded-home` or `other`. |
 | `folder-change-replaced` | A setting, server or approval changed from a session on an account was replaced by the home's at that account's next spawn. For `settings.json`, only a part the home changed too. With the entry's name (`settings.json`, `keybindings.json`, `.claude.json`), never what changed. |
-| `spawn-account-unresolved` | An agent had accounts and none could be prepared, so the spawn ran on the agent's own login. |
+| `spawn-account-unresolved` | An agent had accounts and none could be prepared, so the spawn ran on the agent's own login. With `accounts` (the listed ones), `named`, and how many of the agent's rows read each status (`status_ok`, `status_signed_out`, `status_no_subscription`, `status_not_found`, `status_link_failed`, `status_replaced`). When every row is signed out or has no plan, its reason is `all-signed-out` and it is a `warning` in an issue of its own: the agent starts and says so itself, and nothing of ours failed. Any other mix is an `error`. A report for a step that threw carries `threw` in place of the counts, and a `reason` of its own (`folder-refresh-threw`, `own-home-check-threw`, `resolve-threw`), so it never uses up the report with the counts. |
 | `sign-in-not-recognized` | A sign-in's terminal ended by itself and no login read back. Unproven agents only. |
 | `session-not-signed-in` | A session on an account read as signed in started signed out. Unproven agents only. |
 | `turn-failed-after-move` | A turn failed within ten minutes of its session being moved to another account. |
 | `conversation-refused` | A turn failed with the adapter's words for a conversation tied to another account (`isConversationRefusal`). |
 | `plan-refused` | The provider refused a turn on the account itself (`isPlanRefusal`: a plan that ran out, an organization that no longer allows it, an account on hold), so it was marked. Sent once per agent and code per run, with the hook's code as the `error_code` tag (`oauth_org_not_allowed`) and as the `reason`. Never the provider's words, which the row shows and nothing sends. A marked account is not read for idle usage, so it stops sending `usage-read-empty`. |
 | `usage-read-unreadable` | The CLI answered a usage read in a shape the adapter does not know, with the answer's field names (`keys`). For Claude, a fresh cache whose `utilization` names none of the known windows, or is missing or not a record. |
-| `usage-read-empty` | A usage read gave no windows, with the account's kind and a fixed reason (`run-failed`, `state-unreadable`, `state-not-record`, `no-cache`, `cache-stale`, `no-windows`, `no-answer`). `no-cache` is not sent for an account that never stored a reading, and carries `reading_source` (`idle`, `live` or `unknown`) and `agent_cli_version`. `run-failed` is sent from the second failed run in a row, with the tags `run_failure`, `run_exit` and `agent_cli_version`, and for a `timeout` `host_gap` (`yes`, `no`, `unknown`): whether the pty host, which runs the CLI, wrote a `process not scheduled` line during the run. When every failed run in the streak timed out with `host_gap: yes`, it is counted once in usage analytics (`reason: run_timed_out_host_not_scheduled`) and not sent: the OS did not run the host, as on a hidden Mac with no agent working (Sentry DESKTOP-4E). `cache-stale` is sent from the second stale read in a row, with `cache_age` (`under_1h`, `1h_to_1d`, `over_1d` or `unknown`), `plan_check` (what the plan check after the read did: `answered_ok`, `refused`, `no_answer`, `failed`, `pending`, `skipped_recent`, `skipped_marked`) and `agent_cli_version`. A stale streak whose account a check has marked refused by then is counted once (`cache_stale_plan_refused`) and not sent. `no-windows` carries `agent_cli_version`. |
-| `identity-read-failed` | A sign-in read gave no answer, with the account's kind and a fixed reason (`run-failed`, `unreadable`). The account kept its status. `unreadable` is sent on the first read. `run-failed` is sent from the second failed run in a row, counted apart from usage reads, with the tags `run_failure`, `run_exit`, `agent_cli_version` and, for a `timeout`, `host_gap`. A streak whose every failed run timed out with `host_gap: yes` is counted once in usage analytics (`run_timed_out_host_not_scheduled`) and not sent, as for a usage read. |
+| `usage-read-empty` | A usage read gave no windows, with the account's kind and a fixed reason (`run-failed`, `state-unreadable`, `state-not-record`, `no-cache`, `cache-stale`, `cli-too-old`, `no-windows`, `no-answer`). `cli-too-old` is never sent: it is counted in usage analytics once per streak (`cli_too_old`). `no-cache` is not sent for an account that never stored a reading, and carries `reading_source` (`idle`, `live` or `unknown`) and `agent_cli_version`. `run-failed` is sent from the second failed run in a row, with the tags `run_failure`, `run_exit` and `agent_cli_version`, and for a `timeout` `host_gap` (`yes`, `no`, `unknown`): whether the pty host, which runs the CLI, wrote a `process not scheduled` line during the run. When every failed run in the streak timed out with `host_gap: yes`, it is counted once in usage analytics (`reason: run_timed_out_host_not_scheduled`) and not sent: the OS did not run the host, as on a hidden Mac with no agent working (Sentry DESKTOP-4E). `cache-stale` is sent from the second stale read in a row, with `cache_age` (`under_1h`, `1h_to_1d`, `over_1d` or `unknown`), `plan_check` (what the plan check after the read did: `answered_ok`, `refused`, `no_answer`, `failed`, `pending`, `skipped_recent`, `skipped_marked`) and `agent_cli_version`. A stale streak whose account a check has marked refused by then is counted once (`cache_stale_plan_refused`) and not sent. `no-windows` carries `agent_cli_version`. |
+| `identity-read-failed` | A sign-in read gave no answer, with the account's kind and a fixed reason (`run-failed`, `unreadable`). The account kept its status. `unreadable` is sent on the first read, with the tags `agent_cli_version`, `output_shape` and `output_length` (the answer's shape and a size range, never its text). `run-failed` is sent from the second failed run in a row, counted apart from usage reads, with the tags `run_failure`, `run_exit`, `agent_cli_version` and, for a `timeout`, `host_gap`. A streak whose every failed run timed out with `host_gap: yes` is counted once in usage analytics (`run_timed_out_host_not_scheduled`) and not sent, as for a usage read. |
 | `identity-changed` | A home's login was replaced, with the account's kind, how it was reconciled (`to-listed`, `to-new`, `merged`, `already-listed`, `duplicate`), `default_home` and `previous_status` (the row's status before the read), or `stage: repoint` and `reason: repoint` when its sessions could not be moved. A `to-listed`, `merged` or `to-new` report adds `moved_sessions` (`0`, `1`, `2+`, `unknown`), `kangentic_sign_in` (`yes`, `no`) and `since_own_read` (`<5m`, `5-60m`, `1-6h`, `6h+`, `unknown`), and, when a row named the login the home now holds, `listed_kind` (that row's kind) and `listed_home_holds` (`yes`, `no`, `unknown`). For an agent whose adapter sets `homeLoginsKeptApart`, a `to-listed` change with `kangentic_sign_in: no` and `listed_home_holds: yes`, while no Kangentic window held the focus from 15 minutes before the row last read its own login, is counted once per agent per run (`outside_sign_in_while_away`) and not sent. How to read them is under [A login replaced inside a session](#a-login-replaced-inside-a-session). |
 
 Only fixed facts are sent: the agent, the problem, an entry's name, a count. Never a folder path,

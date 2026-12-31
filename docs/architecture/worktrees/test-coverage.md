@@ -93,7 +93,7 @@ Uses real temp files with mocked `os.homedir()`.
 **Setup phase outside the git queue:**
 - `createWorktree` copies no files, links no `node_modules` and runs no script; `setUpWorktree` copies, then links, then runs the script
 - Each step logs `create step=<name> done in <n>ms`, and the `[INIT-SCRIPT]` completed, failed and stopped lines carry the elapsed time
-- `prepareStaleWorktreeForCreation` clears only a stale directory, never a live worktree, and nothing with worktrees off
+- `prepareStaleWorktreeForCreation` clears only a stale directory, never a live worktree or one marked for another task, and nothing with worktrees off
 - `removeWorktree` refuses a path whose creation is in flight; `createWorktree`'s own stale-directory clear still runs while its creation holds the path
 - `ensureTaskWorktree` sets up after the lock is released and records only after the setup succeeds, except in the background mode (`git.holdPromptForInitScript` off), which records once the files are set up while the script runs on under the creation's hold; a second same-task creation waits and reuses (`task-git-remote-worktree-skip.test.ts`)
 - With a real repo and a real blocking script (`worktree-setup-outside-queue.test.ts`): another task's creation, a Done-move removal and auto-fetch all finish while the script runs; an in-queue removal refuses and an outside-queue one waits; an abort kills the script before the creation settles
@@ -116,14 +116,17 @@ Uses real temp files with mocked `os.homedir()`.
 - The records (`spare-worktree-records.test.ts`): the no-saving finding at, above and under the ratio, the ready record's and the finding's validation, `spareInputsMatch` per field, the sweep's record-file pass, and the spare folder name
 - Eligibility and wiring (`spare-worktree-eligibility.test.ts`): each exclusion of `isSpareEligible`, the refill asked only by an eligible start that made a worktree, after its script, and `yieldBuilds` only when the project has an init script
 - The wiring of the quit's `abortAllBuilds` (`shutdown-history-wiring.test.ts`), the project delete's discard (`project-delete-removed-worktrees.test.ts`) and the relocate's stop and discard (`project-relocate.test.ts`); `ownCreation` lets a holder move aside or remove its own held path (`worktree-removal-own-creation.test.ts`); the task lookup's order and misses (`worktree-task-lookup.test.ts`)
+- The orphan sweep keeps a git worktree Kangentic did not make, uncommitted file included, another repository's checkout, and a nested worktree whose project folder moved, and still sets aside a git-listed leftover with each name Kangentic makes (`project-folder-sweep.test.ts`, on real git)
 - The orphan sweep keeps a spare folder (`prune-orphaned-dirs.test.ts`); `tryHoldWorktreeCreation` holds a free path at once and refuses a held one (`worktree-creation-registry.test.ts`); the window and `/preview` titles read an adopted spare's number from its task row (`window-utils.test.ts`, `preview-task-title.test.ts`)
 
 **Removal:**
 - `removeWorktree` calls `git worktree remove --force`
-- `removeWorktree` falls back to `rmSync` + `git worktree prune` on failure
+- When git's own removal fails, `removeWorktree` falls back to `removeWithRetry` (the backoff removal), then runs `git worktree prune` once the folder is out. It answers true when only that prune failed
 - `removeWorktree` no-ops when path doesn't exist
 - `removeBranch` calls `git branch -D`
 - `removeBranch` silently handles missing branch
+- A `removeBranch` refused by an unaccepted Xcode license sends no report, here and on an SSH host (
+  `error-reporting-git-behavior.test.ts`)
 
 **Done removal (move aside, then a deferred delete):**
 - With a real repo and a real blocking script (`done-worktree-move-aside.test.ts`): a Done move takes the worktree off its path, out of `git worktree list` and off the row at once; a script that starts while the deleter is mid-delete parks it with its removed-entry count unchanged until the script ends, and a Done during a running script deletes nothing until it ends. The test reads the deleter's own state, never a timed wait. With the gate disabled both fail on an assertion in about 2 s
@@ -136,20 +139,24 @@ Uses real temp files with mocked `os.homedir()`.
 - A copy set aside while a drain ends is still deleted: the schedule is placed 0 to 24 microtasks after the drain's last listing, and a one-microtask gap between the drain's last check and its exit fails it (`removed-worktrees-transient.test.ts`)
 - Across a restart (`removed-worktree-restart.test.ts`, file-backed database closed and reopened): a copy a quit left mid-delete is deleted by the next project open, and a Done row a quit left with its worktree still on disk is moved aside, deleted and cleared, branch kept. Without the project-open sweep both fail
 - `moveWorktreeAside` with real git (`move-worktree-aside.test.ts`): it refuses a path a creation holds and changes nothing, a failed rename prunes nothing and keeps the `node_modules` link, a failed prune still answers true, an already-gone path is still pruned, and a move leaves the copy with no link and no `.git`
-- The drain (`removed-worktrees-drain.test.ts`): a stop resolves while the deleter waits on a running script, a schedule during a stop starts no drain, a quit ends it between batches, the same drain's reruns skip a copy that failed, a failed batch settles its siblings first, the Windows `EPERM` and `readlink` branches with the platform stubbed, a read-only parent on macOS and Linux, and a direct child named `..foo`
+- The drain (`removed-worktrees-drain.test.ts`): a stop resolves while the deleter waits on a running script, a schedule during a stop starts no drain, a quit ends it between batches, the same drain's reruns skip a copy that failed, a copy access is refused to is told about once and only when the same entry is still refused 30 seconds later (not one that clears, one a program holds or one from an earlier run, and a stop cancels the second look), a held entry met first does not hide a refused one, a second look refused on another entry starts the wait over, a code defect in one copy is reported and the next copy still goes, a failed batch settles its siblings first, a denied entry stays alone while its siblings, later batches and a link beside it go (injected on any OS, with `icacls` on Windows and `chmod 000` on macOS and Linux), later batches get one try each once three entries have used up their retries, the Windows `EPERM` and `readlink` branches with the platform stubbed, a read-only parent on macOS and Linux, and a direct child named `..foo`
+- The word that a copy stayed is held until a main window has loaded, sent once and in order, and never sent during a quit (`folder-left-delivery.test.ts`)
 - Relocation stops the deleter before the folder moves (`project-relocate.test.ts`), and a project delete runs it before it removes `.kangentic/`, but not for a project that is itself a worktree (`project-delete-removed-worktrees.test.ts`)
+- A project delete retries a held `.kangentic/` (the same file): one let go after 3 seconds is removed and nothing is reported, one never let go sends one report and comes back in the answer with the row deleted, main runs timers between the passes, and a project added at the path or a quit ends the retries
+- On a real folder with one denied entry (`project-folder-removal-real-tree.test.ts`), a project delete leaves only that entry and its parents and names it, and names nothing when `.kangentic/` itself will not go. What kept an entry, and which entry a message may name, are in `removal-block.test.ts`
 - `runInitScript` counts a script from the call until it settles, however it settles (`run-init-script.test.ts`)
 - `deleteTaskWorktree` waits for the churn read and the creation, moves aside in the BACKGROUND lock, clears the row before it starts the deleter, and removes in place only when the move fails (`delete-task-worktree.test.ts`)
 
 **Stale branch recovery:**
 - `createWorktree` reuses auto-generated branch that already exists (no `-b` flag)
-- `createWorktree` does NOT inline `git worktree prune` (moved to the removal path and background prune - see [Creation Flow](worktree-creation.md#creation-flow))
-- `createWorktree` cleans up stale directory before `git worktree add`
+- `createWorktree` runs no `git worktree prune` for a first creation, and prunes a registration whose folder is gone with real git: ahead of the add when the row names the path, and after the refusal when it does not, keeping the branch, the base and the fork point (`worktree-recreate-after-folder-gone.test.ts`, see [Creation Flow](worktree-creation.md#creation-flow))
+- `createWorktree` cleans up stale directory before `git worktree add`, and refuses one marked for another task (`worktree-marked-for-another-task.test.ts`)
 - `pruneWorktrees` calls `git worktree prune`
-- The move-failure stale cleanup (`handleTaskMove`, `task-move.ts`) force-deletes ONLY an
-  auto-generated branch, gated on `isAutoGeneratedBranch`. A custom, agent-supplied branch is left
-  in place even when its worktree could not be created, because `removeBranch` is `git branch -D`
-  with its errors swallowed and would otherwise destroy unpushed commits on any worktree failure.
+- The move-failure stale cleanup (`handleTaskMove`, `task-move.ts`) removes only what the failed
+  attempt left. A worktree folder the task already had and a branch its row already named both stay,
+  because they hold the task's work (`task-move-stale-branch-cleanup.test.ts`). With no branch on the
+  row, one under the generated name goes only when every commit on it is on another branch, a tag or a
+  remote (`removeBranchIfNothingLost`, on real git in `worktree-recreate-after-folder-gone.test.ts`).
   This gate is local to that one recovery path; the `autoCleanup`-gated call sites in
   [Session Lifecycle](worktree-lifecycle.md#session-lifecycle) are unaffected.
 
@@ -235,6 +242,16 @@ and asserts only the worktree one dies. On Linux it runs the WSL reap script for
 read, and refuses one a millisecond off. The `task-reap-real-processes` workflow runs the file on
 Linux (with a display), macOS on Apple silicon and Intel, and Windows, and on Windows it also
 reruns the taskkill probe (`taskkill-stale-parent.test.ts`, see [Parent pids Windows reuses](process-reaping.md#parent-pids-windows-reuses)).
+
+## A failing post-checkout hook (`worktree-post-checkout-hook.test.ts`)
+
+Runs real git in a repository whose `post-checkout` hook exits non-zero. A new branch, an existing
+branch, a spare's build and a spare's claim all succeed, the last two also when the hook moves the
+start ref. A detached worktree on another commit, a spare that never reached its branch and a
+worktree that was there before the add still fail. So does an add whose hook changed a tracked file,
+left an untracked one, moved the branch, deleted `.git` or locked the worktree. The report's tags
+for a failed add are read in `worktree-failure-cause-real-git.test.ts`. A `git checkout` in the project folder is covered the same way: a local branch, a remote-only
+one and a tag succeed, and a checkout git refused, a HEAD left detached and a changed file fail. The SSH script's cases are in `remote-worktrees.test.ts`, whose script tests skip on Windows.
 
 ## Base Branch Resolution (`worktree-base-branch.test.ts`)
 

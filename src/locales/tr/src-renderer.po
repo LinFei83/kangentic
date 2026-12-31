@@ -264,6 +264,11 @@ msgstr "{count} dk oturum"
 msgid "{days}d"
 msgstr "{days} g"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "Bu klasördeki {entryName} silinemiyor."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {{taskCount, plural, one {# göreve} other {# 
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {{taskCount, plural, one {# göreve} other {# göreve}} ait # işlem durdurulamadı.} other {{taskCount, plural, one {# göreve} other {# göreve}} ait # işlem durdurulamadı.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} hâlâ diskte."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Dikkat"
 msgid "Change not saved to disk"
 msgstr "Değişiklik diske kaydedilmedi"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Açılış mesajının ulaşıp ulaşmadığını görmek için terminali kontrol edin."
@@ -821,7 +831,7 @@ msgstr "Görevin beklediği yer değiştirilemedi"
 msgid "Couldn't check account"
 msgstr "Hesap denetlenemedi"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Dala geçilemedi"
 
@@ -834,6 +844,11 @@ msgstr "Görev tamamlanamadı"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "İş akışı oluşturulamadı"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Proje klasörü silinemedi"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Görevler silinemedi"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "İş akışı silinemedi"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Worktree klasörü silinemedi"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "İş akışı ajanı sürdürülemedi"
 msgid "Couldn't run again"
 msgstr "Yeniden çalıştırılamadı"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "İstem çalıştırılamadı"
@@ -1819,7 +1839,7 @@ msgstr "Proje kullanılamıyor"
 msgid "Projects"
 msgstr "Projeler"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "İstemin iletilip iletilmediği belirsiz"
@@ -2098,6 +2118,11 @@ msgstr "Hâlâ hazırlanıyor: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Hâlâ çalışıyor: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Önce bir terminali durdurun."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Bu ana bilgisayar başka bir Kangentic kurulumu tarafından kullanılıy
 msgid "This project is no longer in Kangentic."
 msgstr "Bu proje artık Kangentic'te değil."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

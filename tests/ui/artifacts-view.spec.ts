@@ -16,7 +16,7 @@
  * The mock has no loopback server, so the viewer frame loads about:blank and
  * nothing here reads the canvas.
  */
-import { test, expect, chromium, type Browser, type Page } from '@playwright/test';
+import { test, expect, chromium, type Browser, type Locator, type Page } from '@playwright/test';
 import path from 'node:path';
 import { waitForViteReady, gotoVite, toastCountRightNow } from './helpers';
 
@@ -128,7 +128,23 @@ async function openTaskWindow(withArtifacts: boolean | Record<string, unknown>, 
   return page;
 }
 
-interface ViewerStub { setLiveCalls: number; shows: number; shown: string; shownAll: string[]; returnedView: { x: number; y: number; zoom: number } | null; marksMoved: boolean; picture: string[]; resets: number; widthFits: number; fits: number; focuses: number; glides: string[]; tools: string[]; toolKeys: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[] }
+/** A running Design agent for the first task: transient, its own task id, named by designAgentFor. */
+function designAgentSeed(activity = 'idle', messaged = false): string {
+  return `
+    window.__mockPreConfigure(function (state) {
+      state.sessions.push({
+        id: 'sess-design', taskId: 'design-agent-1', projectId: '${PROJECT_ID}', pid: 9200, status: 'running',
+        shell: 'bash', cwd: '/mock/artifacts-view', startedAt: new Date().toISOString(), exitCode: null,
+        resuming: false, transient: true, designAgentFor: 'task-art', permissionMode: 'bypassPermissions',
+        hasUserInput: ${messaged},
+      });
+      state.activityCache['sess-design'] = '${activity}';
+      return {};
+    });
+  `;
+}
+
+interface ViewerStub { setLiveCalls: number; shows: number; shown: string; shownAll: string[]; returnedView: { x: number; y: number; zoom: number } | null; marksMoved: boolean; picture: string[]; resets: number; widthFits: number; fits: number; focuses: number; glides: string[]; tools: string[]; toolKeys: string[]; marks: { number: number; pending?: boolean; rects?: unknown[] }[]; designerCalls: string[]; themeCalls: string[] }
 type ViewerStubWindow = Window & { __viewerStub: ViewerStub; __pushViewerEvent: (event: unknown) => void; __mockArtifactPick: unknown };
 
 /** The mock has no viewer page: stand in for its commands, its event queue, and where its marks are. */
@@ -136,7 +152,7 @@ async function stubViewer(page: Page): Promise<void> {
   await page.getByTestId('artifact-viewer-webview').waitFor({ state: 'attached' });
   await page.evaluate(() => {
     const element = document.querySelector('[data-testid="artifact-viewer-webview"]') as HTMLElement & { executeJavaScript: (code: string) => Promise<unknown>; getWebContentsId: () => number };
-    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, shown: '', shownAll: [] as string[], returnedView: null as { x: number; y: number; zoom: number } | null, marksMoved: true, resets: 0, widthFits: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], toolKeys: [] as string[], picture: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
+    const state = { queued: [] as unknown[], waiter: null as ((events: unknown[]) => void) | null, setLiveCalls: 0, shows: 0, shown: '', shownAll: [] as string[], returnedView: null as { x: number; y: number; zoom: number } | null, marksMoved: true, resets: 0, widthFits: 0, fits: 0, focuses: 0, glides: [] as string[], tools: [] as string[], toolKeys: [] as string[], picture: [] as string[], designerCalls: [] as string[], themeCalls: [] as string[], marks: [] as { number: number; pending?: boolean }[] };
     const host = window as unknown as { __viewerStub: typeof state; __pushViewerEvent: (event: unknown) => void };
     host.__viewerStub = state;
     host.__pushViewerEvent = (event) => {
@@ -156,6 +172,9 @@ async function stubViewer(page: Page): Promise<void> {
         return Promise.resolve({ ok: true });
       }
       if (code.includes('.setLive(null)')) state.setLiveCalls += 1;
+      const designer = /\.setDesignerWorking\((.*)\)$/.exec(code);
+      if (designer) state.designerCalls.push(designer[1]);
+      if (code.includes('.setTheme(')) state.themeCalls.push(code);
       if (code.includes('.reset(')) {
         state.resets += 1;
         return Promise.resolve({ x: 0, y: 0, zoom: 1 });
@@ -199,6 +218,61 @@ async function stubViewer(page: Page): Promise<void> {
     };
     element.dispatchEvent(new Event('dom-ready'));
   });
+}
+
+/** A second project to switch to. */
+const OTHER_PROJECT = `
+  window.__mockPreConfigure(function (state) {
+    var timestamp = new Date().toISOString();
+    // A task with no project shows on every board of the mock.
+    state.tasks.forEach(function (task) { task.projectId = '${PROJECT_ID}'; });
+    state.projects.push({ id: 'proj-other', name: 'Other', path: '/mock/other', github_url: null, default_agent: 'claude', last_opened: timestamp, created_at: timestamp });
+    return { currentProjectId: '${PROJECT_ID}' };
+  });
+`;
+
+async function switchProject(page: Page, projectId: string): Promise<void> {
+  await page.evaluate((id) =>
+    (window as unknown as { __zustandStores: { project: { getState: () => { openProject: (project: string) => Promise<void> } } } }).__zustandStores.project.getState().openProject(id), projectId);
+}
+
+/** An open Browser pane is what makes a project switch keep the task window mounted, out of sight. */
+async function keepWindowOnSwitch(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const stores = (window as unknown as { __zustandStores: { session: { getState: () => { setBrowserOpen: (taskId: string, open: boolean) => void } } } }).__zustandStores;
+    stores.session.getState().setBrowserOpen('task-art', true);
+  });
+}
+
+type SignWindow = Window & { __signSeen?: { frames: number; below: number[]; transitions: number } };
+
+/** Note every frame of the sign from here on, since a 200ms fade would be over before a check could look. */
+async function watchSign(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const host = window as unknown as SignWindow;
+    const watching = host.__signSeen !== undefined;
+    host.__signSeen = { frames: 0, below: [], transitions: 0 };
+    if (watching) return;
+    const look = () => {
+      const seen = host.__signSeen;
+      if (!seen) return;
+      for (const element of document.querySelectorAll('.kng-designer-sign')) {
+        seen.frames += 1;
+        const opacity = Number(getComputedStyle(element).opacity);
+        if (opacity < 1) seen.below.push(opacity);
+        seen.transitions += element.getAnimations().filter((animation) => animation instanceof CSSTransition).length;
+      }
+      requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  });
+}
+
+/** The sign was drawn at full strength in every frame watched: no fade in. */
+async function expectSignAtOnce(page: Page): Promise<void> {
+  const seen = () => page.evaluate(() => (window as unknown as SignWindow).__signSeen);
+  await expect.poll(async () => (await seen())?.frames ?? 0).toBeGreaterThan(40);
+  expect(await seen()).toMatchObject({ below: [], transitions: 0 });
 }
 
 /** A move made by something other than a drag, as an automation or an agent makes one. */
@@ -333,7 +407,8 @@ test.describe('Artifacts view', () => {
         original: { kind: 'web', url: 'https://example.com/checkout', file: 'index.html', bytes: 10, savedAt: '2026-12-01T10:00:00.000Z' },
         versions: [], nextVersion: 1, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z',
       }],
-    });
+      // A Designer at work, for the edge a live page has to draw for itself (#1526).
+    }, designAgentSeed('thinking', true));
     const retakes = () => page.evaluate(() => ((window as unknown as { __mockRetakeOriginalCalls?: unknown[] }).__mockRetakeOriginalCalls ?? []).length);
     const GUEST_ID = 4242;
 
@@ -373,6 +448,8 @@ test.describe('Artifacts view', () => {
 
     await test.step('the Live chip leaves live', async () => {
       await goLive();
+      // The live page covers the canvas's edge, so it draws one of its own.
+      await expect(overlay.getByTestId('artifacts-designer-edge')).toHaveAttribute('data-working', 'true');
       await page.getByTestId('artifact-live-link-chip').click();
       await expect(overlay).toHaveCount(0);
       await expect.poll(retakes).toBe(3);
@@ -563,8 +640,8 @@ test.describe('Artifacts view', () => {
       ])};
     });`;
 
-    async function openLinkedTask(seed: Record<string, unknown> = {}): Promise<Page> {
-      const page = await openTaskWindow(seed, LINKS_SCRIPT);
+    async function openLinkedTask(seed: Record<string, unknown> = {}, extraScript = ''): Promise<Page> {
+      const page = await openTaskWindow(seed, LINKS_SCRIPT + extraScript);
       await page.getByTestId('artifacts-view-toggle').click();
       await expect(overview(page)).toBeVisible();
       return page;
@@ -572,7 +649,7 @@ test.describe('Artifacts view', () => {
 
     test('a click opens the link at once, and a copy that ends late moves nothing on screen', async () => {
       test.setTimeout(45_000);
-      const page = await openLinkedTask();
+      const page = await openLinkedTask({}, designAgentSeed('thinking', true));
 
       await test.step('the link shows its name, the way back and a spinner, and nothing that needs a copy', async () => {
         await hold(page, FIRST);
@@ -584,6 +661,9 @@ test.describe('Artifacts view', () => {
         }
         // The way back to the agent needs no copy, so it shows while the link loads (#1489).
         await expect(page.getByTestId('artifacts-view-agent')).toBeVisible();
+        // The Designer works while the link opens, and the sign says so (#1526).
+        await expect(opening(page).getByTestId('artifacts-designer-dots')).toHaveAttribute('data-working', 'true');
+        await expect(opening(page).getByTestId('artifacts-designer-edge')).toHaveAttribute('data-working', 'true');
       });
 
       await test.step('Back works while it loads, its card spins, and New canvas stays usable', async () => {
@@ -630,7 +710,7 @@ test.describe('Artifacts view', () => {
 
     test('a link that can\'t be opened shows its live page, and leaving it copies again only once the page has moved', async () => {
       test.setTimeout(45_000);
-      const page = await openLinkedTask();
+      const page = await openLinkedTask({}, designAgentSeed('thinking', true));
       await plan(page, FIRST, { unopened: true });
       // The cover's 3 s cap is held back, so only the page's own events can lift the cover until a step lets it run.
       await holdCoverCap(page);
@@ -641,6 +721,8 @@ test.describe('Artifacts view', () => {
         await expect(page.getByTestId('artifact-live-link-webview')).toHaveAttribute('src', FIRST);
         await expect(page.getByTestId('artifact-live-link-webview')).toHaveAttribute('partition', 'persist:kng-projartifactsview-taskart');
         expect(await listed(page)).toBe(0);
+        // The live page covers the view's edge, so it draws one of its own (#1526).
+        await expect(live(page).getByTestId('artifacts-designer-edge')).toHaveAttribute('data-working', 'true');
       });
 
       await test.step('the app\'s own surface covers the page until it has loaded, so no white box shows', async () => {
@@ -1329,9 +1411,9 @@ test.describe('Artifacts view', () => {
       await expect(draw).toHaveAttribute('aria-pressed', 'true');
       await expect(select).toHaveAttribute('aria-pressed', 'false');
       await expect.poll(sentTool).toBe('draw');
-      // A tip only teaches the tool's key: the button's icon and word say what it does.
-      await expect(draw).toHaveAccessibleDescription('Hotkey (1)');
-      await expect(select).toHaveAccessibleDescription('Hotkey (2)');
+      // Each tip is the button's word and its key (#1523), and only the key is read out after the name.
+      await expect(draw).toHaveAccessibleDescription('1');
+      await expect(select).toHaveAccessibleDescription('2');
       // Select took Box's drag, so there is no third tool.
       await expect(page.getByTestId('artifact-tool-box')).toHaveCount(0);
       await draw.click();
@@ -1358,6 +1440,65 @@ test.describe('Artifacts view', () => {
       // Left on Draw, as later tests expect a canvas to open.
       await page.getByTestId('artifacts-view').press('1');
       await expect.poll(sentTool).toBe('draw');
+    });
+
+    await test.step('turning a tool off, or swapping it, drops a waiting mark with nothing typed, and keeps one with a note (#1508)', async () => {
+      const draw = page.getByTestId('artifact-tool-draw');
+      const select = page.getByTestId('artifact-tool-select');
+      const pendingMarks = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.marks.filter((mark) => mark.pending).length);
+      // A stroke, then Select: the stroke goes with its empty field, and nobody is asked.
+      await push({ type: 'stroke', board: 0, boardTitle: 'Pricing', points: [{ x: 10, y: 300 }, { x: 110, y: 340 }], boardWidth: 1280, boardHeight: 800 });
+      await expect(markField).toBeFocused();
+      await select.click();
+      await expect(select).toHaveAttribute('aria-pressed', 'true');
+      await expect(markField).toHaveCount(0);
+      await expect.poll(pendingMarks).toBe(0);
+      // A pick, then Select off.
+      await pick('nav');
+      await select.click();
+      await expect(select).toHaveAttribute('aria-pressed', 'false');
+      await expect(markField).toHaveCount(0);
+      await expect.poll(pendingMarks).toBe(0);
+      // A pick with a note typed stays across a swap to Draw.
+      await select.click();
+      await pick('header');
+      await markField.fill('Keep me');
+      await draw.click();
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      await expect(markField).toHaveValue('Keep me');
+      await markField.press('Escape');
+      await expect(markField).toHaveCount(0);
+      await expect(notes).toHaveCount(1);
+    });
+
+    await test.step('a tool hotkey, and Play, drop a waiting mark with nothing typed, as the toolbar buttons do (#1508)', async () => {
+      const draw = page.getByTestId('artifact-tool-draw');
+      const select = page.getByTestId('artifact-tool-select');
+      const pendingMarks = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.marks.filter((mark) => mark.pending).length);
+      const stroke = () => push({ type: 'stroke', board: 0, boardTitle: 'Pricing', points: [{ x: 10, y: 300 }, { x: 110, y: 340 }], boardWidth: 1280, boardHeight: 800 });
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+
+      // The hotkey for the other tool, pressed with the keyboard out of the field.
+      await stroke();
+      await expect(markField).toBeFocused();
+      await markField.blur();
+      await page.getByTestId('artifacts-view').press('2');
+      await expect(select).toHaveAttribute('aria-pressed', 'true');
+      await expect(markField).toHaveCount(0);
+      await expect.poll(pendingMarks).toBe(0);
+      await page.getByTestId('artifacts-view').press('1');
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+
+      // Play hands the page its input, so the lit tool goes off and the empty field goes with it.
+      await stroke();
+      await expect(markField).toBeFocused();
+      await push({ type: 'live', board: 0 });
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      await expect(markField).toHaveCount(0);
+      await expect.poll(pendingMarks).toBe(0);
+      await push({ type: 'live', board: null });
+      await draw.click();
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
     });
 
     await test.step('the zoom control: the percentage goes to 100%, and one fit at a time stays lit until a drag or a second click', async () => {
@@ -1402,6 +1543,60 @@ test.describe('Artifacts view', () => {
         const { resets, widthFits, fits } = (window as unknown as ViewerStubWindow).__viewerStub;
         return { resets, widthFits, fits };
       })).toEqual({ resets: 2, widthFits: 1, fits: 2 });
+    });
+
+    await test.step('3, 4 and 5 press the zoom control, from the view and from the canvas, and a digit typed in the field is text (#1523)', async () => {
+      const percent = page.getByTestId('artifact-zoom-value');
+      const fitWidth = page.getByTestId('artifact-fit-width');
+      const fitView = page.getByTestId('artifact-fit-view');
+      const view = page.getByTestId('artifacts-view');
+      const pressCounts = () => page.evaluate(() => {
+        const { resets, widthFits, fits } = (window as unknown as ViewerStubWindow).__viewerStub;
+        return { resets, widthFits, fits };
+      });
+      await expect(page.getByTestId('artifact-zoom-percent')).toHaveAccessibleDescription('Reset zoom to 100% (3)');
+      // The fits' tips repeat their names, so only the key is read out.
+      await expect(fitWidth).toHaveAccessibleDescription('4');
+      await expect(fitView).toHaveAccessibleDescription('5');
+
+      await view.press('4');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'true');
+      await view.press('5');
+      await expect(fitView).toHaveAttribute('aria-pressed', 'true');
+      await view.press('3');
+      await expect(percent).toHaveText('100%');
+      await expect(fitView).toHaveAttribute('aria-pressed', 'false');
+
+      // Ctrl+0 resets with the keyboard in the app too, not only inside the canvas's page.
+      await view.press('4');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'true');
+      await view.press('ControlOrMeta+0');
+      await expect(percent).toHaveText('100%');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'false');
+
+      // A key pressed in the canvas's own page comes back as an event. A lit fit turns off.
+      await push({ type: 'zoomKey', zoom: 'width' });
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'true');
+      await push({ type: 'zoomKey', zoom: 'width' });
+      await expect(percent).toHaveText('100%');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'false');
+
+      const before = await pressCounts();
+      await field.press('5');
+      await expect(field).toHaveValue('5');
+      expect(await pressCounts()).toEqual(before);
+      await field.fill('');
+      await field.blur();
+
+      // A held key acts once: the second press of a pair is a repeat.
+      await view.focus();
+      await page.keyboard.down('5');
+      await page.keyboard.down('5');
+      await page.keyboard.up('5');
+      await expect(fitView).toHaveAttribute('aria-pressed', 'true');
+      expect(await pressCounts()).toEqual({ ...before, fits: before.fits + 1 });
+      await view.press('3');
+      await expect(percent).toHaveText('100%');
     });
 
     await test.step('a stroke takes the keyboard, and a save landing while the person types moves no key (#1482)', async () => {
@@ -1780,6 +1975,29 @@ test.describe('Artifacts view', () => {
       await expect(page.getByTestId('artifact-zoom-value')).toHaveText('120%');
     });
 
+    await test.step('5 fits every card and turns a lit fit off, and 3 goes to 100% (#1523)', async () => {
+      const zoomValue = page.getByTestId('artifact-zoom-value');
+      await page.keyboard.press('5');
+      await expect(canvas).toHaveAttribute('data-fitted', 'true');
+      await page.keyboard.press('5');
+      await expect(canvas).toHaveAttribute('data-fitted', 'false');
+      await expect(zoomValue).toHaveText('100%');
+      await page.keyboard.press('Control+=');
+      await expect(zoomValue).toHaveText('120%');
+      await page.keyboard.press('3');
+      await expect(zoomValue).toHaveText('100%');
+      // A held 5 acts once: the second keydown is a repeat. One repeat, since a second would flip the fit back.
+      await page.keyboard.down('5');
+      await expect(canvas).toHaveAttribute('data-fitted', 'true');
+      await page.keyboard.down('5');
+      await page.keyboard.up('5');
+      // Read once: the canvas writes this as it handles the key.
+      expect(await canvas.getAttribute('data-fitted')).toBe('true');
+      await page.keyboard.press('5');
+      await expect(canvas).toHaveAttribute('data-fitted', 'false');
+      await expect(zoomValue).toHaveText('100%');
+    });
+
     await test.step('a click opens the card', async () => {
       await page.getByTestId('artifact-fit-view').click();
       await cards.nth(5).click();
@@ -1787,33 +2005,19 @@ test.describe('Artifacts view', () => {
     });
   });
 
-  test('the agent bar: its mark and name, a slide open, a drag that every task remembers, then the task agent, then no agent', async () => {
+  test('the agent bar and the button\'s Designer badge: its state on the button with the view closed and in the bar with it open, a slide open, a drag that every task remembers, then the task agent, then no agent', async () => {
     test.setTimeout(60_000);
-    // A running Design agent for this task: transient, its own task id, named by designAgentFor.
-    const designAgentSeed = `
-      window.__mockPreConfigure(function (state) {
-        state.sessions.push({
-          id: 'sess-design', taskId: 'design-agent-1', projectId: '${PROJECT_ID}', pid: 9200, status: 'running',
-          shell: 'bash', cwd: '/mock/artifacts-view', startedAt: new Date().toISOString(), exitCode: null,
-          resuming: false, transient: true, designAgentFor: 'task-art', permissionMode: 'bypassPermissions',
-        });
-        state.activityCache['sess-design'] = 'idle';
-        return {};
-      });
-    `;
-    const page = await openTaskWindow(true, designAgentSeed);
+    const page = await openTaskWindow(true, designAgentSeed());
     const endSession = (sessionId: string) => page.evaluate((endedId) => {
       const stores = (window as unknown as { __zustandStores: { session: { setState: (update: (state: { sessions: Array<{ id: string; status: string }> }) => object) => void } } }).__zustandStores;
       stores.session.setState((state) => ({
         sessions: state.sessions.map((session) => (session.id === endedId ? { ...session, status: 'exited' } : session)),
       }));
     }, sessionId);
-    await page.getByTestId('artifacts-view-toggle').click();
-    await page.getByTestId('artifacts-view-card').first().click();
-
+    const toggle = page.getByTestId('artifacts-view-toggle');
+    const badge = page.getByTestId('artifacts-designer-state');
     const handle = page.getByTestId('artifact-agent-drawer-handle');
     const body = page.getByTestId('artifact-agent-drawer-body');
-    const mark = page.getByTestId('artifact-agent-drawer-mark');
     const runsOn = page.getByTestId('artifact-agent-drawer-runs-on').locator('span');
     const setActivity = (sessionId: string, activity: string) => page.evaluate(([id, value]) => {
       const stores = (window as unknown as { __zustandStores: { session: { setState: (update: (state: { sessionActivity: Record<string, string> }) => object) => void } } }).__zustandStores;
@@ -1831,10 +2035,61 @@ test.describe('Artifacts view', () => {
       }));
     }, patch);
 
-    await test.step('a Design agent nobody messaged shows no bar, unless it waits on a person', async () => {
+    await test.step('with the view closed, the button says whether the Designer works or waits, and its tip does not change', async () => {
+      // Nobody has messaged this one yet.
+      await expect(badge).toHaveAttribute('data-badge', 'attention');
+      await expect(toggle).toHaveAccessibleName('Toggle artifacts, Designer waiting');
+      // The tip keeps to the action and its hotkey, the same with a Designer and without one.
+      await expect(toggle).toHaveAccessibleDescription(/^Show artifacts/);
+      const tip = await toggle.getAttribute('aria-description') ?? '';
+      await setActivity('sess-design', 'thinking');
+      await expect(badge).toHaveAttribute('data-badge', 'running');
+      await expect(toggle).toHaveAccessibleName('Toggle artifacts, Designer working');
+      await expect(toggle).toHaveAccessibleDescription(tip);
+      // Motion means something works, on this badge as on the Browser button's (#1518).
+      const runningAnimations = () => badge.evaluate((element) => element.getAnimations({ subtree: true }).length);
+      await expect.poll(runningAnimations).toBe(1);
+      await setActivity('sess-design', 'idle');
+      await expect(badge).toHaveAttribute('data-badge', 'attention');
+      await expect.poll(runningAnimations).toBe(0);
+      await patchDesignSession({ status: 'exited' });
+      await expect(badge).toHaveCount(0);
+      await expect(toggle).toHaveAccessibleName('Toggle artifacts');
+      await expect(toggle).toHaveAccessibleDescription(tip);
+      await patchDesignSession({ status: 'running' });
+      await expect(badge).toHaveAttribute('data-badge', 'attention');
+    });
+
+    await test.step('the edit form\'s bar has its own button, with the same badge and name', async () => {
+      const dialog = page.getByTestId('task-detail-dialog');
+      await dialog.getByRole('button', { name: 'Actions', exact: true }).click();
+      await page.getByRole('menu').getByRole('button', { name: 'Edit' }).click();
+      // Only the form's bar has this divider, so what is read below is the form's button.
+      const formBar = page.getByTestId('task-detail-titlebar').filter({ has: page.getByTestId('edit-titlebar-divider') });
+      const formToggle = formBar.getByTestId('artifacts-view-toggle');
+      const formBadge = formBar.getByTestId('artifacts-designer-state');
+      await expect(formBadge).toHaveAttribute('data-badge', 'attention');
+      await expect(formToggle).toHaveAccessibleName('Toggle artifacts, Designer waiting');
+      await setActivity('sess-design', 'thinking');
+      await expect(formBadge).toHaveAttribute('data-badge', 'running');
+      await expect(formToggle).toHaveAccessibleName('Toggle artifacts, Designer working');
+      await setActivity('sess-design', 'idle');
+      await expect(formBadge).toHaveAttribute('data-badge', 'attention');
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(formBar).toHaveCount(0);
+      await expect(badge).toHaveAttribute('data-badge', 'attention');
+    });
+
+    const mark = handle.locator('[data-mark]');
+    const designerSays = (state: 'waiting' | 'working') => expect(toggle).toHaveAccessibleName(`Toggle artifacts, Designer ${state}`);
+    await toggle.click();
+    await page.getByTestId('artifacts-view-card').first().click();
+
+    await test.step('a Design agent nobody messaged shows no bar, unless it waits on a person, and the button says it waits', async () => {
       await setDesignAgent({ agent: 'claude', model: 'haiku', effort: 'low' });
       await expect(page.getByTestId('artifact-notes-input')).toHaveAttribute('placeholder', 'Send a message to the Designer');
       await expect(handle).toHaveCount(0);
+      await designerSays('waiting');
       // It was asked for as the canvas opened, before any message, and again once the task has its worktree.
       const warmsAskedFor = () => page.evaluate(() => (window as unknown as { __mockArtifactWarms?: string[] }).__mockArtifactWarms);
       await expect.poll(warmsAskedFor).toEqual(['task-art']);
@@ -1846,7 +2101,8 @@ test.describe('Artifacts view', () => {
       });
       await expect.poll(warmsAskedFor).toEqual(['task-art', 'task-art']);
       await setActivity('sess-design', 'permission');
-      await expect(mark).toHaveAttribute('data-mark', 'agent-question');
+      await expect(handle).toBeVisible();
+      await designerSays('waiting');
       await setActivity('sess-design', 'idle');
       await expect(handle).toHaveCount(0);
       await patchDesignSession({ startStalled: true });
@@ -1855,11 +2111,21 @@ test.describe('Artifacts view', () => {
       await expect(handle).toHaveCount(0);
     });
 
-    await test.step('once messaged, the handle names the agent and wears the board mark for its state', async () => {
+    await test.step('once messaged, the handle names the agent behind its mark, and the button has no badge while the view is open', async () => {
       await patchDesignSession({ hasUserInput: true });
       await setActivity('sess-design', 'thinking');
       await expect(handle).toContainText('Designer');
       await expect(handle).toHaveAttribute('aria-expanded', 'false');
+      await designerSays('working');
+      await expect(badge).toHaveCount(0);
+      await expect(mark).toHaveAttribute('data-mark', 'agent-working');
+      await expect(mark).toHaveClass(/text-active/);
+      await setActivity('sess-design', 'permission');
+      await expect(mark).toHaveAttribute('data-mark', 'agent-question');
+      await expect(mark).toHaveClass(/text-attention/);
+      await setActivity('sess-design', 'idle');
+      await expect(mark).toHaveAttribute('data-mark', 'agent-idle');
+      await setActivity('sess-design', 'thinking');
       await expect(mark).toHaveAttribute('data-mark', 'agent-working');
       await expect(body).toHaveCount(0);
     });
@@ -1875,9 +2141,53 @@ test.describe('Artifacts view', () => {
       await expect(runsOn).toHaveText(['Claude', 'Haiku 5.5', 'medium', 'Bypass']);
     });
 
+    const turnTime = page.getByTestId('artifact-agent-drawer-turn-time');
+    const secondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+
+    await test.step('how long its turn takes: nothing before the first, a count while one runs, then its length until the next', async () => {
+      await expect(turnTime).toHaveCount(0);
+      // Read loosely: the count goes on while the test looks at it.
+      await patchDesignSession({ designAgentTurnStartedAt: secondsAgo(125) });
+      await expect(turnTime).toHaveText(/^2m \d+s$/);
+      await expect(turnTime).toHaveAccessibleDescription('This turn');
+      const first = await turnTime.textContent() ?? '';
+      await expect(turnTime).not.toHaveText(first);
+
+      await patchDesignSession({ designAgentTurnStartedAt: undefined, designAgentLastTurnMs: 760_000 });
+      await expect(turnTime).toHaveText('12m 40s');
+      await expect(turnTime).toHaveAccessibleDescription('Last turn');
+
+      await patchDesignSession({ designAgentTurnStartedAt: secondsAgo(0), designAgentLastTurnMs: undefined });
+      await expect(turnTime).toHaveText(/^\d+s$/);
+      await expect(turnTime).toHaveAccessibleDescription('This turn');
+      await patchDesignSession({ designAgentTurnStartedAt: undefined, designAgentLastTurnMs: 760_000 });
+    });
+
+    await test.step('the time sits right after the pills, and in a narrow bar they give way and it stays whole', async () => {
+      const measure = () => handle.evaluate((element) => {
+        const box = (testId: string) => {
+          const found = element.querySelector(`[data-testid="${testId}"]`);
+          if (!found) throw new Error(`no ${testId}`);
+          return found.getBoundingClientRect();
+        };
+        const pills = box('artifact-agent-drawer-runs-on');
+        const time = box('artifact-agent-drawer-turn-time');
+        return { pillsWidth: pills.width, gap: time.left - pills.right, timeWidth: time.width, roomAfter: element.getBoundingClientRect().right - time.right };
+      });
+      const wide = await measure();
+      expect(wide.gap).toBeGreaterThan(4);
+      expect(wide.gap).toBeLessThan(8);
+      await handle.evaluate((element) => { element.style.width = '300px'; });
+      const narrow = await measure();
+      expect(narrow.pillsWidth).toBeLessThan(wide.pillsWidth - 1);
+      expect(Math.abs(narrow.timeWidth - wide.timeWidth)).toBeLessThan(1);
+      expect(narrow.roomAfter).toBeGreaterThan(0);
+      await handle.evaluate((element) => { element.style.width = ''; });
+    });
+
     await test.step('it works from the moment the first message is sent, with no wait on the person before it starts', async () => {
       await setActivity('sess-design', 'idle');
-      await expect(mark).toHaveAttribute('data-mark', 'agent-idle');
+      await designerSays('waiting');
       await patchDesignSession({ hasUserInput: false });
       await expect(handle).toHaveCount(0);
       await page.evaluate(() => {
@@ -1891,26 +2201,30 @@ test.describe('Artifacts view', () => {
       });
       await page.getByTestId('artifact-notes-input').fill('Bigger title');
       await page.getByTestId('artifact-notes-input').press('Enter');
+      await expect(handle).toBeVisible();
+      await designerSays('working');
+      // Its activity still reads as idle here, and the mark says it works all the same.
       await expect(mark).toHaveAttribute('data-mark', 'agent-working');
-      await expect(mark).toHaveClass(/text-active/);
+      await expect(mark).toHaveAccessibleName('Working');
       // A question of its own still shows.
       await setActivity('sess-design', 'permission');
-      await expect(mark).toHaveAttribute('data-mark', 'agent-question');
+      await designerSays('waiting');
       await setActivity('sess-design', 'idle');
-      await expect(mark).toHaveAttribute('data-mark', 'agent-working');
-      // Every mark it draws from here, so one frame of the envelope between the send landing and the turn starting fails.
-      await mark.evaluate((element) => {
-        const target = window as unknown as { __marksSeen: string[] };
-        target.__marksSeen = [];
-        new MutationObserver(() => target.__marksSeen.push(element.getAttribute('data-mark') ?? '')).observe(element, { attributes: true, attributeFilter: ['data-mark'] });
+      await designerSays('working');
+      // Every state it draws from here, so one frame of amber between the send landing and the turn starting fails.
+      // The button's name is watched, since it stays when the badge is taken down and drawn again.
+      await toggle.evaluate((element) => {
+        const target = window as unknown as { __namesSeen: string[] };
+        target.__namesSeen = [];
+        new MutationObserver(() => target.__namesSeen.push(element.getAttribute('aria-label') ?? '')).observe(element, { attributes: true, attributeFilter: ['aria-label'] });
       });
       // Main marks the session messaged as the paste goes in, before the send answers.
       await patchDesignSession({ hasUserInput: true });
       await page.evaluate(() => (window as unknown as { __openSendGate: () => void }).__openSendGate());
       await expect(page.getByTestId('artifact-notes-sending')).toHaveCount(0);
       await setActivity('sess-design', 'thinking');
-      await expect(mark).toHaveAttribute('data-mark', 'agent-working');
-      expect(await page.evaluate(() => (window as unknown as { __marksSeen: string[] }).__marksSeen)).toEqual([]);
+      await designerSays('working');
+      expect(await page.evaluate(() => (window as unknown as { __namesSeen: string[] }).__namesSeen)).toEqual([]);
       await setActivity('sess-design', 'idle');
       // Main says the turn that read the message ended, so nothing is on its way to the agent.
       await page.evaluate(() => {
@@ -1920,9 +2234,49 @@ test.describe('Artifacts view', () => {
         };
         target.__mockEndArtifactBuild({ ...target.__sentArtifact, taskId: 'task-art', sessionId: 'sess-design' });
       });
-      await expect(mark).toHaveAttribute('data-mark', 'agent-idle');
+      await designerSays('waiting');
       await setActivity('sess-design', 'thinking');
       await setDesignAgent(null);
+    });
+
+    await test.step('with the setting cleared, a message goes to the task\'s agent and the Designer still waits', async () => {
+      await setActivity('sess-design', 'idle');
+      await designerSays('waiting');
+      await page.evaluate(() => {
+        const target = window as unknown as { __openSendGate: () => void; __sentArtifact: { artifactId: string; projectId: string } | null; __namesSeen: string[] };
+        const gate = new Promise<void>((resolve) => { target.__openSendGate = resolve; });
+        target.__sentArtifact = null;
+        // The observer from the step above is still on the button.
+        target.__namesSeen = [];
+        window.electronAPI.localArtifacts.send = async (_taskId, input, projectId) => {
+          target.__sentArtifact = { artifactId: input.artifactId, projectId };
+          await gate;
+          return { outcome: 'sent', sessionId: 'sess-art' };
+        };
+      });
+      await page.getByTestId('artifact-notes-input').fill('Smaller title');
+      await page.getByTestId('artifact-notes-input').press('Enter');
+      // In flight, so the badge below is read while a message is on its way.
+      await expect(page.getByTestId('artifact-notes-sending')).toBeVisible();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __sentArtifact: object | null }).__sentArtifact)).not.toBeNull();
+      await designerSays('waiting');
+      await expect(toggle).toHaveAccessibleName('Toggle artifacts, Designer waiting');
+      await expect(page.getByTestId('artifact-notes-sending')).toBeVisible();
+      await page.evaluate(() => (window as unknown as { __openSendGate: () => void }).__openSendGate());
+      await expect(page.getByTestId('artifact-notes-sending')).toHaveCount(0);
+      await designerSays('waiting');
+      expect(await page.evaluate(() => (window as unknown as { __namesSeen: string[] }).__namesSeen)).toEqual([]);
+      await page.evaluate(() => {
+        const target = window as unknown as {
+          __sentArtifact: { artifactId: string; projectId: string };
+          __mockEndArtifactBuild: (event: object) => void;
+        };
+        target.__mockEndArtifactBuild({ ...target.__sentArtifact, taskId: 'task-art', sessionId: 'sess-art' });
+      });
+      await setActivity('sess-design', 'thinking');
+      await designerSays('working');
+      // The box names who takes the message, so a Designer at work that does not take it is not in it.
+      await expect(page.getByTestId('artifact-notes-input')).toHaveAttribute('placeholder', 'Send a message to the task\'s agent');
     });
 
     const bodyHeight = () => body.evaluate((element) => Math.round(element.getBoundingClientRect().height));
@@ -1982,15 +2336,13 @@ test.describe('Artifacts view', () => {
       await expect(page.getByTestId('artifact-timeline')).toHaveCount(0);
     });
 
-    await test.step('the mark follows the agent to a wait', async () => {
-      await setActivity('sess-design', 'permission');
-      await expect(mark).not.toHaveAttribute('data-mark', 'agent-working');
-      await expect(mark).toHaveClass(/text-attention/);
-    });
-
-    await test.step('when the Design agent ends, the bar is the task agent, closed', async () => {
+    await test.step('when the Design agent ends, the bar is the task agent, closed and with no mark, and the button names no Designer', async () => {
+      await designerSays('working');
       await endSession('sess-design');
+      await expect(toggle).toHaveAccessibleName('Toggle artifacts');
+      await expect(mark).toHaveCount(0);
       await expect(handle).toContainText("Task's agent");
+      await expect(turnTime).toHaveCount(0);
       await expect(runsOn).toHaveText(['Claude']);
       await expect(handle).toHaveAttribute('aria-expanded', 'false');
       await expect(body).toHaveCount(0);
@@ -2002,12 +2354,325 @@ test.describe('Artifacts view', () => {
       await endSession('sess-art');
       await expect(page.getByTestId('artifact-agent-drawer')).toHaveCount(0);
       await expect(page.getByTestId('artifact-no-agent')).toContainText('Set up an agent to draw or send notes');
+      // Nothing to mark, but the zoom keys still work (#1523).
+      const fitWidth = page.getByTestId('artifact-fit-width');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'false');
+      await page.getByTestId('artifacts-view').press('4');
+      await expect(fitWidth).toHaveAttribute('aria-pressed', 'true');
+      // With the keyboard in the canvas they work too: it is sent the zoom combos and no tool's.
+      await expect.poll(() => page.evaluate(() => {
+        const sent = (window as unknown as ViewerStubWindow).__viewerStub.toolKeys.at(-1);
+        if (sent === undefined) return 'none sent';
+        const { combos, zoom } = JSON.parse(sent) as { combos: object; zoom: object };
+        return { combos, zoom };
+      })).toEqual({ combos: {}, zoom: { reset: '3', width: '4', view: '5' } });
       await page.getByTestId('artifact-choose-agent').click();
       await expect.poll(() => page.evaluate(() => {
         const stores = (window as unknown as { __zustandStores: { config: { getState: () => { settingsOpen: boolean; lastSettingsTab: string | null } } } }).__zustandStores;
         const { settingsOpen, lastSettingsTab } = stores.config.getState();
         return { settingsOpen, lastSettingsTab };
       })).toEqual({ settingsOpen: true, lastSettingsTab: 'artifacts' });
+    });
+  });
+
+  test('while the Designer works the canvas has an edge and accent dots, and nothing of it is left once its turn ends (#1526)', async () => {
+    test.setTimeout(60_000);
+    const page = await openTaskWindow(TWO_ARTIFACTS, designAgentSeed('thinking', true));
+    const edge = page.getByTestId('artifacts-designer-edge');
+    const dots = page.getByTestId('artifacts-designer-dots');
+    const field = page.getByTestId('artifact-notes-input');
+    const pauseMark = page.getByTestId('header-toggle-session-btn').locator('[data-mark]');
+    const setActivity = (sessionId: string, activity: string) => page.evaluate(([id, value]) => {
+      const stores = (window as unknown as { __zustandStores: { session: { setState: (update: (state: { sessionActivity: Record<string, string> }) => object) => void } } }).__zustandStores;
+      stores.session.setState((state) => ({ sessionActivity: { ...state.sessionActivity, [id]: value } }));
+    }, [sessionId, activity]);
+    /** Every layer of the sign on screen: how opaque it is, and what moves in it. */
+    const sign = () => page.evaluate(() => [...document.querySelectorAll('.kng-designer-sign')].map((element) => ({
+      opacity: Number(getComputedStyle(element).opacity),
+      moving: element.getAnimations({ subtree: true }).map((animation) => animation.constructor.name),
+    })));
+    const layers = (count: number, opacity: number, moving: string[]) => Array.from({ length: count }, () => ({ opacity, moving }));
+    await page.evaluate(() => {
+      const stores = (window as unknown as { __zustandStores: { config: { setState: (update: (state: { config: { artifacts?: object } }) => object) => void } } }).__zustandStores;
+      stores.config.setState((state) => ({ config: { ...state.config, artifacts: { ...state.config.artifacts, designAgent: { agent: 'claude', model: null, effort: null } } } }));
+    });
+    await setActivity('sess-art', 'idle');
+
+    await test.step('a view opened with the Designer at work has the sign at once, on the overview too, with no fade in', async () => {
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(edge).toBeAttached();
+      await expect(dots).toBeAttached();
+      // The breath moves in its ::before, so the layers themselves stay at 1.
+      expect(await sign()).toEqual(layers(3, 1, ['CSSAnimation']));
+    });
+
+    await test.step('the overview\'s accent dots move with its gray ones', async () => {
+      const placeOf = (pseudo?: string) => dots.evaluate((element, name) => getComputedStyle(element, name).backgroundPosition, pseudo);
+      const before = await placeOf('::before');
+      await page.getByTestId('artifacts-overview-canvas').hover({ position: { x: 400, y: 400 } });
+      // The cards fit at 100%, so there is nowhere to pan to until they are bigger than the view.
+      await page.keyboard.down('Control');
+      await page.mouse.wheel(0, -200);
+      await page.keyboard.up('Control');
+      await expect.poll(() => placeOf('::before')).not.toBe(before);
+      const surface = await page.getByTestId('artifacts-overview-canvas').evaluate((element) => getComputedStyle(element).backgroundPosition);
+      expect(await placeOf('::before')).toBe(surface);
+    });
+
+    await test.step('an open artifact has the edge, and the message box says it in words', async () => {
+      await page.getByTestId('artifacts-view-card').first().click();
+      await expect(field).toHaveAttribute('placeholder', 'Designer is working. Send a message');
+      expect(await sign()).toEqual(layers(2, 1, ['CSSAnimation']));
+    });
+
+    await test.step('the edge covers the canvas and takes no pointer, and the floating controls are over it', async () => {
+      const hits = await edge.evaluate((element) => {
+        const box = element.getBoundingClientRect();
+        const at = (x: number, y: number) => document.elementFromPoint(x, y);
+        const isSign = (hit: Element | null) => hit === null || hit.closest('.kng-designer-sign') !== null;
+        const frame = document.querySelector('[data-testid="artifact-viewer-frame"]')?.getBoundingClientRect();
+        const drawer = document.querySelector('[data-testid="artifact-agent-drawer-handle"]')?.getBoundingClientRect();
+        return {
+          onSign: [at(box.left + 1, box.top + box.height / 2), at(box.left + box.width / 2, box.top + box.height / 2)].some(isSign),
+          coversCanvas: frame !== undefined && Math.abs(frame.width - box.width) < 1 && Math.abs(frame.height - box.height) < 1,
+          abovesDrawer: drawer !== undefined && box.bottom <= drawer.top + 1,
+        };
+      });
+      expect(hits).toEqual({ onSign: false, coversCanvas: true, abovesDrawer: true });
+      await field.click();
+      await expect(field).toBeFocused();
+    });
+
+    await test.step('the edge ends above the open terminal, and the Timeline sits inside it, on top', async () => {
+      const handle = page.getByTestId('artifact-agent-drawer-handle');
+      const boxOf = async (testId: string) => {
+        const box = await page.getByTestId(testId).boundingBox();
+        if (!box) throw new Error(`no box for ${testId}`);
+        return box;
+      };
+      await handle.click();
+      await expect(handle).toHaveAttribute('aria-expanded', 'true');
+      // How far the edge's bottom is from the bar's top, once the slide has ended.
+      const gapToBar = async () => {
+        const around = await boxOf('artifacts-designer-edge');
+        return Math.abs(around.y + around.height - (await boxOf('artifact-agent-drawer-handle')).y);
+      };
+      await expect.poll(gapToBar).toBeLessThan(6);
+      await handle.click();
+      await expect(handle).toHaveAttribute('aria-expanded', 'false');
+      // The gap is as small before the slide starts, so wait for the drawer to be gone.
+      await expect(page.getByTestId('artifact-agent-drawer-body')).toHaveCount(0);
+      await expect.poll(gapToBar).toBeLessThan(6);
+      // The one with three versions to step through.
+      await page.evaluate(() => (window as unknown as { __zustandStores: { session: { getState: () => { setArtifactsSelected: (taskId: string, artifactId: string) => void } } } })
+        .__zustandStores.session.getState().setArtifactsSelected('task-art', 'art-pricing'));
+      await stubViewer(page);
+      await page.getByTestId('artifacts-view-timeline').click();
+      await expect(page.getByTestId('artifact-timeline')).toBeVisible();
+      const around = await boxOf('artifacts-designer-edge');
+      const timeline = await boxOf('artifact-timeline');
+      expect(timeline.y + timeline.height).toBeLessThan(around.y + around.height);
+      expect(timeline.x).toBeGreaterThan(around.x);
+      const onTop = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('[data-testid="artifact-timeline"]') !== null, [timeline.x + timeline.width / 2, timeline.y + timeline.height / 2]);
+      expect(onTop).toBe(true);
+      expect(await sign()).toEqual(layers(2, 1, ['CSSAnimation']));
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('artifact-timeline')).toHaveCount(0);
+    });
+
+    await test.step('the Pause button is quiet while only the Designer works, and amber for the task agent\'s own prompt', async () => {
+      await expect(pauseMark).toHaveAttribute('data-mark', 'control-pause-idle');
+      await expect(pauseMark).toHaveClass(/text-fg-muted/);
+      await setActivity('sess-design', 'permission');
+      await expect(pauseMark).toHaveClass(/text-fg-muted/);
+      await setActivity('sess-design', 'thinking');
+      await setActivity('sess-art', 'permission');
+      await expect(pauseMark).toHaveClass(/text-attention/);
+      await setActivity('sess-art', 'thinking');
+      await expect(pauseMark).toHaveClass(/text-active/);
+      // Before the task's agent has reported anything, it reads as a turn that ended, with its ring.
+      await page.evaluate(() => {
+        const stores = (window as unknown as { __zustandStores: { session: { setState: (update: (state: { sessionActivity: Record<string, string> }) => object) => void } } }).__zustandStores;
+        stores.session.setState((state) => ({
+          sessionActivity: Object.fromEntries(Object.entries(state.sessionActivity).filter(([sessionId]) => sessionId !== 'sess-art')),
+        }));
+      });
+      await expect(pauseMark).toHaveAttribute('data-mark', 'control-pause-idle');
+      await expect(pauseMark).toHaveClass(/text-fg-muted/);
+      await setActivity('sess-art', 'idle');
+      await expect(pauseMark).toHaveClass(/text-fg-muted/);
+    });
+
+    /** What the viewer page was told each time, as `<working>, <motion reduced>`. */
+    const told = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.designerCalls);
+    const lastTold = async () => (await told()).at(-1);
+    const setAnimations = (enabled: boolean) => page.evaluate((value) => {
+      const stores = (window as unknown as { __zustandStores: { config: { setState: (update: (state: { config: object }) => object) => void } } }).__zustandStores;
+      stores.config.setState((state) => ({ config: { ...state.config, animationsEnabled: value } }));
+    }, enabled);
+
+    await test.step('the viewer page is told when the Designer stops or starts, and again after it loads again', async () => {
+      await expect.poll(lastTold).toBe('true, false');
+      await setActivity('sess-design', 'idle');
+      await expect.poll(lastTold).toBe('false, false');
+      await setActivity('sess-design', 'thinking');
+      await expect.poll(lastTold).toBe('true, false');
+      // Nothing changes but the page itself, as after a crash.
+      const before = (await told()).length;
+      await page.getByTestId('artifact-viewer-webview').evaluate((element) => element.dispatchEvent(new Event('dom-ready')));
+      await expect.poll(async () => (await told()).slice(before)).toEqual(['true, false']);
+    });
+
+    await test.step('the app\'s accent reaches the viewer page, in its address and with its theme', async () => {
+      const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim());
+      expect(accent).not.toBe('');
+      const address = await page.getByTestId('artifact-viewer-webview').getAttribute('src');
+      expect(new URL(address ?? '').searchParams.get('accent')).toBe(accent);
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.themeCalls.at(-1) ?? ''))
+        .toContain(`"accent":${JSON.stringify(accent)}`);
+    });
+
+    /** Set the Designer's activity and read what moves as soon as the sign has heard, all in the page. */
+    const flipAndRead = (activity: string) => page.evaluate(async (value) => {
+      const stores = (window as unknown as { __zustandStores: { session: { setState: (update: (state: { sessionActivity: Record<string, string> }) => object) => void } } }).__zustandStores;
+      stores.session.setState((state) => ({ sessionActivity: { ...state.sessionActivity, 'sess-design': value } }));
+      const signLayers = () => [...document.querySelectorAll('.kng-designer-sign')];
+      const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const expected = value === 'thinking' ? 'true' : 'false';
+      for (let frame = 0; frame < 20 && signLayers().some((layer) => layer.getAttribute('data-working') !== expected); frame += 1) await nextFrame();
+      await nextFrame();
+      return signLayers().map((layer) => {
+        const animations = layer.getAnimations({ subtree: true });
+        return {
+          working: layer.getAttribute('data-working'),
+          breathing: animations.some((animation) => animation instanceof CSSAnimation),
+          fading: animations.some((animation) => animation instanceof CSSTransition),
+        };
+      });
+    }, activity);
+
+    await test.step('the breath runs on under the fade out, then stops', async () => {
+      const goingOut = { working: 'false', breathing: true, fading: true };
+      expect(await flipAndRead('idle')).toEqual([goingOut, goingOut]);
+      await expect.poll(sign).toEqual(layers(2, 0, []));
+      await setActivity('sess-design', 'thinking');
+      await expect.poll(sign).toEqual(layers(2, 1, ['CSSAnimation']));
+    });
+
+    await test.step('Animations off: the same sign, still, and the viewer page is told', async () => {
+      await setAnimations(false);
+      await expect.poll(sign).toEqual(layers(2, 1, []));
+      await expect.poll(lastTold).toBe('true, true');
+    });
+
+    await test.step('a Designer that started with Animations off breathes in step once they are on', async () => {
+      await setActivity('sess-design', 'idle');
+      // Gone altogether, so the breath below is a new one that nothing has put in step yet.
+      await expect(page.locator('.kng-designer-sign[data-breathes]')).toHaveCount(0);
+      await setActivity('sess-design', 'thinking');
+      await expect.poll(sign).toEqual(layers(2, 1, []));
+      await setAnimations(true);
+      await expect.poll(lastTold).toBe('true, false');
+      // How far each layer's breath starts from a whole number of 5000ms breaths on the wall clock.
+      const offBeat = () => page.evaluate(() => [...document.querySelectorAll('.kng-designer-sign')].map((layer) => {
+        const startTime = layer.getAnimations({ subtree: true }).find((animation) => animation instanceof CSSAnimation)?.startTime;
+        if (typeof startTime !== 'number') return Number.POSITIVE_INFINITY;
+        const past = (performance.timeOrigin + startTime) % 5000;
+        return Math.min(past, 5000 - past);
+      }));
+      await expect.poll(async () => Math.max(...await offBeat())).toBeLessThan(5);
+      expect(await offBeat()).toHaveLength(2);
+    });
+
+    await test.step('reduced motion, as the web build hears it: still, and it goes at once', async () => {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await expect.poll(sign).toEqual(layers(2, 1, []));
+      const gone = { working: 'false', breathing: false, fading: false };
+      expect(await flipAndRead('idle')).toEqual([gone, gone]);
+      await setActivity('sess-design', 'thinking');
+      await page.emulateMedia({ reducedMotion: null });
+      await expect.poll(sign).toEqual(layers(2, 1, ['CSSAnimation']));
+    });
+
+    await test.step('a question ends it, as a finished turn does, and then nothing moves', async () => {
+      for (const activity of ['permission', 'idle']) {
+        await setActivity('sess-design', 'thinking');
+        await expect(field).toHaveAttribute('placeholder', 'Designer is working. Send a message');
+        await expect.poll(async () => (await sign()).map((layer) => layer.opacity)).toEqual([1, 1]);
+        await setActivity('sess-design', activity);
+        await expect(field).toHaveAttribute('placeholder', 'Send a message to the Designer');
+        await expect.poll(sign, { message: activity }).toEqual(layers(2, 0, []));
+      }
+      await expect(pauseMark).toHaveClass(/text-attention/);
+    });
+
+    await test.step('the task\'s own agent never draws it', async () => {
+      await setActivity('sess-art', 'thinking');
+      await expect(pauseMark).toHaveClass(/text-active/);
+      expect(await sign()).toEqual(layers(2, 0, []));
+      await expect(field).toHaveAttribute('placeholder', 'Send a message to the Designer');
+    });
+  });
+
+  test('a task in a window of its own has the sign too (#1526)', async () => {
+    await waitForViteReady(VITE_URL);
+    const browser = await chromium.launch({ headless: true });
+    browsers.push(browser);
+    const page = await (await browser.newContext({ viewport: { width: 1200, height: 820 } })).newPage();
+    await page.addInitScript({ path: MOCK_SCRIPT });
+    await page.addInitScript(preConfigScript(TWO_ARTIFACTS));
+    await page.addInitScript(designAgentSeed('thinking', true));
+    await page.addInitScript(`
+      window.electronAPI.popOut.descriptor = { kind: 'task-detail', params: {
+        taskId: 'task-art', projectId: '${PROJECT_ID}', taskDisplayId: 1, taskTitle: 'Artifacts task', artifactsView: true,
+      } };
+    `);
+    await gotoVite(page, VITE_URL);
+    await expect(page.getByTestId('artifacts-designer-edge')).toHaveAttribute('data-working', 'true');
+    await expect(page.getByTestId('artifact-agent-drawer-handle').locator('[data-mark]')).toHaveAttribute('data-mark', 'agent-working');
+    await expect(page.getByTestId('artifacts-designer-state')).toHaveCount(0);
+  });
+
+  test('an empty overview has the sign too (#1526)', async () => {
+    const page = await openTaskWindow(false, designAgentSeed('thinking', true));
+    await page.getByTestId('artifacts-view-toggle').click();
+    await expect(page.getByTestId('artifacts-view-empty')).toBeVisible();
+    await expect(page.getByTestId('artifacts-designer-dots')).toHaveAttribute('data-working', 'true');
+    await expect(page.getByTestId('artifacts-designer-edge')).toHaveAttribute('data-working', 'true');
+  });
+
+  test('a project switched away from and back to mid-turn has the sign at once, and never fades it in (#1526)', async () => {
+    const page = await openTaskWindow(true, designAgentSeed('thinking', true) + OTHER_PROJECT);
+    const switchTo = (projectId: string) => switchProject(page, projectId);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    const edge = page.getByTestId('artifacts-designer-edge');
+    await expect(edge).toHaveAttribute('data-working', 'true');
+    await switchTo('proj-other');
+    await expect(edge).toHaveCount(0);
+    await watchSign(page);
+    await switchTo(PROJECT_ID);
+    await expect(edge).toHaveAttribute('data-working', 'true');
+    await expectSignAtOnce(page);
+
+    await test.step('a window kept mounted out of sight has neither the edge nor the dots, and both are back at once', async () => {
+      const dots = page.getByTestId('artifacts-designer-dots');
+      await keepWindowOnSwitch(page);
+      const hideAndShow = async (shown: Locator[]) => {
+        await switchTo('proj-other');
+        await expect(page.getByTestId('artifacts-view')).toBeAttached();
+        await expect(edge).toHaveCount(0);
+        await expect(dots).toHaveCount(0);
+        await watchSign(page);
+        await switchTo(PROJECT_ID);
+        for (const layer of shown) await expect(layer).toHaveAttribute('data-working', 'true');
+        await expectSignAtOnce(page);
+      };
+      // An open artifact has the edge alone. The overview has the dots as well.
+      await hideAndShow([edge]);
+      await page.getByTestId('artifacts-view-back').click();
+      await expect(dots).toHaveAttribute('data-working', 'true');
+      await hideAndShow([edge, dots]);
     });
   });
 
@@ -2022,16 +2687,38 @@ test.describe('Artifacts view', () => {
       const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } } }).__zustandStores;
       return stores.session.getState().artifactsPlace['task-art']?.zoom ?? null;
     })).toBe(0.7);
-    /** Retained the way a project switch keeps a window whose Browser pane is open: mounted, hidden, and its canvas taken down. */
-    const retain = (anchors: string[]) => page.evaluate(([projectId, taskIds]) => {
-      const stores = (window as unknown as { __zustandStores: { window: { getState: () => { retainWindows: (project: string, anchors: readonly string[]) => void } } } }).__zustandStores;
-      stores.window.getState().retainWindows(projectId, taskIds);
-    }, [PROJECT_ID, anchors] as const);
-    await retain(['task-art']);
+    /** Closed the way a window with a live Browser pane closes: mounted, hidden, and its canvas taken down. */
+    const setParked = (parked: boolean) => page.evaluate((value) => {
+      type WindowStore = { windows: Record<string, { id: string }>; parkWindow: (id: string) => void; unparkWindow: (id: string) => void };
+      const store = (window as unknown as { __zustandStores: { window: { getState: () => WindowStore } } }).__zustandStores.window.getState();
+      for (const id of Object.keys(store.windows)) (value ? store.parkWindow : store.unparkWindow)(id);
+    }, parked);
+    await keepWindowOnSwitch(page);
+    // A window is only kept for a page that has loaded in its Browser pane.
+    await page.evaluate(() => (window as unknown as { __zustandStores: { session: { setState: (state: object) => void } } }).__zustandStores.session.setState({ browserGuestTasks: new Map([['task-art', 4242]]) }));
+    // The mark is gone if the artifact mounts again, which would read the last place by itself.
+    await page.locator('[data-artifact-detail]').evaluate((element) => element.setAttribute('data-kept', ''));
+    await setParked(true);
     await expect(page.getByTestId('artifact-viewer-webview')).toHaveCount(0);
-    await retain([]);
+    await setParked(false);
+    await expect(page.locator('[data-artifact-detail][data-kept]')).toBeAttached();
     await stubViewer(page);
     await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.shown)).toContain('"view":{"x":12,"y":-340,"zoom":0.7}');
+
+    // Fitted to one board, it comes back fitted to that board, and once that fit is off it still names
+    // the board, or a place past the canvas's edge would be pulled back (#1538).
+    for (const [index, field] of (['fitBoard', 'restBoard'] as const).entries()) {
+      await page.evaluate(({ name, x }) => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'view', x, y: -90, zoom: 1.5, [name]: 'boards/cart.html' }), { name: field, x: 5 + index });
+      await expect.poll(() => page.evaluate((name) => {
+        const stores = (window as unknown as { __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { fitBoard?: string; restBoard?: string }> } } } }).__zustandStores;
+        return stores.session.getState().artifactsPlace['task-art']?.[name] ?? null;
+      }, field)).toBe('boards/cart.html');
+      await setParked(true);
+      await expect(page.getByTestId('artifact-viewer-webview')).toHaveCount(0);
+      await setParked(false);
+      await stubViewer(page);
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.shown)).toContain(`"${field}":"boards/cart.html"`);
+    }
   });
 
   test('only the first show and a reload of the viewer page carry a place, a later save or Timeline pick carries none', async () => {
@@ -2297,6 +2984,9 @@ test.describe('Artifacts view', () => {
       await expect(slider).toHaveAttribute('aria-valuetext', 'v2');
       await page.keyboard.press('ArrowLeft');
       await expect(slider).toHaveAttribute('aria-valuetext', 'v1');
+      // The zoom keys work while versions are looked through (#1523).
+      await page.keyboard.press('4');
+      await expect(page.getByTestId('artifact-fit-width')).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('artifact-timeline')).toHaveCount(0);
       expect(await closes()).toBe(0);
@@ -2376,10 +3066,70 @@ test.describe('Artifacts view', () => {
       expect(written).toEqual([{ taskId: 'task-art', state: expect.stringContaining('"zoom":0.3'), projectId: PROJECT_ID }]);
     });
 
-    await test.step('Escape with nothing to close closes the window', async () => {
+    await test.step('Escape turns the lit tool off first, and only the next press closes the window (#1539)', async () => {
+      const draw = page.getByTestId('artifact-tool-draw');
+      // From the app, held down: one press.
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.down('Escape');
+      await page.keyboard.down('Escape');
+      await page.keyboard.up('Escape');
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      expect(await closes()).toBe(0);
       await page.keyboard.press('Escape');
       await expect.poll(closes).toBe(1);
+
+      // From the canvas, which passes its presses on. The live board takes one of its own.
+      const pressOnCanvas = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'escape' }));
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'live', board: 0 }));
+      await draw.click();
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      await pressOnCanvas();
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      const setLiveCalls = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.setLiveCalls);
+      const before = await setLiveCalls();
+      await pressOnCanvas();
+      await expect.poll(setLiveCalls).toBe(before + 1);
+      expect(await closes()).toBe(1);
+      await pressOnCanvas();
+      await expect.poll(closes).toBe(2);
+    });
+
+    await test.step('a board\'s forged presses never close the window, and the canvas\'s own asks about unsaved edits (#1539)', async () => {
+      const dialog = page.getByTestId('task-detail-dialog');
+      const draw = page.getByTestId('artifact-tool-draw');
+      const confirm = page.getByTestId('task-detail-unsaved-confirm');
+      await dialog.getByRole('button', { name: 'Actions', exact: true }).click();
+      await page.getByRole('menu').getByRole('button', { name: 'Edit' }).click();
+      await expect(page.getByTestId('task-detail-edit-scroll')).toBeVisible();
+      await dialog.getByRole('textbox').first().fill('Renamed task');
+      await page.getByTestId('artifacts-view-toggle').click();
+      await expect(chip).toBeVisible();
+      await stubViewer(page);
+
+      // Live first, since Play turns a lit tool off.
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'live', board: 0 }));
+      if (await draw.getAttribute('aria-pressed') !== 'true') await draw.click();
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const setLiveCalls = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.setLiveCalls);
+      const stilled = await setLiveCalls();
+      const closed = await closes();
+
+      // One press for the tool, one for the board, and two more with nothing left to undo.
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerStubWindow;
+        host.__pushViewerEvent({ type: 'moving' });
+        for (let press = 0; press < 4; press += 1) host.__pushViewerEvent({ type: 'escape', fromBoard: true });
+      });
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      await expect.poll(setLiveCalls).toBe(stilled + 1);
+      // A close that got through would ask about the edits in the same render that turned the tool off.
+      await expect(confirm).toHaveCount(0);
+
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'escape' }));
+      await expect(confirm).toBeVisible();
+      expect(await closes()).toBe(closed);
     });
   });
 
@@ -2568,12 +3318,11 @@ test.describe('Artifacts view', () => {
     });
   });
 
-  test('a turn that ends with no save says so, until a version is saved', async () => {
+  test('a turn that ends with no save returns the chip to the newest version and says nothing', async () => {
     const page = await openTaskWindow(LOCAL_ARTIFACTS);
     await page.getByTestId('artifacts-view-toggle').click();
     await page.getByTestId('artifacts-view-card').click();
     const chip = page.getByTestId('artifact-version-chip');
-    const line = page.getByTestId('artifacts-view-no-version');
     await expect(chip).toHaveText('v3');
 
     const setActivity = (activity: string) => page.evaluate((value) => {
@@ -2588,25 +3337,25 @@ test.describe('Artifacts view', () => {
     await page.getByTestId('artifact-notes-input').fill('Bigger title');
     await page.getByTestId('artifact-notes-input').press('Enter');
     await expect(chip).toContainText('v4');
-    await expect(line).toHaveCount(0);
 
-    await test.step('the end of the turn that was running when the notes arrived says nothing', async () => {
+    await test.step('the end of the turn that was running when the notes arrived ends no build', async () => {
       // kangentic.com #188, 04:45: the notes landed as the turn wrote its last text, it stopped,
       // and Claude ran them as the next turn. Main sends no build end for that Stop.
       await setActivity('idle');
       await setActivity('thinking');
-      await expect(line).toHaveCount(0);
       await expect(chip).toContainText('v4');
     });
 
-    await test.step('the end of the turn that read them, with no save, says so', async () => {
+    await test.step('the end of the turn that read them, with no save, ends the build quietly', async () => {
+      // The agent may have been asked a question, so no save is no failure (#1518).
       await setActivity('idle');
       await page.evaluate(() => {
         (window as unknown as { __mockEndArtifactBuild: (event: object) => void }).__mockEndArtifactBuild({
           projectId: 'proj-artifacts-view', taskId: 'task-art', artifactId: 'art-pricing', sessionId: 'sess-art',
         });
       });
-      await expect(line).toBeVisible();
+      await expect(chip).toHaveText('v3');
+      await expect(page.getByTestId('artifacts-view').getByText('without saving')).toHaveCount(0);
     });
 
     // An agent's save, played as the push test above plays it.
@@ -2621,7 +3370,6 @@ test.describe('Artifacts view', () => {
       return api.deleteVersion('task-art', 'art-pricing', 2, 'proj-artifacts-view');
     });
     await expect(chip).toHaveText('v4');
-    await expect(line).toHaveCount(0);
   });
 
   const agentSavesFirst = (page: Page) => page.evaluate(({ projectId, artifact }) => {
@@ -2780,7 +3528,7 @@ test.describe('Artifacts view', () => {
   test('a version that is a PDF is handed to the PDF viewer, with nothing to mark it with', async () => {
     const [pricing] = LOCAL_ARTIFACTS['task-art'];
     const page = await openTaskWindow({
-      'task-art': [{ ...pricing, versions: [{ ...pricing.versions[0], pdf: 'Project brief.pdf' }] }],
+      'task-art': [{ ...pricing, versions: pricing.versions.map((version) => (version.number === 3 ? { ...version, pdf: 'Project brief.pdf' } : version)) }],
     });
     await page.getByTestId('artifacts-view-toggle').click();
     await page.getByTestId('artifacts-view-card').first().click();
@@ -2789,6 +3537,28 @@ test.describe('Artifacts view', () => {
     await expect.poll(() => page.evaluate(() => (window as unknown as { __viewerStub: { shown: string } }).__viewerStub.shown)).toContain('"pdf":"Project brief.pdf"');
     await expect(page.getByTestId('artifact-notes-input')).toBeVisible();
     await expect(page.getByTestId('artifact-tool-draw')).toHaveCount(0);
+    // No tool shows here, so Escape has none to turn off (#1539). The canvas version below reads it.
+    await page.getByTestId('artifacts-view').press('Escape');
+
+    await test.step('the zoom keys do nothing on a PDF, and work again on a version that is not one (#1523)', async () => {
+      const view = page.getByTestId('artifacts-view');
+      const pressCounts = () => page.evaluate(() => {
+        const { resets, widthFits, fits } = (window as unknown as ViewerStubWindow).__viewerStub;
+        return { resets, widthFits, fits };
+      });
+      for (const key of ['3', '4', '5', 'ControlOrMeta+0']) await view.press(key);
+      // A handled key calls the viewer before its press returns, so one read is enough.
+      expect(await pressCounts()).toEqual({ resets: 0, widthFits: 0, fits: 0 });
+
+      await page.getByTestId('artifact-version-chip').click();
+      await page.getByTestId('artifact-version-row').filter({ hasText: 'v2' }).click();
+      await expect(page.getByTestId('artifact-version-row')).toHaveCount(0);
+      await expect(page.getByTestId('artifact-fit-width')).toBeVisible();
+      await expect(page.getByTestId('artifact-tool-draw')).toHaveAttribute('aria-pressed', 'true');
+      await view.press('4');
+      await expect(page.getByTestId('artifact-fit-width')).toHaveAttribute('aria-pressed', 'true');
+      expect(await pressCounts()).toEqual({ resets: 0, widthFits: 1, fits: 0 });
+    });
   });
 
   test('the Timeline: the keys step through versions, Escape goes back, Enter and the canvas keep, and a new save waits', async () => {
@@ -3114,6 +3884,207 @@ test.describe('Artifacts view', () => {
     await expect(page.getByTestId('artifacts-view-toggle')).toHaveAccessibleDescription(/^Show artifacts/);
   });
 
+  test('Escape turns the lit tool off as its hotkey does, one thing a press, and keeps the task window (#1539)', async () => {
+    test.setTimeout(45_000);
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+    const draw = page.getByTestId('artifact-tool-draw');
+    const select = page.getByTestId('artifact-tool-select');
+    const markField = page.getByTestId('artifact-mark-note-input');
+    const push = (event: unknown) => page.evaluate((sent) => (window as unknown as ViewerStubWindow).__pushViewerEvent(sent), event);
+    const pressOnCanvas = () => push({ type: 'escape' });
+    const pressInApp = () => page.keyboard.press('Escape');
+    const stroke = () => push({ type: 'stroke', board: 0, boardTitle: 'Pricing', points: [{ x: 10, y: 300 }, { x: 110, y: 340 }], boardWidth: 1280, boardHeight: 800 });
+    const pendingMarks = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.marks.filter((mark) => mark.pending).length);
+    const setLiveCalls = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.setLiveCalls);
+    const light = async (tool: typeof draw) => {
+      if (await tool.getAttribute('aria-pressed') !== 'true') await tool.click();
+      await expect(tool).toHaveAttribute('aria-pressed', 'true');
+      // Off the button, so its tip does not take the key.
+      await page.mouse.move(5, 5);
+      await expect(page.getByRole('tooltip')).toHaveCount(0);
+    };
+
+    for (const [from, press] of [['the canvas', pressOnCanvas], ['the app', pressInApp]] as const) {
+      await test.step(`from ${from}: Draw and Select each turn off, and the choice is remembered`, async () => {
+        for (const tool of [draw, select]) {
+          await light(tool);
+          await press();
+          await expect(tool).toHaveAttribute('aria-pressed', 'false');
+          await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.tools.at(-1))).toBe('none');
+        }
+        expect(await page.evaluate(() => Object.values(localStorage))).toContain('none');
+      });
+
+      await test.step(`from ${from}: a waiting mark with nothing typed goes with the tool, and a typed note goes first`, async () => {
+        await light(draw);
+        await stroke();
+        await expect(markField).toBeFocused();
+        await markField.blur();
+        await press();
+        await expect(draw).toHaveAttribute('aria-pressed', 'false');
+        await expect(markField).toHaveCount(0);
+        await expect.poll(pendingMarks).toBe(0);
+
+        await light(draw);
+        await stroke();
+        await markField.fill('Make this bigger');
+        await markField.blur();
+        await press();
+        await expect(markField).toHaveValue('');
+        await expect(draw).toHaveAttribute('aria-pressed', 'true');
+        expect(await pendingMarks()).toBe(1);
+        await press();
+        await expect(markField).toHaveCount(0);
+        await expect(draw).toHaveAttribute('aria-pressed', 'false');
+        await expect.poll(pendingMarks).toBe(0);
+      });
+
+      await test.step(`from ${from}: a live board keeps playing on the press that turns the tool off`, async () => {
+        await push({ type: 'live', board: 0 });
+        await light(draw);
+        const before = await setLiveCalls();
+        await press();
+        await expect(draw).toHaveAttribute('aria-pressed', 'false');
+        expect(await setLiveCalls()).toBe(before);
+        await press();
+        await expect.poll(setLiveCalls).toBe(before + 1);
+        await press();
+        await expect(page.getByTestId('task-detail-dialog')).toBeVisible();
+        expect(await setLiveCalls()).toBe(before + 1);
+      });
+    }
+
+    await test.step('held down in the app, it turns the tool off and leaves the board playing', async () => {
+      await push({ type: 'live', board: 0 });
+      await light(draw);
+      const before = await setLiveCalls();
+      await page.keyboard.down('Escape');
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      await page.keyboard.down('Escape');
+      await page.keyboard.down('Escape');
+      await page.keyboard.up('Escape');
+      expect(await setLiveCalls()).toBe(before);
+      await push({ type: 'live', board: null });
+    });
+
+    await test.step('two presses that arrive together take one step each', async () => {
+      await light(draw);
+      await stroke();
+      await markField.fill('Make this bigger');
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerStubWindow;
+        // The first wakes the poll and the rest wait for the next, which takes them as one batch.
+        host.__pushViewerEvent({ type: 'moving' });
+        host.__pushViewerEvent({ type: 'escape' });
+        host.__pushViewerEvent({ type: 'escape' });
+      });
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      await expect(markField).toHaveCount(0);
+      await expect.poll(pendingMarks).toBe(0);
+
+      // Escape and then the tool's own key: off, then on again.
+      await light(draw);
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerStubWindow;
+        host.__pushViewerEvent({ type: 'moving' });
+        host.__pushViewerEvent({ type: 'escape' });
+        host.__pushViewerEvent({ type: 'tool', tool: 'draw' });
+        host.__pushViewerEvent({ type: 'send' });
+      });
+      await expect.poll(() => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.tools.at(-1))).toBe('draw');
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+
+      // A board made live by the same batch, before any render, is stilled by the press after it.
+      await draw.click();
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      const before = await setLiveCalls();
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerStubWindow;
+        host.__pushViewerEvent({ type: 'moving' });
+        host.__pushViewerEvent({ type: 'live', board: 0 });
+        host.__pushViewerEvent({ type: 'escape' });
+      });
+      await expect.poll(setLiveCalls).toBe(before + 1);
+    });
+
+    await test.step('a board\'s Escape leaves a note being typed alone', async () => {
+      await light(draw);
+      await stroke();
+      await markField.fill('Make this bigger');
+      await expect(markField).toBeFocused();
+      // The view event is read after the press, so its zoom in the store says the press was taken.
+      await page.evaluate(() => {
+        const host = window as unknown as ViewerStubWindow;
+        host.__pushViewerEvent({ type: 'escape', fromBoard: true });
+        host.__pushViewerEvent({ type: 'view', x: 0, y: 0, zoom: 0.42 });
+      });
+      await expect.poll(() => page.evaluate(() => (window as unknown as {
+        __zustandStores: { session: { getState: () => { artifactsPlace: Record<string, { zoom: number }> } } };
+      }).__zustandStores.session.getState().artifactsPlace['task-art']?.zoom)).toBe(0.42);
+      await expect(markField).toHaveValue('Make this bigger');
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      expect(await pendingMarks()).toBe(1);
+      await markField.press('Escape');
+      await expect(markField).toHaveCount(0);
+    });
+
+    await test.step('the message box, a mark\'s field, an open menu and the Timeline keep their Escape, and the tool stays lit', async () => {
+      await light(draw);
+      const field = page.getByTestId('artifact-notes-input');
+      await field.fill('Hello');
+      await field.press('Escape');
+      await expect(field).toHaveValue('');
+      await field.press('Escape');
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      await field.blur();
+
+      await stroke();
+      await expect(markField).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(markField).toHaveCount(0);
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+
+      // A press on the canvas leaves the menu up, so the canvas's Escape closes that first too.
+      const menuRow = page.getByTestId('artifact-version-row');
+      for (const press of [pressInApp, pressOnCanvas]) {
+        await page.getByTestId('artifact-version-chip').click();
+        await expect(menuRow.first()).toBeVisible();
+        await press();
+        await expect(menuRow).toHaveCount(0);
+        await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      }
+
+      await page.getByTestId('artifacts-view-timeline').click();
+      await expect(page.getByTestId('artifact-timeline')).toBeVisible();
+      await pressInApp();
+      await expect(page.getByTestId('artifact-timeline')).toHaveCount(0);
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+    });
+  });
+
+  test('the intro card over a lit tool takes the first Escape alone (#1539)', async () => {
+    test.setTimeout(30_000);
+    const page = await openTaskWindow(true);
+    await page.getByTestId('artifacts-view-toggle').click();
+    await page.getByTestId('artifacts-view-card').first().click();
+    await stubViewer(page);
+    const draw = page.getByTestId('artifact-tool-draw');
+    await expect(draw).toHaveAttribute('aria-pressed', 'true');
+    // The card over an open canvas, as it is when an agent's first save opens the view.
+    await page.evaluate(() => {
+      (window as unknown as { __zustandStores: { config: { setState: (update: (state: { config: object }) => object) => void } } }).__zustandStores.config.setState((state) => ({ config: { ...state.config, artifactsIntroSeen: false } }));
+    });
+    await expect(page.getByTestId('artifacts-intro-card')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('artifacts-intro')).toHaveCount(0);
+    await expect(draw).toHaveAttribute('aria-pressed', 'true');
+    await page.keyboard.press('Escape');
+    await expect(draw).toHaveAttribute('aria-pressed', 'false');
+  });
+
   test('Escape with the focus on nothing leaves the Artifacts view and its task window open, and closes the window without it', async () => {
     test.setTimeout(30_000);
     const page = await openTaskWindow(false);
@@ -3308,7 +4279,7 @@ test.describe('Artifacts view', () => {
     });
   });
 
-  test('the canvas is sent the toggle combo: the effective one, and none when the window does not hold the keys (#1489)', async () => {
+  test('the canvas is sent the toggle and zoom combos: the effective ones, and none when the window does not hold the keys (#1489, #1523)', async () => {
     test.setTimeout(45_000);
     const page = await openTaskWindow(true);
     await page.getByTestId('task-detail-dialog').click({ position: { x: 20, y: 10 } });
@@ -3319,15 +4290,29 @@ test.describe('Artifacts view', () => {
       const sent = (window as unknown as ViewerStubWindow).__viewerStub.toolKeys;
       return sent.length === 0 ? 'none sent' : (JSON.parse(sent[sent.length - 1]) as { toggleView?: string }).toggleView ?? null;
     });
+    // A zoom key pressed in the canvas's own page works only when the canvas was sent its combo.
+    const sentZoom = () => page.evaluate(() => {
+      const sent = (window as unknown as ViewerStubWindow).__viewerStub.toolKeys;
+      return sent.length === 0 ? 'none sent' : (JSON.parse(sent[sent.length - 1]) as { zoom?: object }).zoom ?? null;
+    });
 
     await expect.poll(sentToggle).toBe('Mod+Shift+O');
+    await expect.poll(sentZoom).toEqual({ reset: '3', width: '4', view: '5' });
 
     await page.evaluate(() => {
       (window as unknown as { __zustandStores: { config: { setState: (update: (state: { globalConfig: { hotkeyOverrides?: object } }) => object) => void } } }).__zustandStores.config.setState((state) => ({
-        globalConfig: { ...state.globalConfig, hotkeyOverrides: { ...state.globalConfig.hotkeyOverrides, 'taskDetail.toggleArtifacts': 'Mod+Shift+K' } },
+        globalConfig: { ...state.globalConfig, hotkeyOverrides: { ...state.globalConfig.hotkeyOverrides, 'taskDetail.toggleArtifacts': 'Mod+Shift+K', 'artifacts.fitView': '7' } },
       }));
     });
     await expect.poll(sentToggle).toBe('Mod+Shift+K');
+    await expect.poll(sentZoom).toEqual({ reset: '3', width: '4', view: '7' });
+
+    // A live board under a lit tool, for the press below. Live first, since Play turns a tool off.
+    const draw = page.getByTestId('artifact-tool-draw');
+    await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'live', board: 0 }));
+    await expect(draw).toHaveAttribute('aria-pressed', 'false');
+    await draw.click();
+    await expect(draw).toHaveAttribute('aria-pressed', 'true');
 
     // Another window takes the keyboard, so this one no longer owns the keys and the canvas is sent none.
     await page.evaluate(() => {
@@ -3335,6 +4320,28 @@ test.describe('Artifacts view', () => {
     });
     await expect(page.getByTestId('task-detail-dialog')).toHaveCount(2);
     await expect.poll(sentToggle).toBeNull();
+    await expect.poll(sentZoom).toEqual({});
+
+    await test.step('Escape on that canvas still turns its lit tool off, and leaves its board playing (#1539)', async () => {
+      const setLiveCalls = () => page.evaluate(() => (window as unknown as ViewerStubWindow).__viewerStub.setLiveCalls);
+      const before = await setLiveCalls();
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'escape' }));
+      await expect(draw).toHaveAttribute('aria-pressed', 'false');
+      expect(await setLiveCalls()).toBe(before);
+    });
+
+    await test.step('pressed in the app, Escape is the other window\'s, and that canvas keeps its lit tool (#1539)', async () => {
+      // The canvas's own tool key relights it without taking the keyboard back.
+      await page.evaluate(() => (window as unknown as ViewerStubWindow).__pushViewerEvent({ type: 'tool', tool: 'draw' }));
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+      // A focused field or an open tip would take the key before either window.
+      await page.mouse.move(5, 5);
+      await expect(page.getByRole('tooltip')).toHaveCount(0);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('task-detail-dialog')).toHaveCount(1);
+      await expect(draw).toHaveAttribute('aria-pressed', 'true');
+    });
   });
 
   test('the person\'s open from under the edit form slides in, and an agent\'s first-save open does not (#1489)', async () => {

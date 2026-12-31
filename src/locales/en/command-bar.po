@@ -35,6 +35,10 @@ msgstr "A terminal has this conversation open."
 msgid "Add terminal"
 msgstr "Add terminal"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+msgid "Agent is driving"
+msgstr "Agent is driving"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 msgid "Available once the terminal starts"
 msgstr "Available once the terminal starts"
@@ -189,10 +193,6 @@ msgstr "It leaves Earlier and can no longer be searched. The agent keeps its tra
 #: src/renderer/components/command-bar/stop-command-terminal.ts
 msgid "Its process may still be running."
 msgstr "Its process may still be running."
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-msgid "Kept alive until you close it"
-msgstr "Kept alive until you close it"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 msgid "Maximize panel"

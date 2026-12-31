@@ -4,6 +4,7 @@ import { onReported } from '../../analytics/ipc-handler-report';
 import { IPC } from '../../../shared/ipc-channels';
 import { withTaskLock } from '../task-lifecycle-lock';
 import { supersedeMessageDeliveries } from '../../automations/turn-end/turn-end-passes';
+import { isWaitingAtLimit } from '../../accounts/limit-wait';
 import { isUnderWorkflowRecovery } from '../../workflows/workflow-recovery-state';
 import { registerWorkflowSessionRefresh } from '../../workflows/workflow-session-refresh';
 import { SessionRepository } from '../../db/repositories/session-repository';
@@ -13,7 +14,7 @@ import { collectRemoteTargets } from '../../retrieval/remote-targets';
 import { UsageHistoryRepository } from '../../db/repositories/usage-history-repository';
 import { TaskRepository } from '../../db/repositories/task-repository';
 import { getOpenProjectDb, getProjectDb } from '../../db/database';
-import { isSqliteError } from '../../db/sqlite-error';
+import { isSqliteBusy } from '../../db/sqlite-error';
 import { getProjectRepos, notifySpawnBlocked } from '../helpers';
 import { isUserSetupFailureClass, lineTooLongSentence, reportPtyPortFailure } from '../../pty/agent-launch-report';
 import { linkPR, autoLinkPRForTask, recordPushedBranchForSession } from '../../pr/pr-linking';
@@ -40,7 +41,7 @@ import { reconcileTaskSessionRef } from './session-reconcile';
 import { persistPtyGrid } from './session-grid-persistence';
 import { forgetTranscriptPath, persistHookTranscriptPath, persistTranscriptPath } from './session-transcript-path';
 import { abortInFlightResume, isResumeInFlight, registerResumeController, releaseResumeController } from './session-resume-controllers';
-import { resumeTaskSession } from './session-resume';
+import { resumeTaskSession, type ResumeWithoutStart } from './session-resume';
 import { resumeTaskOnOpen } from './session-resume-on-open';
 import { pauseTaskSession, type PauseTaskSessionOutcome } from './session-pause';
 import { startParkedStop } from '../../stop-script/parked-stop-service';
@@ -48,7 +49,7 @@ import { isSessionInOwnCall } from './own-call-turn-wait';
 import type { ActivityReason, ActivityState, AssistantMessageTrailEntry, PtyResizeOrigin, Session, StartBlockedReason, TaskResolvePrResult, PRChecks, PrChecksSendResult, BoardPromptSendResult, ChangesCommentInput, ChangesCommentResult } from '../../../shared/types';
 import type { AgentStartRefusedError } from '../../pty/spawn/pty-spawn';
 import { agentRegistry } from '../../agent/agent-registry';
-import { parseStoredCliTarget } from '../../agent/shared/cli-target';
+import { parseStoredCliTarget, placeOfRecord } from '../../agent/shared/cli-target';
 import { resolveExecutionTarget } from '../../agent/shared/execution-target';
 import { presentLinkPaths, revealLinkPath } from '../../terminal-links/link-path-service';
 import type { SessionLinkFacts } from '../../terminal-links/resolve-link-path';
@@ -773,6 +774,10 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
     // user: a pause would stop the nudge that moves it on, and kill any work
     // it left running. Once recovery runs out the sweep applies as before.
     if (isUnderWorkflowRecovery(taskId)) return;
+    // This one is stopped at its account's usage limit and waits for an account to free. A pause
+    // would end the session the continuation is about to continue, and nothing would resume it
+    // (task #1541).
+    if (isWaitingAtLimit(sessionId)) return;
 
     // A task's agent is paused the way the Pause button pauses it, recorded
     // as Kangentic's own (`'auto'`), which holds it paused until the user
@@ -797,7 +802,8 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
         && requiresUserInteraction(context.sessionManager.getActivityCache()[sessionId])
         && (context.sessionManager.getPendingDraft(sessionId) ?? '').trim() === ''
         && context.sessionManager.getOpenWork(sessionId).backgroundShells.length === 0
-        && !isUnderWorkflowRecovery(taskId),
+        && !isUnderWorkflowRecovery(taskId)
+        && !isWaitingAtLimit(sessionId),
       onAccepted: () => {
         context.terminalSubmitScheduler.cancel(taskId);
         // A pasted message is not the scheduler's, so it is stopped on its
@@ -929,6 +935,37 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
     }
   });
 
+  // A fresh launch ended with its typed line run and its agent never seen. Its
+  // CLI may have been stopped while it booted, or have run with silent hooks. Only
+  // the second leaves a transcript, so the record is marked when there is none
+  // (Sentry DESKTOP-7D). The task lock makes the look wait for a pause, which
+  // holds it until the agent itself has exited, and puts the mark before a queued
+  // Resume reads the record. A resume that beat this holds the same id, which
+  // the mark's own row check refuses.
+  context.sessionManager.on('launch-ended-agent-unseen', (sessionId: string, projectId: string, taskId: string) => {
+    void withTaskLock(taskId, async () => {
+      if (isShuttingDown()) return;
+      const record = new SessionRepository(getProjectDb(projectId)).findByAnyId(sessionId);
+      if (!record?.agent_session_id || record.id !== sessionId) return;
+      const adapter = agentRegistry.getBySessionType(record.session_type);
+      if (!adapter) return;
+      const place = placeOfRecord(record);
+      if (await adapter.locateSessionHistoryFile(record.agent_session_id, record.cwd, place, record.transcript_path) !== null) return;
+      // Claude's wide search can answer from a miss it remembers. The CLI's own
+      // resume lookup remembers nothing and follows a symlinked cwd.
+      if (await adapter.locateResumeHistoryFile?.(record.agent_session_id, record.cwd, place)) return;
+      // The CLI's environment can move its home away from the one both looked in.
+      if (await adapter.runningHomeMayHoldConversation?.(record.agent_session_id, place)) return;
+      if (isShuttingDown()) return;
+      if (new SessionRepository(getProjectDb(projectId)).markAgentNeverRan(sessionId)) {
+        console.log(`[AGENT-LAUNCH] session=${sessionId.slice(0, 8)} task=${taskId.slice(0, 8)} ended before its agent showed and left no transcript, so a resume of it starts fresh`);
+      }
+    }).catch((error: unknown) => {
+      // The record resumes as before.
+      sessionHandlersReporter.report(error, { tags: { stage: 'agent_never_ran_mark' } });
+    });
+  });
+
   // The agent-absence sweep found a running session whose CLI is gone and is
   // about to retire it through kill(). That kill is intentional by design, so
   // this is the only moment the CLI's own account of its end can be read.
@@ -970,6 +1007,9 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
   // nothing, takes the same path from the `exit` listener below. Its row has
   // already exited, so there is nothing to pause: `parkExitedLaunch` marks it
   // paused in place instead (Sentry DESKTOP-3X).
+  //
+  // Every way out says what became of the retry (`LaunchRetryOutcome`). The
+  // launch's own report went before any of it was decided (Sentry DESKTOP-7D).
   const recoverFailedLaunch = (launch: {
     sessionId: string;
     session: Session;
@@ -986,10 +1026,12 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
       recordStartBlocked(sessionId, projectId, 'never-started');
       notifyStartupFailureIfNamed(session, 0, projectId, 'The agent never reported that it started.');
     };
+    const noteRetry = context.sessionManager.launchRetryReporter(sessionId);
     const retryWindow = new AbortController();
     registerResumeController(session.taskId, retryWindow);
     void park().then(async (outcome) => {
       if (outcome !== 'paused') {
+        noteRetry('pause_declined');
         onNotParked?.();
         return;
       }
@@ -1001,22 +1043,50 @@ function registerSessionRecoveryHandlers(context: IpcContext): void {
       releaseResumeController(session.taskId, retryWindow);
       // Another start owns the task now, so it has no failure to show, and a retry
       // would cancel that start.
-      if (isResumeInFlight(session.taskId)) return;
+      if (isResumeInFlight(session.taskId)) {
+        noteRetry('other_start');
+        return;
+      }
       if (!mayRetry || retryWindow.signal.aborted) {
+        noteRetry(unmarkedResumeMiss ? 'resume_miss' : mayRetry ? 'stopped' : 'not_allowed');
         notifyFailure();
         return;
       }
       console.warn(`[AGENT-LAUNCH] session=${sessionId.slice(0, 8)} retrying on a fresh PTY`);
       // `onFailed`, not the rejection: a task the user moved to To Do or Done since
       // is refused, and a refusal is their answer rather than a failure to show.
-      void resumeTaskSession(context, session.taskId, { projectId, startPath: 'retry', onFailed: notifyFailure }).catch((error: unknown) => {
-        // report-ok: resumeTaskSession reports a failed worktree or agent start itself
-        // (reportPreflightFailure) and runs onFailed. A refusal is the user's answer.
+      let startFailed = false;
+      const onFailed = (): void => {
+        startFailed = true;
+        notifyFailure();
+      };
+      let withoutStart: ResumeWithoutStart | null = null;
+      const onNothingStarted = (reason: ResumeWithoutStart): void => {
+        withoutStart = reason;
+      };
+      void resumeTaskSession(context, session.taskId, { projectId, startPath: 'retry', onFailed, onNothingStarted }).then((retrySession) => {
+        if (withoutStart === 'live') noteRetry('other_start');
+        else if (startFailed || withoutStart === 'start_failed') noteRetry('start_failed');
+        else noteRetry(retrySession ? 'made' : 'overtaken');
+      }, (error: unknown) => {
         console.warn('[AGENT-LAUNCH] The retry could not start:', error);
+        // A refusal is the user's answer, and shows nothing.
+        if (!startFailed && error instanceof RefusalError) {
+          noteRetry('refused');
+          return;
+        }
+        // resumeTaskSession reports a failed worktree or agent start itself
+        // (reportPreflightFailure) and runs onFailed. Anything else threw on the way there.
+        if (!startFailed) {
+          sessionHandlersReporter.report(error, { tags: { stage: 'launch_retry' } });
+          notifyFailure();
+        }
+        noteRetry('start_failed');
       });
     }).catch((error: unknown) => {
       console.warn('[AGENT-LAUNCH] Pause after a failed launch failed:', error);
       sessionHandlersReporter.report(error, { tags: { stage: failureStage } });
+      noteRetry('pause_failed');
       onNotParked?.();
     }).finally(() => {
       releaseResumeController(session.taskId, retryWindow);
@@ -1428,10 +1498,6 @@ interface PlanExitMove {
   fromSwimlaneId: string;
   targetId: string;
   targetName: string;
-}
-
-function isSqliteBusy(error: unknown): boolean {
-  return isSqliteError(error) && error.code === 'SQLITE_BUSY';
 }
 
 async function performPlanExitMove(context: IpcContext, move: PlanExitMove, expectedFromSwimlaneId?: string): Promise<void> {

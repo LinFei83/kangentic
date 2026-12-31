@@ -1,6 +1,7 @@
 import { reportHandledError, type ErrorReportContexts, type HandledReportLevel } from '../analytics/error-reporting';
 import { createChokepointReporter, errorCodeOf, errorNameOf, markReported } from '../analytics/handled-report';
 import { trackEvent } from '../analytics/analytics';
+import { CLI_OUTPUT_LENGTH_BUCKETS } from '../shared/cli-output-shape';
 
 /**
  * Reports an account problem to Sentry (task #1057). Most agents' account support was built from
@@ -85,10 +86,22 @@ const ACCOUNT_PROBLEM_LEVELS: Record<AccountProblem, { level: HandledReportLevel
 
 export type AccountProblemFacts = Record<string, string | number | boolean | null>;
 
+/** The `reason` of a `spawn-account-unresolved` with every row signed out or without a plan. */
+export const ALL_SIGNED_OUT = 'all-signed-out';
+
+/**
+ * A reason whose level differs from its problem's. It gets an issue of its own, since an issue's
+ * priority is its first event's.
+ */
+const REASON_LEVELS: Partial<Record<AccountProblem, Record<string, { level: HandledReportLevel }>>> = {
+  // report-warning: every account is signed out or has no plan, so the agent starts and says so itself; nothing of ours failed.
+  'spawn-account-unresolved': { [ALL_SIGNED_OUT]: { level: 'warning' } },
+};
+
 /**
  * Fixed words a caller wants searchable on the event, beside the three every report carries: how a
- * CLI run failed, its exit code, the CLI's version. Facts go in a context, which Sentry cannot
- * filter by.
+ * CLI run failed, its exit code, the shape of an answer it could not read, the CLI's version. Facts
+ * go in a context, which Sentry cannot filter by.
  */
 export type AccountProblemTags = Record<string, string>;
 
@@ -111,11 +124,18 @@ const TAG_NAME = /^[a-z][a-z_]{0,31}$/;
 /** One short token: a fixed word, a number, a version. No space, slash or backslash, so no path or sentence. */
 const TAG_VALUE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,47}$/;
 
+/** `output_length`'s own fixed words, two of which open with a `<` that `TAG_VALUE` refuses. */
+const OUTPUT_LENGTHS: ReadonlySet<string> = new Set(CLI_OUTPUT_LENGTH_BUCKETS);
+
+function isSendableTagValue(name: string, value: string): boolean {
+  return name === 'output_length' ? OUTPUT_LENGTHS.has(value) : TAG_VALUE.test(value);
+}
+
 /** The caller's tags that are safe to send: a plain name and one short token each. */
 function sendableTags(tags: AccountProblemTags): Record<string, string> {
   const kept: Record<string, string> = {};
   for (const [name, value] of Object.entries(tags)) {
-    if (TAG_NAME.test(name) && TAG_VALUE.test(value)) kept[name] = value;
+    if (TAG_NAME.test(name) && isSendableTagValue(name, value)) kept[name] = value;
   }
   return kept;
 }
@@ -155,7 +175,9 @@ export function reportAccountProblem(
   // Mark the caller's error first, so a chokepoint it is rethrown into skips it even
   // when this problem already reported and the latch below returns early.
   if (error !== undefined) markReported(error);
-  const key = `${problem}:${agent}:${reasonOf(facts)}`;
+  const reason = reasonOf(facts);
+  const reasonLevel = REASON_LEVELS[problem]?.[reason]?.level;
+  const key = `${problem}:${agent}:${reason}`;
   if (reported.has(key)) return;
   reported.add(key);
   console.warn(`[ACCOUNTS] ${problem} (${agent})`, facts);
@@ -171,9 +193,10 @@ export function reportAccountProblem(
     { ...sendableTags(tags), subsystem: 'agent_accounts', account_problem: problem, agent },
     { account: sendableFacts(facts), ...causeContext },
     // One issue per problem and agent, whatever call path or reason found it. The problem in it
-    // keeps a warning problem's issue apart from an error problem's.
-    ['agent-accounts', problem, agent],
-    ACCOUNT_PROBLEM_LEVELS[problem].level,
+    // keeps a warning problem's issue apart from an error problem's, and a reason with a level of
+    // its own is named beside it.
+    ['agent-accounts', problem, agent, ...(reasonLevel ? [reason, reasonLevel] : [])],
+    reasonLevel ?? ACCOUNT_PROBLEM_LEVELS[problem].level,
   );
 }
 
@@ -190,6 +213,11 @@ export type AccountProblemCountReason =
    */
   | 'cache_stale_plan_refused'
   /**
+   * The installed CLI is older than a flag the usage read needs, so no read ran (Sentry DESKTOP-4E:
+   * Claude Code 2.1.138, which does not know `--safe-mode`).
+   */
+  | 'cli_too_old'
+  /**
    * The agent's own home took a login a folder account holds while no Kangentic window held the
    * focus and no Kangentic sign-in ran, and the folder still holds it: a sign-in outside Kangentic
    * (Sentry DESKTOP-4R). Only for an agent that keeps each home's login apart
@@ -201,6 +229,7 @@ export type AccountProblemCountReason =
 const COUNT_REASON_MESSAGES: Record<AccountProblemCountReason, string> = {
   run_timed_out_host_not_scheduled: 'An agent account read timed out while the OS did not run the pty host',
   cache_stale_plan_refused: 'A stale usage read on an account whose plan check found it refused',
+  cli_too_old: 'A usage read was skipped on an agent CLI too old for the flags it needs',
   outside_sign_in_while_away: 'An agent home took a listed login while the app was away and no Kangentic sign-in ran',
 };
 

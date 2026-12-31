@@ -18,14 +18,24 @@ vi.mock('../../src/main/browser/cdp/cdp', () => ({
   attachDebugger: vi.fn(() => true),
   isDebuggerAttached: vi.fn(() => false),
   detachDebugger: vi.fn(),
+  removeVirtualAuthenticator: vi.fn(async () => undefined),
   ensureFocusEmulation: vi.fn(),
   waitForDialogInterception: vi.fn(async () => {}),
   ensureVirtualAuthenticator: vi.fn(async () => true),
+  // Read by `navigateGuest`: no dialog armed, none dismissed.
+  getDialogResponse: vi.fn(() => null),
+  dismissedBeforeunloadSince: vi.fn(() => false),
 }));
-vi.mock('../../src/main/browser/passkey-guard', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/main/browser/passkey-guard')>()),
-  markAgentControl: vi.fn(),
-}));
+// The drive log keeps its real behavior and is wrapped, so a case can read the record it was handed.
+vi.mock('../../src/main/browser/drive-telemetry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/browser/drive-telemetry')>();
+  return { ...actual, logDrive: vi.fn(actual.logDrive) };
+});
+// The guard keeps its real behavior; the mark is wrapped so a case can count the calls.
+vi.mock('../../src/main/browser/passkey-guard', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/browser/passkey-guard')>();
+  return { ...actual, markAgentControl: vi.fn(actual.markAgentControl) };
+});
 
 // The passkey guard's reporter is module-private, so its reports are observed by wrapping the
 // factory. Every other reporter (the driver's own) is the real one.
@@ -65,20 +75,24 @@ vi.mock('../../src/main/analytics/handled-report', async (importOriginal) => {
 import { webContents, BrowserWindow } from 'electron';
 import {
   attachDebugger,
+  detachDebugger,
   ensureFocusEmulation,
   ensureVirtualAuthenticator,
   isDebuggerAttached,
   waitForDialogInterception,
 } from '../../src/main/browser/cdp/cdp';
-import { markAgentControl } from '../../src/main/browser/passkey-guard';
-import { withGuest, validateNavigationUrl, reviveCrashedGuest, NAVIGATE_TIMEOUT_MS } from '../../src/main/browser/browser-pane-driver';
+import { bindGuestOwner, isUnderAgentControl, markAgentControl, releaseAgentControl, resetPasskeyGuardForTests } from '../../src/main/browser/passkey-guard';
+import { logDrive } from '../../src/main/browser/drive-telemetry';
+import { withGuest, navigateGuest, browserDriverReporter, PERSONS_PAGE_NOTE, validateNavigationUrl, reviveCrashedGuest, NAVIGATE_TIMEOUT_MS } from '../../src/main/browser/browser-pane-driver';
 import { trackGuestCrash } from '../../src/main/browser/guest-crash-state';
 import { EventEmitter } from 'node:events';
 import { KeyboardFocusNotInGuestError } from '../../src/main/browser/cdp/keyboard-focus';
+import { PageNotAnsweringError } from '../../src/main/browser/cdp/page-read';
 import { AmbiguousSelectorError } from '../../src/main/browser/cdp/ambiguous-selector';
 import { browserPaneRegistry } from '../../src/main/browser/browser-pane-registry';
-import { resetGuestDriveQueuesForTests } from '../../src/main/browser/guest-drive-queue';
+import { guestDriveDepth, resetGuestDriveQueuesForTests } from '../../src/main/browser/guest-drive-queue';
 import {
+  noteAgentInputArmed,
   setAgentInputSender,
   resetAgentInputSignalForTests,
   isAgentDriving,
@@ -98,9 +112,23 @@ function config(overrides: Partial<ResolvedBrowserAutomationConfig> = {}): Resol
   };
 }
 
+/** The guests with a debugger on, as `cdp.ts` keeps them. */
+const attachedGuests = new Set<unknown>();
+
+/** Nothing attached and no agent in control, with an attach and a detach that count. */
+function startDetached(): void {
+  attachedGuests.clear();
+  resetPasskeyGuardForTests();
+  vi.mocked(attachDebugger).mockImplementation((guest) => { attachedGuests.add(guest); return true; });
+  vi.mocked(detachDebugger).mockImplementation((guest) => { attachedGuests.delete(guest); });
+  vi.mocked(isDebuggerAttached).mockImplementation((guest) => attachedGuests.has(guest));
+}
+
 function seedGuest(id: number, destroyed = false): void {
+  // One object per seed, as Electron answers, since what is attached is kept by identity.
+  const guest = { id, isDestroyed: () => destroyed };
   vi.mocked(webContents.fromId).mockImplementation((requestedId: number) =>
-    requestedId === id ? ({ id, isDestroyed: () => destroyed } as never) : (undefined as never),
+    requestedId === id ? (guest as never) : (undefined as never),
   );
 }
 
@@ -128,8 +156,7 @@ describe('withGuest - agent input signalling', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    vi.mocked(attachDebugger).mockReturnValue(true);
-    vi.mocked(isDebuggerAttached).mockReturnValue(false);
+    startDetached();
     // These suites share one guest id against the real registry singleton, so
     // the per-guest drive queues must be dropped between tests or a test that
     // leaves a drive in flight stalls every later one.
@@ -144,6 +171,17 @@ describe('withGuest - agent input signalling', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  // The idle sweep closes a page whose `lastUsedAt` is 30 minutes old (#1518), so a page an
+  // agent only reads has to count as used too.
+  it.each(['observe', 'interact', 'navigate', 'eval'] as const)('marks the page used on a %s call', async (capability) => {
+    const calledAt = Date.now() + 60_000;
+    vi.setSystemTime(calledAt);
+
+    await withGuest({ selector: { projectId: 'p' }, capability, config: config({ allowEval: true }) }, async () => 'ran');
+
+    expect(browserPaneRegistry.get('pane_s')?.lastUsedAt).toBe(calledAt);
   });
 
   /**
@@ -202,8 +240,7 @@ describe('withGuest - agent input signalling', () => {
     );
 
     // Give the driver every chance to run the body early.
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(bodyRan, 'the body must not run while Page.enable is still in flight').toBe(false);
 
     releaseInterception();
@@ -252,8 +289,7 @@ describe('withGuest - agent input signalling', () => {
       { selector: { projectId: 'p' }, capability: 'navigate', config: config() },
       async () => { bodyRan = true; return true; },
     );
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(bodyRan, 'the body must not run before the authenticator is installed').toBe(false);
     expect(vi.mocked(markAgentControl)).toHaveBeenCalledWith('p', 't');
     releaseInstall();
@@ -466,8 +502,7 @@ describe('withGuest - agent input signalling', () => {
 describe('withGuest - capability gating', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(attachDebugger).mockReturnValue(true);
-    vi.mocked(isDebuggerAttached).mockReturnValue(false);
+    startDetached();
     // These suites share one guest id against the real registry singleton, so
     // the per-guest drive queues must be dropped between tests or a test that
     // leaves a drive in flight stalls every later one.
@@ -506,8 +541,7 @@ describe('withGuest - capability gating', () => {
 describe('withGuest - lockWaitMs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(attachDebugger).mockReturnValue(true);
-    vi.mocked(isDebuggerAttached).mockReturnValue(false);
+    startDetached();
     resetGuestDriveQueuesForTests();
     browserPaneRegistry.detachAll();
     browserPaneRegistry.register({ handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null });
@@ -540,13 +574,361 @@ describe('withGuest - lockWaitMs', () => {
     releaseHolder();
     expect(await holder).toEqual({ ok: true, data: 'held' });
   });
+
+  // The drive log is how a slow page is told apart from a contended pane, so a call refused
+  // at its bound has to say which of the two its time went to.
+  describe('what the drive log records at the bound', () => {
+    const LOCK_WAIT_MS = 5000;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function paneBusyRecords() {
+      return vi.mocked(logDrive).mock.calls.map(([record]) => record).filter((record) => record.outcome === 'pane-busy');
+    }
+
+    it('logs a body that started and never finished as running time, not waiting', async () => {
+      let releaseBody: () => void = () => {};
+      let bodyStarted = false;
+      const call = withGuest(
+        { selector: { projectId: 'p' }, capability: 'observe', config: config(), lockWaitMs: LOCK_WAIT_MS },
+        async () => {
+          bodyStarted = true;
+          await new Promise<void>((resolve) => { releaseBody = resolve; });
+          return 'late';
+        },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(LOCK_WAIT_MS);
+        expect(await call).toMatchObject({ ok: false, error: { kind: 'pane-busy' } });
+        expect(bodyStarted).toBe(true);
+        const records = paneBusyRecords();
+        expect(records).toHaveLength(1);
+        expect(records[0].waitedMs).toBeLessThan(100);
+        expect(records[0].durationMs).toBeGreaterThanOrEqual(LOCK_WAIT_MS - 100);
+      } finally {
+        releaseBody();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    });
+
+    it('logs a call still queued behind a holder as waiting time, not running', async () => {
+      let releaseHolder: () => void = () => {};
+      let holderStarted = false;
+      // The holder keeps the default bound, which is far past the waiter's.
+      const holder = withGuest({ selector: { projectId: 'p' }, capability: 'observe', config: config() }, async () => {
+        holderStarted = true;
+        await new Promise<void>((resolve) => { releaseHolder = resolve; });
+        return 'held';
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(holderStarted).toBe(true);
+        const body = vi.fn(async () => 'never');
+        const waiter = withGuest(
+          { selector: { projectId: 'p' }, capability: 'observe', config: config(), lockWaitMs: LOCK_WAIT_MS },
+          body,
+        );
+        await vi.advanceTimersByTimeAsync(LOCK_WAIT_MS);
+        expect(await waiter).toMatchObject({ ok: false, error: { kind: 'pane-busy' } });
+        const records = paneBusyRecords();
+        expect(records).toHaveLength(1);
+        expect(records[0].waitedMs).toBeGreaterThanOrEqual(LOCK_WAIT_MS - 100);
+        expect(records[0].durationMs).toBeLessThan(100);
+        expect(body).not.toHaveBeenCalled();
+      } finally {
+        releaseHolder();
+        await holder;
+      }
+    });
+  });
+});
+
+/**
+ * Whose page it is once the call is over (decision 58). A person's page has no
+ * debugger attached, and an agent's keeps it. What a user loses: one screenshot of
+ * the page they are signing in on leaves a debugger on it for good, for a bot
+ * check to see.
+ */
+describe('withGuest - a page the person has', () => {
+  const pageOf = { projectId: 'p', ownerKey: 't' };
+
+  function seedPane(): { id: number; isDestroyed: () => boolean } {
+    const guest = { id: 7, isDestroyed: () => false };
+    vi.mocked(webContents.fromId).mockImplementation((requestedId: number) =>
+      requestedId === 7 ? (guest as never) : (undefined as never));
+    bindGuestOwner(guest as never, pageOf);
+    return guest;
+  }
+
+  const drive = (capability: 'observe' | 'interact', body: () => Promise<unknown> = async () => 'ran') =>
+    withGuest({ selector: { projectId: 'p' }, capability, config: config() }, body);
+
+  const settle = () => vi.advanceTimersByTimeAsync(AGENT_INPUT_BURST_QUIET_MS + 1);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    startDetached();
+    resetGuestDriveQueuesForTests();
+    resetAgentInputSignalForTests();
+    browserPaneRegistry.detachAll();
+    browserPaneRegistry.register({ handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('an observe call attaches for its body and leaves the page with no debugger', async () => {
+    const guest = seedPane();
+    let attachedInBody = false;
+    await drive('observe', async () => { attachedInBody = attachedGuests.has(guest); return 'read'; });
+    await settle();
+    expect(attachedInBody).toBe(true);
+    expect(attachedGuests.has(guest)).toBe(false);
+  });
+
+  it('a call that takes the pane keeps the debugger, and so does an observe call after it', async () => {
+    const guest = seedPane();
+    await drive('interact');
+    await settle();
+    expect(attachedGuests.has(guest)).toBe(true);
+    await drive('observe');
+    await settle();
+    expect(attachedGuests.has(guest)).toBe(true);
+  });
+
+  // The press lands while the second call waits its turn, or the first call's end detaches under
+  // it. Either way the second body needs a debugger, and a click needs the passkey cover back.
+  it.each(['observe', 'interact'] as const)('an %s call queued behind a read runs attached after the person pressed', async (capability) => {
+    const guest = seedPane();
+    await drive('interact');
+    await settle();
+    let finishRead = (): void => undefined;
+    const first = drive('observe', () => new Promise((resolve) => { finishRead = () => resolve('read'); }));
+    await vi.advanceTimersByTimeAsync(0);
+    let attachedInBody = false;
+    const second = drive(capability, async () => { attachedInBody = attachedGuests.has(guest); return 'second'; });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(ensureVirtualAuthenticator).mockClear();
+
+    releaseAgentControl(guest as never);
+    // The strongest form of the race: nothing kept the debugger for the queued call.
+    attachedGuests.delete(guest);
+    finishRead();
+    expect(await first).toMatchObject({ ok: true, data: 'read' });
+    expect(await second).toMatchObject({ ok: true, data: 'second' });
+    expect(attachedInBody).toBe(true);
+    expect(vi.mocked(ensureVirtualAuthenticator).mock.calls.length > 0).toBe(capability === 'interact');
+
+    await settle();
+    expect(attachedGuests.has(guest), 'only a call that took the pane keeps it').toBe(capability === 'interact');
+  });
+
+  it('refuses with cdp-attach-failed when a queued call cannot attach again, and never runs its body', async () => {
+    const guest = seedPane();
+    let finishRead = (): void => undefined;
+    const first = drive('observe', () => new Promise((resolve) => { finishRead = () => resolve('read'); }));
+    await vi.advanceTimersByTimeAsync(0);
+    const body = vi.fn(async () => 'never');
+    const second = drive('observe', body);
+    await vi.advanceTimersByTimeAsync(0);
+    attachedGuests.delete(guest);
+    vi.mocked(attachDebugger).mockReturnValue(false);
+    finishRead();
+    await first;
+    expect(await second).toMatchObject({ ok: false, error: { kind: 'cdp-attach-failed' } });
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  // An agent that reads an empty network list as "no requests" reports a broken page that is fine.
+  it('tells the agent on the first call after the person took the page back, and not again once it has the page', async () => {
+    const guest = seedPane();
+    expect(await drive('interact')).toEqual({ ok: true, data: 'ran' });
+    await settle();
+    releaseAgentControl(guest as never);
+    expect(attachedGuests.has(guest)).toBe(false);
+
+    expect(await drive('interact')).toEqual({ ok: true, data: 'ran', note: PERSONS_PAGE_NOTE });
+    await settle();
+    expect(await drive('interact')).toEqual({ ok: true, data: 'ran' });
+  });
+
+  it('keeps the note for the next call when the one after the takeover fails', async () => {
+    const guest = seedPane();
+    await drive('interact');
+    await settle();
+    releaseAgentControl(guest as never);
+    expect((await drive('interact', async () => { throw new Error('boom'); })).ok).toBe(false);
+    await settle();
+    expect(await drive('interact')).toMatchObject({ ok: true, note: PERSONS_PAGE_NOTE });
+  });
+
+  const interactWithin = (lockWaitMs: number, body: () => Promise<unknown> = async () => 'ran') =>
+    withGuest({ selector: { projectId: 'p' }, capability: 'interact', config: config(), lockWaitMs }, body);
+
+  /** A promise the test settles, for a body or a CDP call that has to stay pending. */
+  function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve: (value: T) => void = () => undefined;
+    const promise = new Promise<T>((settlePromise) => { resolve = settlePromise; });
+    return { promise, resolve };
+  }
+
+  it('arms an interact call queued behind a read after the person pressed, and keeps the page attached', async () => {
+    const guest = seedPane();
+    const read = deferred<string>();
+    const first = drive('observe', () => read.promise);
+    await vi.advanceTimersByTimeAsync(0);
+    const second = drive('interact');
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(ensureVirtualAuthenticator).mockClear();
+
+    releaseAgentControl(guest as never);
+    read.resolve('read');
+    await first;
+    expect(await second).toMatchObject({ ok: true, data: 'ran' });
+    expect(vi.mocked(ensureVirtualAuthenticator)).toHaveBeenCalledWith(guest);
+    await settle();
+    expect(attachedGuests.has(guest)).toBe(true);
+  });
+
+  it('ignores a press that lands while a call is still preparing the page', async () => {
+    const guest = seedPane();
+    const arm = deferred<boolean>();
+    vi.mocked(ensureVirtualAuthenticator).mockImplementationOnce(() => arm.promise);
+    let controlledInBody = false;
+    const pending = drive('interact', async () => { controlledInBody = isUnderAgentControl('p', 't'); return 'ran'; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(ensureVirtualAuthenticator)).toHaveBeenCalledTimes(1);
+
+    releaseAgentControl(guest as never);
+    arm.resolve(true);
+    expect(await pending).toMatchObject({ ok: true, data: 'ran' });
+    expect(controlledInBody).toBe(true);
+    await settle();
+    expect(isUnderAgentControl('p', 't')).toBe(true);
+    expect(attachedGuests.has(guest)).toBe(true);
+  });
+
+  it('leaves no mark for a call refused before it ever held the guest', async () => {
+    seedPane();
+    const read = deferred<string>();
+    const holder = drive('observe', () => read.promise);
+    await vi.advanceTimersByTimeAsync(0);
+    const body = vi.fn(async () => 'never');
+    const queued = interactWithin(1000, body);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await queued).toMatchObject({ ok: false, error: { kind: 'pane-busy' } });
+    expect(isUnderAgentControl('p', 't')).toBe(false);
+
+    read.resolve('read');
+    await holder;
+    await settle();
+    expect(isUnderAgentControl('p', 't')).toBe(false);
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  it('answers page-not-answering when dialog interception never settles, and frees the queue', async () => {
+    seedPane();
+    vi.mocked(waitForDialogInterception).mockImplementationOnce(() => new Promise<void>(() => {}));
+    const body = vi.fn(async () => 'never');
+    const stuck = interactWithin(1000, body);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await stuck).toMatchObject({ ok: false, error: { kind: 'page-not-answering' } });
+    expect(body).not.toHaveBeenCalled();
+
+    const following = interactWithin(1000);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await following).toMatchObject({ ok: true, data: 'ran' });
+  });
+
+  // The call attached and never took the page. Its end lands in its own burst's quiet tail, when
+  // the page still counts as driven, so the detach has to be asked for again once that closes.
+  it('leaves no debugger on the page after a call that gave up before it took it', async () => {
+    const guest = seedPane();
+    vi.mocked(waitForDialogInterception).mockImplementationOnce(() => new Promise<void>(() => {}));
+    const stuck = interactWithin(1000);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await stuck).toMatchObject({ ok: false, error: { kind: 'page-not-answering' } });
+    expect(attachedGuests.has(guest)).toBe(true);
+
+    await settle();
+    expect(isUnderAgentControl('p', 't')).toBe(false);
+    expect(attachedGuests.has(guest)).toBe(false);
+  });
+
+  it('never runs the body when the arm settles after the call was answered', async () => {
+    seedPane();
+    const arm = deferred<boolean>();
+    vi.mocked(ensureVirtualAuthenticator).mockImplementationOnce(() => arm.promise);
+    const body = vi.fn(async () => 'never');
+    const pending = interactWithin(1000, body);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await pending).toMatchObject({ ok: false, error: { kind: 'page-not-answering' } });
+
+    arm.resolve(true);
+    await settle();
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  // A page the person has gets a `focus` and a `blur` nobody made for each round of emulation.
+  it('emulates focus for a read only on a page the person does not have', async () => {
+    seedPane();
+    await drive('observe');
+    await settle();
+    expect(ensureFocusEmulation).not.toHaveBeenCalled();
+
+    await drive('interact');
+    await settle();
+    expect(ensureFocusEmulation).toHaveBeenCalledTimes(1);
+
+    vi.mocked(ensureFocusEmulation).mockClear();
+    await drive('observe');
+    await settle();
+    expect(ensureFocusEmulation, 'a read of a pane the agent controls').toHaveBeenCalledTimes(1);
+  });
+
+  it('emulates focus for a read of an offscreen page, which has no bound owner', async () => {
+    const lane = { id: 7, isDestroyed: () => false };
+    vi.mocked(webContents.fromId).mockImplementation(() => lane as never);
+    await drive('observe');
+    expect(ensureFocusEmulation).toHaveBeenCalledWith(lane);
+  });
+
+  it("tells the second read in a row of a person's page that the first one's detach reset it", async () => {
+    seedPane();
+    expect(await drive('observe')).toEqual({ ok: true, data: 'ran' });
+    await settle();
+    expect(await drive('observe')).toEqual({ ok: true, data: 'ran', note: PERSONS_PAGE_NOTE });
+  });
+
+  it('keeps the note when the call that would have carried it was already answered pane-busy', async () => {
+    const guest = seedPane();
+    await drive('interact');
+    await settle();
+    releaseAgentControl(guest as never);
+
+    const slow = deferred<string>();
+    const pending = interactWithin(1000, () => slow.promise);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await pending).toMatchObject({ ok: false, error: { kind: 'pane-busy' } });
+    slow.resolve('late');
+    await settle();
+
+    expect(await drive('interact')).toEqual({ ok: true, data: 'ran', note: PERSONS_PAGE_NOTE });
+  });
 });
 
 describe('withGuest - resolution and attach', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(attachDebugger).mockReturnValue(true);
-    vi.mocked(isDebuggerAttached).mockReturnValue(false);
+    startDetached();
     // These suites share one guest id against the real registry singleton, so
     // the per-guest drive queues must be dropped between tests or a test that
     // leaves a drive in flight stalls every later one.
@@ -688,6 +1070,21 @@ describe('withGuest - resolution and attach', () => {
     expect(result.ok ? '' : result.error.detail).toContain('selector');
   });
 
+  it('answers page-not-answering for a page that missed the read limit, and reports nothing', async () => {
+    // A page busy in its own code is not our failure, and the agent has a next
+    // step: wait for the page, then take the screenshot again.
+    const reported = vi.spyOn(browserDriverReporter, 'report');
+    browserPaneRegistry.register({ handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null });
+    seedGuest(7);
+    const result = await withGuest({ selector: { sessionId: 'pane_s', projectId: 'p' }, capability: 'observe', config: config() }, async () => {
+      throw new PageNotAnsweringError();
+    });
+    expect(result).toMatchObject({ ok: false, error: { kind: 'page-not-answering' } });
+    expect(result.ok ? '' : result.error.detail).toContain('kangentic_browser_wait');
+    expect(reported).not.toHaveBeenCalled();
+    reported.mockRestore();
+  });
+
   it('reports a selector that named several visible elements as ambiguous-selector, with its candidates', async () => {
     // Not a driver-error either: the tool refused to guess which match the
     // agent meant (GitHub #820). The candidates have to survive the envelope,
@@ -705,6 +1102,236 @@ describe('withGuest - resolution and attach', () => {
     const detail = result.ok ? '' : result.error.detail;
     expect(detail).toContain('text="Save"');
     expect(detail).toContain('strict: false');
+  });
+});
+
+// DESKTOP-8J: a page checked as alive and closed while the call waited took a `loadURL` that threw
+// "Object has been destroyed". The agent was told of an internal error, and it was reported.
+describe('withGuest - a page that closes while the call waits', () => {
+  /** A guest that can be closed. As in Electron, its id stays readable and its methods throw. */
+  function closableGuest(host?: object) {
+    let destroyed = false;
+    const loadedUrls: string[] = [];
+    const guest = {
+      id: 7,
+      isDestroyed: () => destroyed,
+      get hostWebContents() {
+        if (destroyed) throw new TypeError('Object has been destroyed');
+        return host;
+      },
+      loadURL: (url: string): Promise<void> => {
+        if (destroyed) throw new TypeError('Object has been destroyed');
+        loadedUrls.push(url);
+        return Promise.resolve();
+      },
+      removeListener: () => undefined,
+    };
+    vi.mocked(webContents.fromId).mockImplementation((requestedId: number) =>
+      requestedId === 7 && !destroyed ? (guest as never) : (undefined as never));
+    return { guest, loadedUrls, close: () => { destroyed = true; } };
+  }
+
+  const navigateOptions = { selector: { projectId: 'p', callerTaskId: 't' }, capability: 'navigate' as const, config: config() };
+  const navigate = (guest: Electron.WebContents) => navigateGuest(guest, 'http://localhost:3000/');
+  const outcomes = () => vi.mocked(logDrive).mock.calls.map(([record]) => record.outcome);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    startDetached();
+    resetGuestDriveQueuesForTests();
+    resetAgentInputSignalForTests();
+    driverReportedErrors.length = 0;
+    browserPaneRegistry.detachAll();
+    browserPaneRegistry.register({ handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null });
+  });
+
+  afterEach(() => {
+    resetAgentInputSignalForTests();
+  });
+
+  // The reason is the registry's own, which the driver's fallback text does not carry.
+  it.each([
+    { label: 'already retired', retire: true, reason: 'its pane unmounted' },
+    { label: 'still registered', retire: false, reason: 'its tab was destroyed' },
+  ])('answers surface-gone, unreported, to a navigate whose page closed while it waited for the lock ($label)', async ({ retire, reason }) => {
+    const { close, loadedUrls } = closableGuest();
+    let releaseHolder: () => void = () => {};
+    let holderStarted: () => void = () => {};
+    const holderRunning = new Promise<void>((resolve) => { holderStarted = resolve; });
+    const holder = withGuest({ ...navigateOptions, capability: 'observe' }, async () => {
+      holderStarted();
+      await new Promise<void>((resolve) => { releaseHolder = resolve; });
+      return 'held';
+    });
+    await holderRunning;
+    const body = vi.fn(navigate);
+    const waiter = withGuest(navigateOptions, body);
+    // Past every wait ahead of the lock, so the close lands in the queue. A queued call
+    // prepares nothing until it holds the guest.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(guestDriveDepth(7)).toBe(2);
+    expect(vi.mocked(ensureVirtualAuthenticator)).not.toHaveBeenCalled();
+
+    close();
+    if (retire) browserPaneRegistry.unregister('pane_s', 'guest-destroyed');
+    releaseHolder();
+    await holder;
+    const result = await waiter;
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(result.ok ? '' : result.error.detail).toContain('pane_s');
+    expect(result.ok ? '' : result.error.detail).toContain(reason);
+    expect(result.ok ? '' : result.error.detail).toContain('kangentic_browser_open_pane');
+    expect(body).not.toHaveBeenCalled();
+    expect(loadedUrls).toEqual([]);
+    expect(driverReportedErrors).toEqual([]);
+    expect(outcomes()).toContain('surface-gone');
+    expect(isAgentDriving(7)).toBe(false);
+    expect(browserPaneRegistry.get('pane_s')).toBeFalsy();
+  });
+
+  // Asked by task, the closed handle would resolve to the replacement and the answer would lose it.
+  it('names the closed handle and its replacement when the task has a new pane by the time the call is answered', async () => {
+    const { close } = closableGuest();
+    const closableFromId = vi.mocked(webContents.fromId).getMockImplementation();
+    const replacement = { id: 8, isDestroyed: () => false, getURL: () => 'http://localhost:3000/' };
+    vi.mocked(webContents.fromId).mockImplementation((requestedId: number) =>
+      requestedId === 8 ? (replacement as never) : (closableFromId?.(requestedId) as never));
+    let releaseHolder: () => void = () => {};
+    let holderStarted: () => void = () => {};
+    const holderRunning = new Promise<void>((resolve) => { holderStarted = resolve; });
+    const holder = withGuest({ ...navigateOptions, capability: 'observe' }, async () => {
+      holderStarted();
+      await new Promise<void>((resolve) => { releaseHolder = resolve; });
+      return 'held';
+    });
+    await holderRunning;
+    const waiter = withGuest(navigateOptions, navigate);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    close();
+    browserPaneRegistry.register({ handle: 'pane_new', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 8, url: null });
+    releaseHolder();
+    await holder;
+    const result = await waiter;
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(result.ok ? '' : result.error.detail).toContain('pane_s');
+    expect(result.ok ? '' : result.error.detail).toContain('pane_new');
+  });
+
+  // The drive log is how a slow page is told apart from a contended pane.
+  it('logs a queued call whose page closed before its bound ran out as time spent waiting', async () => {
+    const lockWaitMs = 5000;
+    vi.useFakeTimers();
+    let releaseHolder: () => void = () => {};
+    let holder: Promise<unknown> = Promise.resolve();
+    try {
+      const { close } = closableGuest();
+      holder = withGuest({ ...navigateOptions, capability: 'observe' }, async () => {
+        await new Promise<void>((resolve) => { releaseHolder = resolve; });
+        return 'held';
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const body = vi.fn(navigate);
+      const waiter = withGuest({ ...navigateOptions, lockWaitMs }, body);
+      await vi.advanceTimersByTimeAsync(0);
+      close();
+      await vi.advanceTimersByTimeAsync(lockWaitMs);
+
+      expect(await waiter).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+      const records = vi.mocked(logDrive).mock.calls.map(([record]) => record).filter((record) => record.outcome === 'surface-gone');
+      expect(records).toHaveLength(1);
+      expect(records[0]?.waitedMs).toBeGreaterThanOrEqual(lockWaitMs - 100);
+      expect(records[0]?.durationMs).toBeLessThan(100);
+      expect(body).not.toHaveBeenCalled();
+    } finally {
+      releaseHolder();
+      await holder;
+      vi.useRealTimers();
+    }
+  });
+
+  it('answers surface-gone when the page closed before dialog interception was ready, and touches it no further', async () => {
+    const { close } = closableGuest();
+    vi.mocked(waitForDialogInterception).mockImplementationOnce(async () => { close(); });
+    const body = vi.fn(navigate);
+
+    const result = await withGuest(navigateOptions, body);
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(vi.mocked(ensureFocusEmulation)).not.toHaveBeenCalled();
+    expect(body).not.toHaveBeenCalled();
+    expect(driverReportedErrors).toEqual([]);
+  });
+
+  it('answers surface-gone when the page closed while its passkey cover went on', async () => {
+    const { close } = closableGuest();
+    vi.mocked(ensureVirtualAuthenticator).mockImplementationOnce(async () => { close(); return false; });
+    const body = vi.fn(navigate);
+
+    const result = await withGuest(navigateOptions, body);
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(body).not.toHaveBeenCalled();
+    expect(driverReportedErrors).toEqual([]);
+  });
+
+  // The drive is already announced here, so an answer that skipped its end would keep the pane locked.
+  it('answers surface-gone when the page closed as the pane took the opening edge, and ends the drive', async () => {
+    vi.useFakeTimers();
+    try {
+      const { close } = closableGuest({});
+      setAgentInputSender((_guest, active) => {
+        if (!active) return;
+        close();
+        noteAgentInputArmed(7);
+      });
+      const body = vi.fn(navigate);
+
+      const result = await withGuest(navigateOptions, body);
+
+      expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+      expect(body).not.toHaveBeenCalled();
+      expect(driverReportedErrors).toEqual([]);
+      vi.advanceTimersByTime(AGENT_INPUT_BURST_QUIET_MS + 1);
+      expect(isAgentDriving(7)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('answers surface-gone, unreported, when the page closed under a body that then threw', async () => {
+    const { close } = closableGuest();
+
+    const result = await withGuest(navigateOptions, async (guest) => {
+      close();
+      return navigate(guest);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(driverReportedErrors).toEqual([]);
+  });
+
+  it('answers surface-gone, not pane-busy, when the call ran out of time on a page that closed', async () => {
+    const { close } = closableGuest();
+
+    const result = await withGuest({ ...navigateOptions, lockWaitMs: 20 }, async () => {
+      close();
+      return new Promise<never>(() => undefined);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+  });
+
+  it('still reports a TypeError from a page that is open', async () => {
+    const { guest } = closableGuest();
+    guest.loadURL = () => { throw new TypeError('our defect'); };
+
+    const result = await withGuest(navigateOptions, navigate);
+
+    expect(result).toMatchObject({ ok: false, error: { kind: 'driver-error', detail: 'our defect' } });
+    expect(driverReportedErrors).toHaveLength(1);
   });
 });
 
@@ -838,8 +1465,7 @@ describe('withGuest - a crashed page', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    vi.mocked(attachDebugger).mockReturnValue(true);
-    vi.mocked(isDebuggerAttached).mockReturnValue(false);
+    startDetached();
     resetGuestDriveQueuesForTests();
     browserPaneRegistry.detachAll();
     browserPaneRegistry.register({ handle: 'pane_c', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 11, url: null });
@@ -890,6 +1516,32 @@ describe('withGuest - a crashed page', () => {
     // Revived: the next drive at any tier runs normally.
     const after = await withGuest({ selector: { projectId: 'p' }, capability: 'observe', config: config() }, async () => 'observed');
     expect(after).toEqual({ ok: true, data: 'observed' });
+  });
+
+  it('marks the page used before it waits on the restart, so the idle sweep cannot close it meanwhile (#1518)', async () => {
+    const guest = crashableGuest(11, { reloadRevives: false });
+    guest.crash('oom');
+    const calledAt = Date.now() + 60_000;
+    vi.setSystemTime(calledAt);
+
+    const pending = withGuest({ selector: { projectId: 'p' }, capability: 'navigate', config: config() }, async () => 'navigated');
+
+    // The restart is still waiting for its dom-ready here.
+    expect(guest.reloads).toBe(1);
+    expect(browserPaneRegistry.get('pane_c')?.lastUsedAt).toBe(calledAt);
+
+    await vi.advanceTimersByTimeAsync(NAVIGATE_TIMEOUT_MS);
+    await pending;
+  });
+
+  it('a navigate whose stopped page is closed during the restart answers surface-gone, not page-crashed', async () => {
+    const guest = crashableGuest(11, { reloadRevives: false });
+    guest.crash('oom');
+    const pending = withGuest({ selector: { projectId: 'p' }, capability: 'navigate', config: config() }, async () => 'navigated');
+    guest.isDestroyed = () => true;
+    await vi.advanceTimersByTimeAsync(NAVIGATE_TIMEOUT_MS);
+    expect(await pending).toMatchObject({ ok: false, error: { kind: 'surface-gone' } });
+    expect(vi.mocked(attachDebugger)).not.toHaveBeenCalled();
   });
 
   it('a navigate whose page never comes back answers page-crashed at the navigation bound', async () => {

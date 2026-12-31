@@ -17,7 +17,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { format } from 'node:util';
 import type Database from 'better-sqlite3';
-import { closeProjectDb, configureProjectDbAccess, getProjectDb, projectDbPath, setProjectDbInitializer, setWalAutoCheckpoint } from '../../db/database';
+import {
+  closeProjectDb, configureProjectDbAccess, getOpenProjectDb, getProjectDb, openProjectDbIds, projectDbPath, setProjectDbInitializer,
+  setWalAutoCheckpoint,
+} from '../../db/database';
 import { setAfterCommitHook } from '../../db/transaction';
 import { relaySlowSyncSpans, timeSyncWork } from '../../diagnostics/event-loop-lag';
 import { loadVecExtensionFrom } from '../vec-support';
@@ -29,10 +32,13 @@ import { installWriteBudget } from '../write-budget';
 import { retrievalHandlers, type WorkerContext } from './methods';
 import { closedProjectFailure, projectClosedError } from './closed-projects';
 import { createWorkerAppNap, type WorkerAppNap } from './worker-app-nap';
+import { VEC_RECHECK_DELAY_MS, isUnpackedPath, unpackedMissingBucket } from './unpacked-packages';
 import { createAppNapActivity, importKoffiForAppNap } from '../../platform/app-nap-activity';
 import type { KnowledgeGraphBuildProgress } from '../../../shared/types';
 import type {
   FromWorkerMessage,
+  HandledErrorMessage,
+  VecLateLoad,
   InitMessage,
   RequestMessage,
   RetrievalEventName,
@@ -68,6 +74,53 @@ let vecLoadError: string | null = null;
 let vecLoadablePath: string | null = null;
 /** A failed sqlite-vec load is relayed to main once per worker run. */
 let vecLoadFailureSent = false;
+/** What the worker knows the moment a load fails. */
+type VecLoadFailureFacts = Omit<HandledErrorMessage, 'type' | 'code' | 'unpackedMissing' | 'fileAppeared' | 'lateLoad'>;
+
+/**
+ * A packaged app whose sqlite-vec file is missing (Sentry DESKTOP-4Q, on the first run after an
+ * update): wait, look once more, then send the one report, with what was missing at the failure,
+ * whether the file had come, and whether it then loaded. A quit or a crash inside the wait loses
+ * the report.
+ */
+function reportMissingVecFileLater(facts: VecLoadFailureFacts, loadablePath: string): void {
+  const unpackedMissing = unpackedMissingBucket(loadablePath);
+  setTimeout(() => {
+    const fileAppeared = fs.existsSync(loadablePath);
+    const lateLoad = fileAppeared ? loadVecIntoOpenDatabases(loadablePath) : undefined;
+    post({
+      type: 'handledError', code: 'sqlite_vec_load', ...facts, unpackedMissing, fileAppeared,
+      ...(lateLoad ? { lateLoad } : {}),
+    });
+  }, VEC_RECHECK_DELAY_MS).unref();
+}
+
+/**
+ * Load a sqlite-vec file that arrived late into every database already open, so search by meaning
+ * works for the rest of the run. One opened from here on loads it in the initializer. Each
+ * database is tried, whatever another one did. Returns `loaded`, or why a database would not
+ * take it, and nothing with none open.
+ */
+function loadVecIntoOpenDatabases(loadablePath: string): VecLateLoad | undefined {
+  let outcome: VecLateLoad | undefined;
+  let failure: string | null = null;
+  for (const projectId of openProjectDbIds()) {
+    const db = getOpenProjectDb(projectId);
+    if (!db) continue;
+    try {
+      loadVecExtensionFrom(db, loadablePath);
+      outcome ??= 'loaded';
+    } catch (error) { // report-ok: the cause returned here goes out in the caller's one report, as `lateLoad`.
+      failure = error instanceof Error ? error.message : String(error);
+      outcome = vecLoadCause(failure);
+      console.warn('[retrieval-worker] sqlite-vec appeared and would not load:', error);
+    }
+  }
+  vecLoadError = failure;
+  if (outcome === 'loaded') console.info('[retrieval-worker] sqlite-vec appeared and loaded, semantic search enabled');
+  return outcome;
+}
+
 /** macOS: this worker's App Nap activity, held while main holds its own. */
 let workerAppNap: WorkerAppNap | null = null;
 
@@ -121,19 +174,19 @@ function initialize(message: InitMessage): void {
       const loadMessage = error instanceof Error ? error.message : String(error);
       vecLoadError = loadMessage;
       console.warn('[retrieval-worker] sqlite-vec unavailable, semantic search disabled:', error);
-      // Semantic search is off for this install from here, so main hears of it,
-      // once: the loader's reason as a fixed word and whether the file is there,
-      // never the message, which holds the install path (Sentry DESKTOP-4Q).
+      // Semantic search is off until a load succeeds, so main hears of it, once:
+      // the loader's reason as a fixed word and whether the file is there, never
+      // the message, which holds the install path (Sentry DESKTOP-4Q).
       if (!vecLoadFailureSent) {
         vecLoadFailureSent = true;
-        post({
-          type: 'handledError',
-          code: 'sqlite_vec_load',
+        const facts: VecLoadFailureFacts = {
           ...errorShapeOf(error),
           loadCause: vecLoadCause(loadMessage),
           fileExists: fs.existsSync(vecLoadablePath),
           dirExists: fs.existsSync(path.dirname(vecLoadablePath)),
-        });
+        };
+        if (!facts.fileExists && isUnpackedPath(vecLoadablePath)) reportMissingVecFileLater(facts, vecLoadablePath);
+        else post({ type: 'handledError', code: 'sqlite_vec_load', ...facts });
       }
     }
   });
@@ -201,8 +254,24 @@ async function dispatch(message: RequestMessage): Promise<void> {
   } catch (caught) {
     // A statement that failed on a handle `project.close` shut answers as the close.
     const error = closedProjectFailure(caught, method, message.params, isClosed);
-    post({ type: 'reply', id: message.id, ok: false, error: error instanceof Error ? error.message : String(error), ...errorShapeOf(error) });
+    const shape = errorShapeOf(error);
+    post({
+      type: 'reply', id: message.id, ok: false, error: error instanceof Error ? error.message : String(error), ...shape,
+      ...unopenedFileFact(shape.errorCode, message.params),
+    });
   }
+}
+
+/**
+ * Whether a project's database file was there when SQLite could not open it (Sentry DESKTOP-8K):
+ * gone, or there with something keeping it or a sidecar of it shut. A folder this process may not
+ * read answers as gone, since `existsSync` cannot tell the two apart. Only looks. Opening the file
+ * to find out more would drop this process's SQLite locks on it at the close, on macOS and Linux.
+ */
+function unopenedFileFact(errorCode: string | undefined, params: unknown): { dbFileExists?: boolean } {
+  if (!errorCode?.startsWith('SQLITE_CANTOPEN')) return {};
+  const projectId = (params as { projectId?: unknown } | null | undefined)?.projectId;
+  return typeof projectId === 'string' ? { dbFileExists: fs.existsSync(projectDbPath(projectId)) } : {};
 }
 
 parentPort.on('message', (event: Electron.MessageEvent) => {

@@ -22,13 +22,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { PathLike, RmOptions } from 'node:fs';
+import type { PathLike } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { remoteExportPath, serializeCliTarget, type SshCliPlace } from '../../src/main/agent/shared/cli-target';
 import { prepareWslHookTransport, wslHookPaths } from '../../src/main/agent/shared/wsl-hook-transport';
 import { fromPtyHostError } from '../../src/main/pty/host/protocol';
 import type { SshRunResult } from '../../src/main/remote/link/ssh-run';
 import type { HostCommandRequest, HostCommandResult } from '../../src/main/remote/protocol/messages';
+import type { RemoteHostingDeps } from '../../src/main/remote/remote-hosting';
 import type { RemoteSessionFiles, RemoteSessionRegistration, RemoteSessionRelay, RemoteTranscriptSource } from '../../src/main/remote/remote-session-relay';
 import type { SshHostAdminDeps } from '../../src/main/remote/ssh-host-admin';
 import type { RunProgram, SshSetupDeps } from '../../src/main/remote/ssh-setup';
@@ -41,10 +42,13 @@ vi.mock('../../src/main/analytics/error-reporting', async (importOriginal) => ({
   reportHandledError,
 }));
 
+const removeFolderWithinBudget = vi.hoisted(() => vi.fn<(folder: string) => Promise<void>>(async () => undefined));
+// The wait for a held folder, 30 seconds of it, is project-delete-removed-worktrees.test.ts's.
+vi.mock('../../src/main/git/remove-folder-within-budget', () => ({ removeFolderWithinBudget }));
+
 /** Failures a test injects into this computer's disk. Null leaves the real call alone. */
 const fileFaults = vi.hoisted(() => ({
   renameSync: null as null | (() => Error),
-  rm: null as null | (() => Error),
   access: null as null | (() => Error),
 }));
 vi.mock('node:fs', async (importOriginal) => {
@@ -58,17 +62,12 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  const rm = async (target: PathLike, options?: RmOptions): Promise<void> => {
-    const fault = fileFaults.rm?.();
-    if (fault) throw fault;
-    await actual.rm(target, options);
-  };
   const access = async (target: PathLike, mode?: number): Promise<void> => {
     const fault = fileFaults.access?.();
     if (fault) throw fault;
     await actual.access(target, mode);
   };
-  return { ...actual, default: { ...actual, rm, access }, rm, access };
+  return { ...actual, default: { ...actual, access }, access };
 });
 
 // `createRemoteHosting` reads these two tables and builds its own `ssh` runner.
@@ -107,7 +106,6 @@ beforeEach(() => {
   vi.resetModules();
   reportHandledError.mockReset();
   fileFaults.renameSync = null;
-  fileFaults.rm = null;
   fileFaults.access = null;
   sshControl.run = null;
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kangentic-remote-report-'));
@@ -463,12 +461,11 @@ describe('removing a worktree on a host', () => {
     const backend = createRemoteWorktreeResolver({
       remoteOfProjectPath: () => ({ hostId: 'host-1', path: '/home/dev/api' }),
       runCommand,
-      pathPresence: async (_hostId, paths) => paths.map(() => 'absent' as const),
     })(shellFolder);
 
-    const removed = await backend?.removeWorktree(path.join(shellFolder, 'Fix Acme billing'));
+    const removed = await backend?.removeWorktree(path.join(shellFolder, 'Fix Acme billing'), { id: 'task-1', branch: null });
 
-    expect(removed).toBe(false);
+    expect(removed).toBe('failed');
     expect(runCommand).not.toHaveBeenCalled();
     expect(onlyReportTags()).toMatchObject({ source: 'remote_host', stage: 'worktree_path', error_name: 'Error' });
     expectNoUserText();
@@ -680,7 +677,7 @@ async function makeAdmin(options: AdminRigOptions = {}) {
     } as unknown as SshHostAdminDeps['hosting'],
     projects: { listOnHost: () => [] },
     setup,
-    removeProject: async () => undefined,
+    removeProject: async () => async () => null,
     suspendProjectSessions: async () => undefined,
     remoteProjectsRoot: shellRoot,
     newShellFolder: () => path.join(shellRoot, 'shell-new'),
@@ -753,7 +750,7 @@ describe('clearing a host\'s data and deleting a remote project', () => {
   it('reports a copy of the host\'s transcripts that stays, under stage home_mirror_remove, and still answers', async () => {
     const { admin } = await makeAdmin({ removeHomeMirror: async () => { throw diskFailure('EBUSY', 'rmdir'); } });
 
-    await expect(admin.clearHostData(HOST_ID)).resolves.toBeUndefined();
+    await expect(admin.clearHostData(HOST_ID)).resolves.toEqual({ foldersLeft: [] });
 
     expect(onlyReportTags()).toMatchObject({ source: 'remote_host', stage: 'home_mirror_remove', errno: 'EBUSY', syscall: 'rmdir' });
     expect(reportHandledError.mock.calls[0][3]).toEqual(['handled-env', 'Error', 'EBUSY']);
@@ -764,12 +761,23 @@ describe('clearing a host\'s data and deleting a remote project', () => {
     const { admin, shellRoot } = await makeAdmin();
     const shell = path.join(shellRoot, 'shell-a');
     fs.mkdirSync(shell, { recursive: true });
-    fileFaults.rm = () => diskFailure('EPERM', 'rm');
+    removeFolderWithinBudget.mockRejectedValueOnce(diskFailure('EPERM', 'rmdir'));
+    reportHandledError.mockReturnValueOnce(true);
 
-    await expect(admin.removeShellFolder(shell)).resolves.toBeUndefined();
+    await expect(admin.removeShellFolder(shell)).resolves.toEqual({ path: shell, reported: true });
 
     expect(onlyReportTags()).toMatchObject({ source: 'remote_host', stage: 'shell_folder_remove', errno: 'EPERM' });
     expectNoUserText();
+  });
+
+  it('names the entry inside a shell folder that the removal stopped at', async () => {
+    const { admin, shellRoot } = await makeAdmin();
+    const shell = path.join(shellRoot, 'shell-a');
+    const lockedEntry = path.join(shell, '.kangentic', 'locked');
+    fs.mkdirSync(shell, { recursive: true });
+    removeFolderWithinBudget.mockRejectedValueOnce(Object.assign(diskFailure('EPERM', 'rmdir'), { path: lockedEntry }));
+
+    await expect(admin.removeShellFolder(shell)).resolves.toMatchObject({ path: shell, blockedPath: lockedEntry });
   });
 });
 
@@ -804,12 +812,13 @@ describe('connecting a host', () => {
   }
 
   interface ConnectOptions {
-    hostAsset?: () => { version: string; sha256: string; arch: 'x64'; filePath: string; prepare?: () => Promise<void> } | null;
+    hostAsset?: RemoteHostingDeps['hostAsset'];
+    programMayArrive?: boolean;
     /** What the pty host answers when the link is added. */
     addHost?: () => Promise<unknown>;
   }
 
-  async function connect(options: ConnectOptions = {}): Promise<{ state: string | undefined; detail: string | null | undefined }> {
+  async function makeHosting(options: ConnectOptions = {}) {
     const { createRemoteHosting } = await import('../../src/main/remote/remote-hosting');
     const sessionManager = Object.assign(new EventEmitter(), {
       setRemoteSessionRelay: () => undefined,
@@ -821,10 +830,16 @@ describe('connecting a host', () => {
       sessionManager: sessionManager as never,
       projects: () => ({ list: () => [], listIncludingHidden: () => [] }),
       hostAsset: options.hostAsset ?? (() => ({ version: '1.0.0', sha256: ASSET_SHA, arch: 'x64', filePath: path.join(scratch, 'asset.tar.gz') })),
+      ...(options.programMayArrive === undefined ? {} : { programMayArrive: options.programMayArrive }),
       sshPath: 'ssh',
       log: () => undefined,
     });
     teardown.push(() => hosting.relay.dispose());
+    return hosting;
+  }
+
+  async function connect(options: ConnectOptions = {}): Promise<{ state: string | undefined; detail: string | null | undefined }> {
+    const hosting = await makeHosting(options);
 
     await expect(hosting.connectHost('host-1')).resolves.toBeUndefined();
 
@@ -837,6 +852,104 @@ describe('connecting a host', () => {
 
     expect(state).toBe('unreachable');
     expect(onlyReportTags()).toMatchObject({ source: 'remote_host', stage: 'connect_install', error_name: 'HostProgramMissingError' });
+  });
+
+  // Sentry DESKTOP-8V: the first connect after an update ran before the program's files were on disk.
+  describe('a program whose files are not on disk yet, at launch', () => {
+    const asset = () => ({ version: '1.0.0', sha256: ASSET_SHA, arch: 'x64' as const, filePath: path.join(scratch, 'asset.tar.gz') });
+    const missing = { assets: [], problemKind: 'file_missing' as const };
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('connects by itself once they are there, with no Reconnect and no report', async () => {
+      sshAnswering({ installed: true });
+      const answers = [missing];
+      const added = vi.fn(async () => undefined);
+      const hosting = await makeHosting({ programMayArrive: true, hostAsset: () => answers.shift() ?? { assets: [asset()], problemKind: null }, addHost: added });
+
+      await hosting.connectAll();
+      expect(hosting.status.get('host-1')?.state).toBe('unreachable');
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(added).toHaveBeenCalled();
+      expect(hosting.hostService.isConnected('host-1')).toBe(true);
+      expect(reportHandledError).not.toHaveBeenCalled();
+    });
+
+    it('gives up after a bounded time, and only then reports, with what was wrong', async () => {
+      const hostAsset = vi.fn(() => missing);
+      const hosting = await makeHosting({ programMayArrive: true, hostAsset });
+
+      await hosting.connectAll();
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(reportHandledError).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+
+      expect(onlyReportTags()).toMatchObject({ stage: 'connect_install', error_name: 'HostProgramMissingError', program_problem: 'file_missing' });
+      const asked = hostAsset.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(hostAsset).toHaveBeenCalledTimes(asked);
+    });
+
+    // Nothing follows a Reconnect, so a report held back for tries that never come is a report never sent.
+    it('is reported at once on a Reconnect, whose one attempt is all there is', async () => {
+      const hosting = await makeHosting({ programMayArrive: true, hostAsset: () => missing });
+
+      await hosting.connectHost('host-1');
+
+      expect(onlyReportTags()).toMatchObject({ stage: 'connect_install', error_name: 'HostProgramMissingError', program_problem: 'file_missing' });
+    });
+
+    it('is not tried again in a development build, where nothing will bring them', async () => {
+      const hostAsset = vi.fn(() => missing);
+      const hosting = await makeHosting({ programMayArrive: false, hostAsset });
+
+      await hosting.connectAll();
+      const asked = hostAsset.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+
+      expect(hostAsset).toHaveBeenCalledTimes(asked);
+      expect(onlyReportTags()).toMatchObject({ program_problem: 'file_missing' });
+    });
+  });
+
+  // Sentry DESKTOP-8T: -1 as Windows gives it. ssh died, so no script on the host failed.
+  it.each([
+    ['during the install', { upload: { code: 4294967295, stdout: '', stderr: '' } }],
+    ['at the first look at the host', { probe: { code: 4294967295, stdout: '', stderr: '' } }],
+  ])('tries again when ssh itself died %s, and reports nothing', async (_label, steps) => {
+    vi.useFakeTimers();
+    try {
+      sshAnswering(steps);
+      const hosting = await makeHosting();
+      await hosting.connectAll();
+      expect(hosting.status.get('host-1')?.state).toBe('unreachable');
+
+      sshAnswering({});
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(hosting.hostService.isConnected('host-1')).toBe(true);
+      expect(reportHandledError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports an install script that failed at launch at once, and does not run it again', async () => {
+    vi.useFakeTimers();
+    try {
+      sshAnswering({ upload: { code: 1, stdout: '', stderr: '' } });
+      const hosting = await makeHosting();
+      await hosting.connectAll();
+      expect(onlyReportTags()).toMatchObject({ stage: 'connect_install', error_name: 'HostInstallError', exit_code: '1' });
+
+      sshAnswering({});
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(hosting.hostService.isConnected('host-1')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports an install script that ran on the host and failed there, with its exit status', async () => {

@@ -35,6 +35,10 @@ const ICON_STORIES: Readonly<Record<string, IconStory>> = {
   Users: { story: 'your agent accounts', files: ['components/settings/AppSettingsPanel.tsx'] },
   GitFork: { story: 'a git worktree', files: ['components/settings/tabs/GitTab.tsx', REGISTRY] },
   Gauge: { story: 'performance', files: ['components/settings/AppSettingsPanel.tsx', 'components/settings/tabs/PerformanceTab.tsx'] },
+  Undo2: {
+    story: 'puts a change back',
+    files: ['components/browser/annotations/AnnotationBar.tsx', 'components/dialogs/task-detail/changes/FileTreePanel.tsx', 'components/settings/tabs/DesignGuideDialog.tsx'],
+  },
   Braces: { story: 'template variables', files: ['components/TemplateVariablePicker.tsx'] },
   Share2: {
     story: 'an artifact published to the web: Publish, and the mark on what is published',
@@ -82,6 +86,7 @@ const ICON_STORIES: Readonly<Record<string, IconStory>> = {
   Clock: {
     story: 'waiting, or a point in time',
     files: [
+      'components/IconBadge.tsx',
       'components/board/ActivityCellContent.tsx',
       'components/board/task-card-view.tsx',
       'components/dialogs/board-manager/automation-icons.tsx',
@@ -142,12 +147,11 @@ const ICON_STORIES: Readonly<Record<string, IconStory>> = {
     ],
   },
   BellDot: { story: 'an unread notification badge', files: ['components/settings/tabs/NotificationsTab.tsx'] },
-  Timer: { story: 'elapsed time', files: ['components/terminal/ContextBar.tsx', 'components/workflows/WorkflowsListBody.tsx'] },
+  Timer: { story: 'elapsed time', files: ['components/artifacts/view/ArtifactAgentDrawer.tsx', 'components/terminal/ContextBar.tsx', 'components/workflows/WorkflowsListBody.tsx'] },
   Hourglass: { story: 'agent active time', files: ['components/stats/KpiTiles.tsx', 'components/terminal/ContextBar.tsx'] },
   Feather: {
     story: 'saved prompts',
     files: [
-      'components/board/PromptsButton.tsx',
       'components/board/PromptsMenu.tsx',
       'components/dialogs/task-detail/TaskDetailHeader.tsx',
       'components/settings/AppSettingsPanel.tsx',

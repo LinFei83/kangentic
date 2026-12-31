@@ -47,6 +47,13 @@ import {
  * only its agent child is missing. See docs/architecture/sessions/agent-absence-sweep.md,
  * "Deciding the agent is gone".
  *
+ * **A session on an SSH host** has a PTY and no pid here (`getRootPid` answers
+ * null). There is no tree to walk and nothing on this machine to probe, so none
+ * of the tiers above run for it. It gets the two checks that need no process:
+ * the transcript drain and the holders' own time limits (#1387). A shell of its
+ * that ends with no notice in the transcript is still held until the engine's
+ * five minute cap.
+ *
  * Failure modes:
  *   - Probe times out -> empty descendants -> no signal this cycle.
  *   - Claude CLI itself dies -> isAlive(rootPid) false -> watcher
@@ -56,9 +63,10 @@ import {
  *
  * Polling runs while any session is registered, but each cycle is lazy: when no
  * session has descendant-tracking work (no shell-like helper baseline, no
- * tracked bg shells, no in-flight PID capture, no running foreground tool), the
- * cycle skips the OS process enumeration and does only a cheap per-PID
- * root-death probe. The full tree walk runs only on cycles where at least one
+ * helper waiting for its second look, no tracked bg shells, no in-flight PID
+ * capture, no running foreground tool), the cycle skips the OS process
+ * enumeration and does only a cheap per-PID root-death probe and the transcript
+ * drain. The full tree walk runs only on cycles where at least one
  * session needs it. Polling stops when all sessions unregister.
  */
 
@@ -170,10 +178,14 @@ export interface BgShellWatcherCallbacks {
    */
   endExpiredHolders?(sessionId: string): void;
   /**
+   * The pid of the session's PTY root on this machine. Null: its PTY runs on an
+   * SSH host, so there is no process here to watch. Undefined: it has no PTY.
+   */
+  getRootPid(sessionId: string): number | null | undefined;
+  /**
    * Read accessors for the watcher to introspect engine state. The
    * watcher does not own counters - it observes them.
    */
-  getRootPid(sessionId: string): number | undefined;
   getActiveShellCount(sessionId: string): number;
   /**
    * The engine's currently-tracked NAMED background shell ids (from
@@ -190,7 +202,7 @@ export interface BgShellWatcherCallbacks {
    * short-lived direct-child bash that we don't want to fold into
    * `preExistingHelpers`. Once the tool ends and pendingToolCount
    * drops to zero, any persistent shell-like children are treated
-   * as helpers and rebased up.
+   * as helpers and rebased up on their second look.
    */
   getPendingToolCount(sessionId: string): number;
 }
@@ -236,8 +248,9 @@ function defaultStatOutputFile(filePath: string): OutputFileSample | null {
 
 interface SessionWatchState {
   /** Root PID for this session: its PTY, i.e. the SHELL. The agent CLI is a
-   *  DESCENDANT of this pid, never this pid itself. */
-  rootPid: number;
+   *  DESCENDANT of this pid, never this pid itself. Null for a PTY on an SSH
+   *  host: only the transcript drain and the time limits run for it. */
+  rootPid: number | null;
   /**
    * Count of pre-existing direct shell-like descendants captured on
    * the first cycle. These are background helpers the agent CLI itself
@@ -260,8 +273,8 @@ interface SessionWatchState {
    * Topmost shell-like descendant PIDs that are NOT background work: the
    * pre-existing helpers captured at the first-cycle anchor (agent CLI's
    * MCP servers, statusline workers) plus any helper that materializes
-   * post-anchor on a `pendingTools === 0` surplus rebase. Used to exclude
-   * helpers when diffing the tree to capture a new bg shell's PID (Tier A).
+   * post-anchor, filed on its second look (`unsettledHelperPids`). Used to
+   * exclude helpers when diffing the tree to capture a new bg shell's PID (Tier A).
    * Pruned to live PIDs on healthy cycles (Windows reuses PIDs aggressively).
    * Over-inclusive at resume (resumed bg shells are anonymous and never
    * Tier-A capture candidates), which is acceptable.
@@ -274,6 +287,14 @@ interface SessionWatchState {
    * ever file them.
    */
   heldBackHelperPids: Set<number>;
+  /**
+   * Unaccounted PIDs waiting for their second look. A shell runs a moment
+   * before its start hook is read, so a PID is folded only when a second cycle
+   * with no foreground tool still finds it unexplained. A cycle with a tool
+   * running in between keeps the first look, and any other cycle that does not
+   * see the PID drops it.
+   */
+  unsettledHelperPids: Set<number>;
   /**
    * Named bg shells (from `noteBackgroundShellStarted`) awaiting OS-PID
    * capture, mapped to remaining retry cycles. Resolved by tree-diff: when
@@ -499,12 +520,14 @@ export class BgShellWatcher {
 
   /**
    * Register a session for watching. Idempotent. Captures the root
-   * PID from callbacks once available and resets the baseline.
+   * PID from callbacks once available and resets the baseline. A session with
+   * no PTY is refused; one whose PTY is on an SSH host (null) is watched without
+   * a tree.
    */
   registerSession(sessionId: string): void {
     if (this.disposed) return;
     const rootPid = this.callbacks.getRootPid(sessionId);
-    if (!rootPid || rootPid <= 0) return;
+    if (rootPid === undefined || (rootPid !== null && rootPid <= 0)) return;
     if (this.states.has(sessionId)) {
       const existing = this.states.get(sessionId)!;
       existing.rootPid = rootPid;
@@ -525,6 +548,7 @@ export class BgShellWatcher {
       trackedShellPids: new Map(),
       helperPids: new Set(),
       heldBackHelperPids: new Set(),
+      unsettledHelperPids: new Set(),
       pendingCaptures: new Map(),
       candidateForegroundShellPid: null,
       consecutiveDeficitCycles: 0,
@@ -550,7 +574,9 @@ export class BgShellWatcher {
    * consecutive empty observations are still what retires it.
    */
   requestAgentAbsenceCheck(sessionId: string): void {
-    if (this.disposed || !this.states.has(sessionId)) return;
+    if (this.disposed) return;
+    const state = this.states.get(sessionId);
+    if (!state || state.rootPid === null) return;
     this.absenceCheckRequests.set(sessionId, AGENT_ABSENCE_REQUEST_CYCLES);
     this.resetPollBackoff();
   }
@@ -572,7 +598,7 @@ export class BgShellWatcher {
   registerShellPid(sessionId: string, shellId: string, pid: number): void {
     if (this.disposed) return;
     const state = this.states.get(sessionId);
-    if (!state) return;
+    if (!state || state.rootPid === null) return;
     if (!Number.isInteger(pid) || pid <= 0) return;
     state.trackedShellPids.set(shellId, pid);
     // A newly-tracked shell PID is a transition: poll at base while it settles.
@@ -590,12 +616,14 @@ export class BgShellWatcher {
    *   - Otherwise queue a tree-diff capture over the next few cycles.
    * Either way Tier A liveness (`onShellsObservedAlive` even when the count
    * heuristic is out of sync) only kicks in once the PID is captured; until
-   * then the count heuristic and the 5-min named cap govern.
+   * then the count heuristic and the 5-min named cap govern. A session on an
+   * SSH host has no tree to capture from: an id there that looks like a pid would
+   * name an unrelated process on this machine.
    */
   noteBackgroundShellStarted(sessionId: string, shellId: string, options: { movedFromForeground?: boolean } = {}): void {
     if (this.disposed) return;
     const state = this.states.get(sessionId);
-    if (!state) return;
+    if (!state || state.rootPid === null) return;
     if (state.trackedShellPids.has(shellId)) return;
     // A new bg shell is the key transition: snap to base cadence so the
     // PID_CAPTURE_RETRY_CYCLES budget operates on its designed ~2s window
@@ -716,15 +744,24 @@ export class BgShellWatcher {
     this.polling = true;
     try {
       // Snapshot session ids first - cycle is async and registrations
-      // can change in flight.
-      const sessionIds = Array.from(this.states.keys());
-      if (sessionIds.length === 0) return;
+      // can change in flight. Sessions on an SSH host are done here, before the
+      // listing below: nothing past this point applies to them, and a slow or
+      // failed listing must not hold their drain back.
+      const sessionIds: string[] = [];
+      for (const [sessionId, state] of [...this.states]) {
+        if (state.rootPid === null) this.cycleHostSession(sessionId, state);
+        else sessionIds.push(sessionId);
+      }
+      if (sessionIds.length === 0) {
+        this.consecutiveTreeCycles = 0;
+        return;
+      }
 
       // Per-cycle laziness: when NO session has descendant-tracking work this
-      // cycle (no shell-like helper baseline, no tracked bg shells, no in-flight
-      // PID capture, no running foreground tool - see `sessionNeedsTree`), skip
-      // the expensive OS enumeration entirely and do only the cheap per-PID
-      // root-death probe. `isAlive` is a native process.kill(pid, 0);
+      // cycle (no shell-like helper baseline, no helper waiting for its second
+      // look, no tracked bg shells, no in-flight PID capture, no running
+      // foreground tool - see `sessionNeedsTree`), skip the expensive OS
+      // enumeration entirely and do only the cheap per-PID root-death probe. `isAlive` is a native process.kill(pid, 0);
       // `listAllProcesses` is a pty host round trip that lists every process.
       // Any path to a new bg shell first raises pendingToolCount or
       // activeShellCount (engine state updates synchronously on the event), so
@@ -805,6 +842,21 @@ export class BgShellWatcher {
   }
 
   /**
+   * One cycle of a session whose PTY is on an SSH host. Its agent's transcript is
+   * copied here, so a finished shell is known from that. Nothing announces the
+   * end of such a session to the watcher the way a dead root pid does, so a
+   * session whose PTY is gone is dropped here, with no idle forced: its own exit
+   * path has settled its state.
+   */
+  private cycleHostSession(sessionId: string, state: SessionWatchState): void {
+    if (this.callbacks.getRootPid(sessionId) === undefined) {
+      this.unregisterSession(sessionId);
+      return;
+    }
+    this.drainFromTranscript(sessionId, state);
+  }
+
+  /**
    * Does this session have any tracking work that requires the full process
    * tree this cycle? Root-death detection does NOT (it uses the cheap
    * `isAlive(rootPid)` probe); everything else needs the enumeration. The arms:
@@ -816,6 +868,7 @@ export class BgShellWatcher {
    *   false-fire a natural exit. Only a zero baseline (no shell-like helpers to
    *   lose) is safe to skip - a deficit is then impossible and a new helper is a
    *   benign surplus reconciled when the tree is next walked.
+   * - `unsettledHelperPids`: the second look that files a new helper.
    * - tracked bg shells / in-flight PID captures: Tier A and the count
    *   heuristic need the tree to confirm liveness and detect exits.
    * - `pendingToolCount > 0`: the surplus branch memoizes a foreground bash PID
@@ -826,6 +879,7 @@ export class BgShellWatcher {
   private sessionNeedsTree(sessionId: string, state: SessionWatchState): boolean {
     return (
       state.preExistingHelpers !== 0
+      || state.unsettledHelperPids.size > 0
       || state.pendingCaptures.size > 0
       || state.trackedShellPids.size > 0
       || this.callbacks.getActiveShellCount(sessionId) > 0
@@ -863,7 +917,7 @@ export class BgShellWatcher {
    */
   private skipCycleSession(sessionId: string): void {
     const state = this.states.get(sessionId);
-    if (!state) return;
+    if (!state || state.rootPid === null) return;
     state.candidateForegroundShellPid = null;
     if (!this.probe.isAlive(state.rootPid)) {
       this.callbacks.onRootProcessDied(sessionId);
@@ -888,9 +942,8 @@ export class BgShellWatcher {
    *
    * The same read asks about shells the ledger still holds after the engine
    * drained them on a guess, whose notice used to reach nobody: one task's
-   * step check read its expired Monitors as running work for hours. One read,
-   * because the transcript is tailed from a cursor a second read would find
-   * already past the notice.
+   * step check read its expired Monitors as running work for hours. One read
+   * serves both, so the transcript is opened once a cycle.
    */
   private drainFromTranscript(sessionId: string, state: SessionWatchState): void {
     this.callbacks.endExpiredHolders?.(sessionId);
@@ -917,7 +970,7 @@ export class BgShellWatcher {
     allProcessPids: Set<number>,
   ): Promise<void> {
     const state = this.states.get(sessionId);
-    if (!state) return;
+    if (!state || state.rootPid === null) return;
 
     // Detect Claude CLI death first.
     if (!this.probe.isAlive(state.rootPid)) {
@@ -1159,6 +1212,9 @@ export class BgShellWatcher {
       state.shellOutputFiles.clear();
     }
 
+    const seenBefore = state.unsettledHelperPids;
+    state.unsettledHelperPids = new Set();
+
     if (shellLikeCount > expected) {
       // Symmetric counterpart to the deficit-side rebase below: a
       // helper process appeared after the first-cycle anchor (MCP
@@ -1186,6 +1242,10 @@ export class BgShellWatcher {
         // it as the bg shell's PID for Tier A liveness (the empirical
         // auto-background path). Ambiguous (0 or >1 new) clears the memo.
         state.candidateForegroundShellPid = newPids.length === 1 ? newPids[0] : null;
+        // Keep a first look taken before this tool. An agent that runs tools
+        // back to back rarely leaves two quiet polls in a row, and an unfiled
+        // helper makes every capture and this memo ambiguous.
+        state.unsettledHelperPids = new Set(newPids.filter((pid) => seenBefore.has(pid)));
         state.consecutiveDeficitCycles = 0;
         return;
       }
@@ -1193,15 +1253,39 @@ export class BgShellWatcher {
       // Fold it into the baseline AND remember its PID so it is excluded from
       // future Tier A capture diffs.
       //
-      // The count always folds, but the PIDs wait while a shell has no PID of
-      // its own: only `surplus` of `newPids` are extra, and the shell itself can
-      // be among them. Filing it as a helper removes it from the capture diff,
-      // and the next short-lived shell is then the only candidate. Seven holds
-      // on one run ended on that shell's exit, 4 to 8 s into commands that ran
-      // for minutes. An anonymous slot counts too: the shell has started and
-      // its id has not arrived.
-      state.preExistingHelpers += surplus;
+      // While a shell has no PID of its own, the count folds at once and the
+      // PIDs wait: only `surplus` of `newPids` are extra, and the shell itself
+      // can be among them. Filing it as a helper removes it from the capture
+      // diff, and the next short-lived shell is then the only candidate. Seven
+      // holds on one run ended on that shell's exit, 4 to 8 s into commands that
+      // ran for minutes. An anonymous slot counts too: the shell has started
+      // and its id has not arrived.
       const shellAwaitsItsPid = state.pendingCaptures.size > 0 || anonCount > 0;
+      // LAG TOLERANCE, the counterpart of GUARD 1 below: a poll can land after
+      // a shell starts and before its start hook is read. Folded on that first
+      // look, the shell is a helper for good. A foreground call started beside
+      // it is then the only capture candidate, and its exit ended the hold and
+      // the ledger entry of a watch that ran ten minutes more.
+      const settledPids = newPids.filter((pid) => seenBefore.has(pid));
+      if (!shellAwaitsItsPid && settledPids.length < newPids.length) {
+        // A PID on its second look is filed even though another is new, or a
+        // different hook shell on every poll would keep it out for good. Not
+        // while a named shell runs without a PID (its capture gave up): that
+        // shell can be the settled one, `expected` already counts it, and
+        // counting it twice makes a live shell look gone.
+        if (namedIds.every((shellId) => state.trackedShellPids.has(shellId))) {
+          // Leave only the unseen PIDs outside the count. A settled PID can be a
+          // restarted helper whose old slot the baseline still holds, and a
+          // second slot would read as an exited shell.
+          const unseenCount = newPids.length - settledPids.length;
+          state.preExistingHelpers += Math.min(settledPids.length, Math.max(0, surplus - unseenCount));
+          for (const pid of settledPids) state.helperPids.add(pid);
+        }
+        state.unsettledHelperPids = new Set(newPids.filter((pid) => !state.helperPids.has(pid)));
+        state.consecutiveDeficitCycles = 0;
+        return;
+      }
+      state.preExistingHelpers += surplus;
       const destination = shellAwaitsItsPid ? state.heldBackHelperPids : state.helperPids;
       for (const pid of newPids) destination.add(pid);
       state.consecutiveDeficitCycles = 0;

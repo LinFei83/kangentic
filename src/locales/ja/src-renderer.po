@@ -264,6 +264,11 @@ msgstr "{count}分セッション"
 msgid "{days}d"
 msgstr "{days}日"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "フォルダー内の {entryName} を削除できません。"
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, other {{taskCount, plural, other {# 個のタス�
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, other {{taskCount, plural, other {# 個のタスク}}の # 個のプロセスを停止できませんでした。}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} はまだディスクに残っています。"
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "注意"
 msgid "Change not saved to disk"
 msgstr "変更がディスクに保存されていません"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "最初のメッセージが届いたかどうかをターミナルで確認してください。"
@@ -821,7 +831,7 @@ msgstr "タスクの待機場所を変更できませんでした"
 msgid "Couldn't check account"
 msgstr "アカウントを確認できませんでした"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "ブランチをチェックアウトできませんでした"
 
@@ -834,6 +844,11 @@ msgstr "タスクを完了できませんでした"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "ワークフローを作成できませんでした"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "プロジェクトフォルダーを削除できませんでした"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "タスクを削除できませんでした"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "ワークフローを削除できませんでした"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "ワークツリーのフォルダーを削除できませんでした"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "ワークフロー エージェントを再開できませんでした"
 msgid "Couldn't run again"
 msgstr "再実行できませんでした"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "プロンプトを実行できませんでした"
@@ -1819,7 +1839,7 @@ msgstr "プロジェクトを利用できません"
 msgid "Projects"
 msgstr "プロジェクト"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "プロンプトの送信を確認できません"
@@ -2098,6 +2118,11 @@ msgstr "準備中: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "実行中: {tasks}。"
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "先にターミナルを 1 つ停止してください。"
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "このホストは別の Kangentic インストール ({ownerName}) が�
 msgid "This project is no longer in Kangentic."
 msgstr "このプロジェクトは Kangentic に存在しません。"
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

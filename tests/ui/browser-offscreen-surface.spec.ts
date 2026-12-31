@@ -12,7 +12,7 @@
  * verification run in one with no browser anywhere on screen, and the user had
  * no control that could close it. Main now pushes the set of tasks holding one
  * (`BROWSER_OFFSCREEN_SURFACES`), and these tests pin the three things that
- * make the surface honest - the globe, the pill's alive dot, and a Close that
+ * make the surface honest - the globe, the pill's badge, and a Close that
  * actually reaches it.
  *
  * Every case has its converse, because each indicator renders on a boolean OR
@@ -30,6 +30,8 @@ const VITE_URL = `http://localhost:${process.env.PLAYWRIGHT_VITE_PORT || '5173'}
 const PROJECT_ID = 'proj-offscreen';
 const TASK_ID = 'task-offscreen';
 const OTHER_TASK_ID = 'task-offscreen-other';
+/** The owner key of the task's Design agent, as `designAgentBrowserOwner` builds it. */
+const DESIGN_AGENT_OWNER = `design-agent::${TASK_ID}`;
 const SESSION_ID = 'sess-offscreen';
 const PROJECT_PATH = '/mock/offscreen-test';
 
@@ -120,9 +122,10 @@ test.beforeEach(async () => {
   await sharedPage.locator('[data-swimlane-name="Code Review"]').waitFor({ state: 'visible', timeout: 10000 });
 });
 
-/** Fire main's push, which carries the WHOLE set rather than a delta. */
-async function pushOffscreenSurfaces(page: Page, taskIds: string[]): Promise<void> {
-  await page.evaluate((ids) => { window.__mockBrowser?.emitOffscreenSurfaces(ids); }, taskIds);
+/** Fire main's push, which carries the WHOLE set rather than a delta, with an agent driving `drivenTaskIds`. */
+async function pushOffscreenSurfaces(page: Page, taskIds: string[], drivenTaskIds: string[] = []): Promise<void> {
+  const surfaces = taskIds.map((taskId) => ({ taskId, driving: drivenTaskIds.includes(taskId) }));
+  await page.evaluate((pushed) => { window.__mockBrowser?.emitOffscreenSurfaces(pushed); }, surfaces);
 }
 
 function card(page: Page, title: string) {
@@ -174,7 +177,7 @@ test.describe('the task card globe', () => {
     await page.addInitScript({ path: MOCK_SCRIPT });
     await page.addInitScript(preConfig);
     await page.addInitScript((taskId: string) => {
-      window.__mockBrowser?.seedOffscreenSurfaces([taskId]);
+      window.__mockBrowser?.seedOffscreenSurfaces([{ taskId, driving: false }]);
     }, TASK_ID);
 
     await gotoVite(page, VITE_URL);
@@ -189,7 +192,7 @@ test.describe('the task card globe', () => {
 });
 
 test.describe('the task-detail Browser pill', () => {
-  test('shows its alive dot for an offscreen surface, with no pane mounted', async () => {
+  test('shows its badge for an offscreen surface, with no pane mounted', async () => {
     await card(sharedPage, 'Offscreen Surface Task').click();
     const dialog = sharedPage.locator('[data-testid="task-detail-dialog"]');
     await dialog.waitFor({ state: 'visible', timeout: 5000 });
@@ -205,6 +208,84 @@ test.describe('the task-detail Browser pill', () => {
 
     await pushOffscreenSurfaces(sharedPage, []);
     await expect(aliveDot).toHaveCount(0);
+  });
+
+  test('shows Play while an agent drives an offscreen surface, and goes dark when the page closes mid-drive', async () => {
+    // No pane is mounted, so no pane can report the drive: main's push is the only source.
+    await card(sharedPage, 'Offscreen Surface Task').click();
+    const dialog = sharedPage.locator('[data-testid="task-detail-dialog"]');
+    await dialog.waitFor({ state: 'visible', timeout: 5000 });
+    const badge = dialog.locator('[data-testid="browser-toggle-alive"]');
+    // The badge is aria-hidden, so the button's description says the same state in words.
+    const toggle = dialog.locator('[data-testid="browser-toggle"]');
+
+    await pushOffscreenSurfaces(sharedPage, [TASK_ID]);
+    await expect(badge).toHaveAttribute('data-badge', 'idle');
+    await expect(toggle).toHaveAccessibleDescription(/Page kept/);
+
+    await pushOffscreenSurfaces(sharedPage, [TASK_ID], [TASK_ID]);
+    await expect(badge).toHaveAttribute('data-badge', 'running');
+    await expect(toggle).toHaveAccessibleDescription(/Agent is driving/);
+
+    await test.step("the task's session changing mid-drive leaves the badge on Play", async () => {
+      // The offscreen drive is keyed by the task, so no new edge arrives to reopen the run that a
+      // session change drops.
+      await sharedPage.evaluate(({ taskId, nextSessionId }) => {
+        type MockSession = { id: string; taskId: string };
+        const stores = (window as unknown as {
+          __zustandStores: {
+            session: {
+              getState: () => { sessions: MockSession[] };
+              setState: (partial: { sessions: MockSession[]; _sessionByTaskId: Map<string, MockSession> }) => void;
+            };
+          };
+        }).__zustandStores;
+        const sessions = stores.session.getState().sessions.map((candidate) =>
+          candidate.taskId === taskId ? { ...candidate, id: nextSessionId } : candidate,
+        );
+        stores.session.setState({
+          sessions,
+          _sessionByTaskId: new Map(sessions.map((candidate) => [candidate.taskId, candidate])),
+        });
+      }, { taskId: TASK_ID, nextSessionId: `${SESSION_ID}-next` });
+      // A fixed wait on purpose: the badge still shows Play from the render before the change, so
+      // an assertion made at once would pass whether or not the run is dropped. Nothing else
+      // announces that the hook's zero-delay timer has run.
+      await sharedPage.waitForTimeout(500);
+      await expect(badge).toHaveAttribute('data-badge', 'running');
+      await expect(toggle).toHaveAccessibleDescription(/Agent is driving/);
+    });
+
+    // Closed mid-drive: no end edge follows, only a set without the page.
+    await pushOffscreenSurfaces(sharedPage, []);
+    await expect(badge).toHaveCount(0);
+
+    // Another page, with no drive, reads idle once the run's 5s hold is over.
+    await pushOffscreenSurfaces(sharedPage, [TASK_ID]);
+    await expect(badge).toHaveAttribute('data-badge', 'idle', { timeout: 10000 });
+    await expect(toggle).toHaveAccessibleDescription(/Page kept/);
+  });
+
+  test("stays dark, with the card globe, for the hidden page of the task's Design agent", async () => {
+    // The Browser button and the globe mean the task's own browser (#1517). The
+    // Designer's page is filed under an owner key of its own, and main leaves
+    // that key out of the push. This pins the renderer's half: an indicator
+    // matched by prefix, or by "any surface that names this task", would light
+    // for a browser the task itself does not have.
+    await card(sharedPage, 'Offscreen Surface Task').click();
+    const dialog = sharedPage.locator('[data-testid="task-detail-dialog"]');
+    await dialog.waitFor({ state: 'visible', timeout: 5000 });
+    const aliveDot = dialog.locator('[data-testid="browser-toggle-alive"]');
+    const globes = sharedPage.locator('[data-testid="task-card-browser-alive"]');
+
+    // The converse first: the task's own key lights both, so a dark result below is the key's doing.
+    await pushOffscreenSurfaces(sharedPage, [TASK_ID]);
+    await expect(aliveDot).toHaveCount(1);
+    await expect(globes).toHaveCount(1);
+
+    await pushOffscreenSurfaces(sharedPage, [DESIGN_AGENT_OWNER]);
+    await expect(aliveDot).toHaveCount(0);
+    await expect(globes).toHaveCount(0);
   });
 });
 

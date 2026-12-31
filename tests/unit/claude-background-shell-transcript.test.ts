@@ -13,6 +13,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   FIRST_READ_LOOKBACK_BYTES,
+  REMEMBERED_TERMINATED_IDS,
   reportTerminatedBackgroundShells,
   resetBackgroundShellTranscriptCursorsForTests,
 } from '../../src/main/agent/adapters/claude/background-shell-transcript';
@@ -222,15 +223,68 @@ describe('reportTerminatedBackgroundShells', () => {
     expect(result).toEqual(['bvqiw3a6s']);
   });
 
-  it('does not re-report an id already consumed by a previous call (forward-only cursor)', () => {
+  it('still answers for an ended id on a later ask, without reading the transcript again', () => {
     fs.writeFileSync(transcriptPath, '');
     reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] });
     fs.appendFileSync(transcriptPath, `${terminationLine('bvqiw3a6s')}\n`);
     expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
 
-    // No new bytes appended - the cursor has already consumed this line.
-    const result = reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] });
-    expect(result).toEqual([]);
+    const readSyncSpy = vi.spyOn(fs, 'readSync');
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
+    expect(readSyncSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the ids of a quiet transcript that is still asked about while many others are read', () => {
+    // The watcher asks about a transcript that has stopped growing every cycle.
+    // Unless that ask keeps its cursor, other sessions push it out of the
+    // bounded cache, and the end notice is lost with it.
+    fs.writeFileSync(transcriptPath, `${terminationLine('bvqiw3a6s')}\n`);
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
+
+    // Push the notice out of the first-read window, so a cursor that was
+    // dropped cannot find it again by reading from scratch.
+    const filler = `${JSON.stringify({ type: 'assistant', text: 'x'.repeat(4096) })}\n`;
+    fs.appendFileSync(transcriptPath, filler.repeat(Math.ceil((FIRST_READ_LOOKBACK_BYTES + 4096) / filler.length)));
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
+
+    // More other transcripts than the cursor cache holds, each with a line so
+    // it gets a cursor, with the first one asked about after each.
+    for (let index = 0; index < 40; index += 1) {
+      const otherSessionId = `other-session-${index}`;
+      fs.writeFileSync(path.join(path.dirname(transcriptPath), `${otherSessionId}.jsonl`), filler);
+      reportTerminatedBackgroundShells({ cwd, agentSessionId: otherSessionId, shellIds: ['bvqiw3a6s'] });
+      reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] });
+    }
+
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
+  });
+
+  it('reports a shell whose completion was read while only another shell was asked about (#1387)', () => {
+    // Shell B ends before its id reaches Kangentic, while the watcher is already
+    // asking about C. The read that finds B's notice is not asking for B, and
+    // the cursor never comes back to it.
+    fs.writeFileSync(transcriptPath, '');
+    reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bshellccc'] });
+    fs.appendFileSync(transcriptPath, `${queuedNotificationLine('bshellbbb')}\n`);
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bshellccc'] })).toEqual([]);
+
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bshellbbb', 'bshellccc'] })).toEqual(['bshellbbb']);
+  });
+
+  it('keeps the ids it has read when the transcript shrinks', () => {
+    fs.writeFileSync(transcriptPath, `${terminationLine('bvqiw3a6s')}\n${'x'.repeat(200)}\n`);
+    reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bshellccc'] });
+
+    fs.writeFileSync(transcriptPath, 'x\n');
+    expect(reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: ['bvqiw3a6s'] })).toEqual(['bvqiw3a6s']);
+  });
+
+  it('remembers a bounded number of ended ids, and forgets the oldest first', () => {
+    const endedIds = Array.from({ length: REMEMBERED_TERMINATED_IDS + 1 }, (_unused, index) => `bended${index}`);
+    fs.writeFileSync(transcriptPath, endedIds.map((id) => `${terminationLine(id)}\n`).join(''));
+
+    const answered = reportTerminatedBackgroundShells({ cwd, agentSessionId, shellIds: endedIds });
+    expect(answered).toEqual(endedIds.slice(1));
   });
 
   it('matches a terminal notification even when its line is split across two reads (carry)', () => {

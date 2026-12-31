@@ -7,6 +7,7 @@
 import type { RateLimitWindow } from '../../shared/types';
 import type { AgentUsageWindowShape } from '../../shared/agent/agent-accounts';
 import type { ExecRunFailure } from '../utility-process/off-main-exec';
+import type { UnreadableCliOutput } from '../shared/cli-output-shape';
 
 /**
  * How one entry of an account folder relates to the default home. `name` is the entry's path
@@ -184,6 +185,8 @@ export function unreadableUsageKeysOf(record: Record<string, unknown>): string {
  * - `no-cache`: the file holds no usage reading, as before the CLI's first usage fetch in that
  *   home. Not reported for an account that never stored a reading (Sentry DESKTOP-4E).
  * - `cache-stale`: the run worked and left a usage reading too old to count as its answer.
+ * - `cli-too-old`: the installed CLI does not know a flag the read needs, so it was not run.
+ *   Counted and never reported: no release of ours changes it (Sentry DESKTOP-4E).
  */
 export type EmptyUsageReadReason =
   | 'run-failed'
@@ -191,6 +194,7 @@ export type EmptyUsageReadReason =
   | 'state-not-record'
   | 'no-cache'
   | 'cache-stale'
+  | 'cli-too-old'
   | 'no-windows'
   | 'no-answer';
 
@@ -239,12 +243,20 @@ export class EmptyUsageReadError extends Error {
  */
 export type IdentityReadReason = 'run-failed' | 'unreadable';
 
-/** What an adapter knows about a `run-failed` sign-in read: the error it caught and how the run ended. */
+/**
+ * What an adapter knows about a sign-in read with no answer: for `run-failed`, the error it caught
+ * and how the run ended; for `unreadable`, what the CLI printed, in fixed words.
+ */
 export interface IdentityReadDetail {
   /** The error the CLI run rejected with. The service reports its class and errno, never its text. */
   cause?: unknown;
   /** How the run ended (`execRunFailureOf`), as fixed words. */
   runFailure?: ExecRunFailure;
+  /**
+   * The shape and length of an `unreadable` answer (`describeUnreadableCliOutput`), never any of
+   * its text: a sign-in answer holds an email.
+   */
+  output?: UnreadableCliOutput;
 }
 
 /**
@@ -252,15 +264,18 @@ export interface IdentityReadDetail {
  * nothing the adapter can read. Different from an answer that says signed out, which `identify`
  * returns: an account is marked signed out only on the CLI's word, never because a run failed.
  * For a failed run the adapter hands on what it caught, because the service's report could not
- * otherwise tell a timeout from an exit or a CLI that would not start (Sentry DESKTOP-60).
+ * otherwise tell a timeout from an exit or a CLI that would not start. For an unreadable answer it
+ * hands on the answer's shape, since one that exited 0 has no run to describe (Sentry DESKTOP-60).
  */
 export class IdentityReadError extends Error {
   readonly runFailure: ExecRunFailure | null;
+  readonly output: UnreadableCliOutput | null;
 
   constructor(readonly reason: IdentityReadReason, detail: IdentityReadDetail = {}) {
     super(`The CLI gave no answer about the login (${reason})`, detail.cause === undefined ? undefined : { cause: detail.cause });
     this.name = 'IdentityReadError';
     this.runFailure = detail.runFailure ?? null;
+    this.output = detail.output ?? null;
   }
 }
 
@@ -446,6 +461,12 @@ export interface IdleUsageReading {
   windows: RateLimitWindow[];
   /** Ids of `usageWindows` the account does not have. A window merely not opened yet is not one. */
   absentWindowIds: string[];
+  /**
+   * When the provider gave these numbers (epoch ms), which a CLI's own cache can put minutes
+   * before the read. Absent: unknown, and the reading then never lowers a full window
+   * (`keepFullWindowsOfIdleRead`).
+   */
+  fetchedAtMs?: number;
 }
 
 export interface KeyFileAccountSupport extends AccountSupportBase {

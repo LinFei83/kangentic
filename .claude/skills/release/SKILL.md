@@ -169,14 +169,16 @@ PREVIOUS version. That is why Step 2 reads all three files back.
    housekeeping, and a leftover run cannot harm the release. See
    `.claude/rules/scratch-probes.md`.
 8. **Verify CI is green on the commit being released.** Run
-   `gh run list --repo Kangentic/kangentic --workflow=ci.yml --branch main --limit 1 --json headSha,status,conclusion`
+   `gh run list --repo Kangentic/kangentic --workflow=ci.yml --commit <HEAD sha> --json headSha,status,conclusion`
    and compare `headSha` against `git rev-parse HEAD`. The `--json` fields are the point: the
-   default table prints no SHA, so without them the step cannot check the half that matters.
+   default table prints no SHA, so without them the step cannot check the half that matters. Ask by
+   commit, not with `--branch main --limit 1`: on v0.75.1 that form still gave a five-day-old run
+   about 90 seconds after a push, while HEAD's own run existed.
 
    Require `conclusion: success` AND `headSha` equal to HEAD. On `failure`, stop: the code does
-   not pass its own gate. If `status` is not `completed`, wait for it. If `headSha` is not HEAD,
-   the last push never triggered CI and there is nothing here to trust, so say that rather than
-   reading a stale run as a pass.
+   not pass its own gate. If `status` is not `completed`, wait for it. If the list is still empty
+   a few minutes after the push, the push never triggered CI and there is nothing here to trust, so
+   say that rather than reading another commit's run as a pass.
 
    This is the authoritative gate, and it is strictly broader than Step 1's local run. CI covers
    lint, typecheck, build, 3 unit shards, 11 UI shards, 3 Linux Electron E2E shards, and the 2 web
@@ -200,7 +202,10 @@ PREVIOUS version. That is why Step 2 reads all three files back.
    `gh run rerun <runId> --repo Kangentic/kangentic --failed` runs just that leg again under the same
    run, so the `--event schedule` read above sees it once it completes. v0.66.0's `macos-latest`
    leg was cancelled this way while the other four passed, and its rerun passed. A rerun can be
-   cancelled the same way: rerun it again. v0.68.0's took three reruns to find a runner.
+   cancelled the same way: rerun it again. v0.68.0's took three reruns to find a runner, and v0.75.0's
+   took four, the cancelled ones after about 15 minutes in the queue. Read the job's step count before each
+   rerun: a cancelled leg with steps is a real failure. Steps 1 to 4 may go on while the leg waits, since
+   nothing in them leaves this machine. Step 5's tag waits for the green run.
 
    Then check the daily sign-in and distribution checks, which a pull request runs only when it
    changes a value one of them reads: `gh run list --repo Kangentic/kangentic --workflow=integrations.yml --event schedule
@@ -250,7 +255,7 @@ PREVIOUS version. That is why Step 2 reads all three files back.
    conversation and a resume. A red run means a vendor's release changed what an adapter reads, or
    a vendor's installer was down that night. A tag makes neither worse, so name the run's
    conclusion and its URL in the pre-flight report and go on. Its step summary names the CLI and
-   the version.
+   the version. v0.75.0's was red because Kimi's installer answered 504.
 
    A green conclusion already rules out a flaky test. CI runs the UI, E2E and web demo tiers with
    `retries: 1` and `--fail-on-flaky-tests`, so a test that passes only on its retry fails its
@@ -286,17 +291,47 @@ v0.41.0 run surfaced a real latent flake here that all 11 green UI shards had ne
 Run these checks sequentially.
 
 1. Run `npm run typecheck`. If it fails, report type errors and stop.
-2. Run `npx playwright test --project=ui`. It takes about forty minutes (v0.72.0: 3,753 tests
-   in 33 minutes; v0.73.0: 3,901 in 38), past the 10-minute cap on one tool call, so start it in the background with its
-   output written to a file. A pipe into another stage, such as `Select-Object -Last 40`, keeps
-   that file empty until the run ends.
+2. Run the whole UI tier as three shards at once. One run takes about forty minutes (v0.73.0: 3,901
+   tests in 38). At three workers each on 32 logical processors, v0.74.0's three shards ran 3,944 in
+   16, and v0.75.0's ran 4,011 in 21. v0.75.1's took 28, 21 and 23 while another build held the CPU
+   near 100%, and the first of those runs had 11 failures, so look at the CPU load before starting
+   and expect more triage when it is high. No smaller machine has been measured: if shards time out there, run
+   `npx playwright test --project=ui` as one. Either way it passes the 10-minute cap on one tool
+   call, so start it in the background with its output in a file. A pipe into another stage, such as
+   `Select-Object -Last 40`, keeps that file empty until the run ends.
+
+   First run `node scripts/ui-shard-plan.mjs --verify 3`, which fails unless the three lists hold
+   every UI test. Then start this one PowerShell call from main, with `X.Y.Z` filled in:
+
+   ```powershell
+   $log = '.kangentic/release-X.Y.Z-ui'; Set-Content "$log-suite.log" 'running'
+   $jobs = foreach ($n in 1..3) {
+     node scripts/ui-shard-plan.mjs "$n/3" | Set-Content "$log-shard-$n.txt"
+     Start-Job -ArgumentList $n, $PWD.Path, $log -ScriptBlock {
+       param($n, $main, $log)
+       Set-Location $main; Start-Sleep -Seconds (15 * ($n - 1))
+       $env:PLAYWRIGHT_VITE_PORT = [string](5200 + 2 * $n)
+       npx playwright test --project=ui --reporter=line "--test-list=$log-shard-$n.txt" "--output=test-results/shard-$n" *> "$log-shard-$n.log"
+       $LASTEXITCODE
+     }
+   }
+   $codes = @($jobs | Wait-Job | Receive-Job)
+   1..3 | ForEach-Object { "== shard $_"; Get-Content "$log-shard-$_.log" -Tail 12 } | Add-Content "$log-suite.log"
+   $bad = @($codes | Where-Object { $_ -ne 0 })
+   "exit $(if ($codes.Count -ne 3) { 'missing-shard' } elseif ($bad.Count) { $bad[0] } else { 0 })" | Add-Content "$log-suite.log"
+   ```
+
+   Each shard needs its own Vite port and its own `--output` folder, since Playwright clears that
+   folder when it starts. The suite log exists from the first line because a wait loop that reads a
+   missing file ends at once: PowerShell gives back nothing, and `-notmatch` on nothing is false.
 
 **Triaging a Step 1.2 failure.** A failure is either the machine's or yours, and the two want
 opposite responses. Sort it before reacting.
 
-**Read the failure's `error-context.md` and screenshot under `test-results/` FIRST.** Playwright
-clears that folder at the start of every run, so the scoped re-run below deletes the one piece of
-evidence that could show a real regression.
+**Read the failure's `error-context.md` and screenshot under `test-results/shard-<n>/` FIRST.**
+Playwright clears its output folder at the start of every run, and a scoped re-run with no
+`--output` clears all of `test-results/`, which deletes the one piece of evidence that could show a
+real regression. Give the re-run `--output=test-results/rerun`.
 
 A failure is the machine's (environmental) only when ALL FOUR hold:
 
@@ -305,7 +340,8 @@ A failure is the machine's (environmental) only when ALL FOUR hold:
 2. **The code it stopped in is untouched in this release's commit range.** Judge the code it
    stopped in, not the spec file: v0.48.0's failure stopped in `launchPage`, which the release had
    not changed, inside a spec the release had.
-3. **It passes on a scoped re-run** (`npx playwright test <spec> --project=ui`).
+3. **It passes on a scoped re-run** (`npx playwright test <spec> --project=ui
+   --output=test-results/rerun`).
 4. **Pre-flight step 8's CI run is green on this commit.** CI fails on a flaky test, so that green
    also says no test needed its retry.
 
@@ -321,13 +357,21 @@ examples, not the rule:
 - `worker process exited unexpectedly (code=3221226505)`, which is `0xC0000409`. Chromium died of
   resource exhaustion (v0.32.1), and again on one test each in v0.70.0, v0.71.0
   (`edit-automation-condition-list.spec.ts`), v0.72.0 (`label-input.spec.ts`) and v0.73.1
-  (`display-language.spec.ts`). The last three wrote no `error-context.md`, and each of the four
-  passed when its file ran alone.
+  (`display-language.spec.ts`). v0.75.0 had two (`command-terminal-rename.spec.ts` and
+  `model-picker-aliases.spec.ts`). None since v0.71.0 wrote an `error-context.md`, and each of the
+  six passed when its file ran alone. v0.75.1's first two runs had nine more on a machine at full
+  load, and all nine passed on a scoped re-run.
 - A run whose log holds only the two `npm notice` lines and then `exit -1073740791`, the same
   `0xC0000409` before any test started (v0.70.0). It ran nothing, so it is not a result: start the
   same background command again, unchanged.
 - `"beforeAll" hook timeout of 15000ms exceeded` inside `launchPage()` (v0.42.0).
-- A bare `Test timeout of 15000ms exceeded` with no Expected/Received block (v0.43.0).
+- `Test timeout of 15000ms exceeded while running "afterEach" hook` on `browser.close()`, after the
+  test's own checks had passed (v0.75.1, `notifications-tab.spec.ts`).
+- A bare `Test timeout of 15000ms exceeded` with no Expected/Received block (v0.43.0, v0.75.0). It
+  names no line, so check 2 has to be inferred: an interrupted `expect` or page call prints itself,
+  which leaves the browser's launch or close. Check that the range left the launch helpers alone, and
+  repeat the one test under load (`-g "<title>" --repeat-each=20 --workers=6`, 27 seconds on
+  v0.75.0). Say in the report that the place was inferred.
 - `page.goto: Navigation ... is interrupted by another navigation to` the same URL, inside
   `launchPage` (v0.48.0) and on three gotos in a row in a `beforeAll` (v0.50.0). `navigateToVite`
   in `tests/ui/vite-navigation-retry.ts` now adopts the navigation that took the goto's place
@@ -335,8 +379,14 @@ examples, not the rule:
   environmental, read that line and the run's `[WebServer]` lines: Vite's stdout is piped now, so a
   reload or re-optimization shows there.
 
+When the first tests of a shard time out with blank screenshots, look for the `[warm-ui-dev-server]`
+line in that shard's log. `tests/ui/warm-ui-dev-server.ts` loads the app once before any test, so the
+first tests no longer pay for Vite compiling the whole app. Before it existed, v0.75.1 lost three
+`activity-marks` tests that way in two runs. A line saying the app did not load, or no line, means
+the shard started cold again: fix the warm-up, not the specs.
+
 Re-running the full suite a third time to chase a clean local exit is not diligence. It is a
-forty-minute coin flip that cannot tell you anything the four checks above have not already answered.
+long coin flip that cannot tell you anything the four checks above have not already answered.
 
 ## Step 1.5 -- Documentation Audit
 
@@ -344,8 +394,8 @@ Full anchor point verification before release. The audit is read-only; this step
 what it finds. There is no skip and no confirmation prompt here.
 
 Spawn the six agents when Step 1 STARTS, not when it finishes. The audit reads source and docs, so it
-does not depend on the test results. Waiting for Step 1 first puts the whole audit behind a UI suite
-of about forty minutes, on every release, for nothing.
+does not depend on the test results. Waiting for Step 1 first puts the whole audit behind the UI suite,
+on every release, for nothing.
 
 Spawn early, apply late. Hold the findings until Step 1 has PASSED, then work through the numbered
 steps below. Applying them while Step 1 is still running means a Step 1 failure stops the release
@@ -401,8 +451,13 @@ unapplied.
    `optional-properties.md`, whose opening paragraph already says `AgentParser` declares them, and
    the `probeAuth` row "duplicate", which already points to the methods table. On v0.73.1 the
    integrations slice named 19 `commands/` files "missing" from `how-it-works.md`'s components
-   table, whose Command Handlers row already names each handler by its domain. Say which in the
-   Step 7 report.
+   table, whose Command Handlers row already names each handler by its domain. On v0.74.0 four were:
+   the `agent` column entry in `migrations.md`, the agent state `kangentic_list_tasks` prints, the
+   ownership check in crash recovery, and the `held.total` wording. On v0.75.0 five were: the
+   swimlane `projectId` (`board-channels.md`), three rows of `optional-properties.md`, the unread
+   `.cmd` shim's exception (`shells-and-paths.md`), the cleanup that leaves another task's marked
+   folder alone (`worktree-lifecycle.md`), and the Privacy tab's line on accounts that could not run a
+   start (`settings-panel.md`). Say which in the Step 7 report.
 
    A report that names anchors it did not check is not a pass, whether it ran out, skipped them, or
    left groups "not verified". The auditor lists them on its Summary's `Not checked:` line. A
@@ -421,11 +476,19 @@ unapplied.
    let its follow-ups finish was the range's diff: the auditor has no Bash to read one, so write one
    with `git -C <main> diff --output=<scratchpad file> <previousTag>..HEAD -- <sources>` and give it
    the path. Do that for the six slices too, before spawning them: v0.73.0 did, and needed six
-   follow-ups.
+   follow-ups. Better, cut the slices to the range before the first spawn. v0.75.0 gave eleven
+   auditors one diff each, of 4 to 31 files (types and IPC, handlers and database, settings,
+   transition engine, pty, git and remote, platform, adapters, accounts and MCP, browser, artifacts),
+   and all eleven finished in one round with no follow-up. What their reports left open was a list
+   short enough to check by hand. v0.75.1's range of 24 commits took seven, cut the same way, and
+   one round. Its SSH auditor called three things undocumented that `ssh-remote.md` describes without
+   naming their constants, so tell each auditor to read the concept and not only search it for names.
 
    Keep one list of the anchors still unchecked after the follow-ups, and empty it before Step 4:
    check each by hand or name it in the Step 7 report as not checked. v0.73.0 reached its commit with
    six left on that list, and one was a real gap (`ssh-remote.md` on how a host file is read).
+   v0.74.0 nearly did the same: read every report's `Not checked:` line before Step 4, the first six
+   slices' included.
 2. **Apply every gap the reports and your own check name - unconditionally.** For each gap:
    add missing items, remove extras, fix stale references. Do not ask the user; do not offer a skip.
 
@@ -463,9 +526,13 @@ unapplied.
      commit messages, and stage `packages/protocol/CHANGELOG.md` with the other doc files.
    - A version bumped but never tagged is NOT a gap. See
      `.claude/rules/protocol-release-parity.md` for why the tag is the line.
-5. Stage the changed doc files (e.g. `git add docs/<changed-doc>.md`). They ride into the
+5. Run the tests that read the edited docs: `git grep -l "<doc file name>" -- tests/unit` for each,
+   plus `okf-docs-conformance`, `docs-path-citations` and `writing-style-characters`. Do not match on
+   `docs/` alone: on v0.74.0 that picked 166 files, and at full worker count four tests failed that
+   passed with `--maxWorkers=50%`.
+6. Stage the changed doc files (e.g. `git add docs/<changed-doc>.md`). They ride into the
    release commit in Step 4.
-6. Report what was fixed: list the changed doc files. A large doc pass folded into the
+7. Report what was fixed: list the changed doc files. A large doc pass folded into the
    version-bump commit is expected and desired - do not treat it as scope creep.
 
 ## Step 1.6 - Refresh translated READMEs
@@ -534,8 +601,8 @@ Run `scripts/release-changelog.mjs` in main, with the tag Step 0 captured and th
   printed two).
 - **What it prints.** The entry, then one line with the count per section and how many commits it
   skipped, zero included, then each skipped commit's hash and subject, then a `names a board task` line for each entry that
-  still has a task number in its text. Take that number out of CHANGELOG.md by hand: it is the one
-  edit to a written entry. Read the skipped list: a wrong skip
+  still has a task number in its text, a bare `#N` included. Take that number out of CHANGELOG.md by
+  hand, saying what it stood for from the commit's body: it is the one edit to a written entry. Read the skipped list: a wrong skip
   removes a line from a public changelog, and the list is the only place it shows. Keep the summary
   line and the list for Step 7.
 - **Exit 2 means nothing was written.** The causes are a missing marker, an entry already there for
@@ -680,7 +747,8 @@ Summarize the release:
 Kangentic/kangentic --workflow=release.yml --limit 1 --json databaseId,headBranch`, and check that
 `headBranch` is the new tag: right after the push the newest run listed can still be the previous
 release's, so ask again until it is not. Then wait on it with `gh run watch <runId>
---repo Kangentic/kangentic --exit-status` (run it in the background; it takes 30 to 45 minutes,
+--repo Kangentic/kangentic --exit-status` (run it in the background; it takes 30 to 45 minutes, or
+about an hour when a macOS leg waits for a runner,
 the last part the `demo-posters` job shooting the docs poster set after the release is already
 published, then the `poster-gate` job comparing every poster to its live frame on Windows, macOS
 and Linux). `deploy-demo` also waits for the shoot, because the web demo's site serves the
@@ -699,6 +767,15 @@ different wrap and nothing else, is a `fractional-wraps` known difference. Its f
 scene, the scales, the OS and the run in the report. `settings-workflows` failed that way on v0.70.0
 on every OS, and on Linux again on v0.71.0, before it was named. `settings-artifacts` did on
 v0.73.0 and again on v0.73.1, on Linux, at both scales.
+
+A pixel count at a whole scale is a different failure. `artifacts-canvas` and `artifacts-timeline`
+failed that way at 2x, in both themes, on Windows and macOS on v0.74.0 and on Windows again on
+v0.75.0 with the same counts (1,867 and 1,978 `outside-text` pixels, budget 60). Linux passed both
+times. The board is a sandboxed frame, and the gate's text mask probably misses the text in it. Until
+a PR settles that, the same scenes, scale and counts are this difference and not a new one. `gh run download <runId> --repo
+Kangentic/kangentic -n poster-gate-windows-latest-1 -D <new folder>` works while the run still goes,
+and its `.diff.png` showed glyph edges only, all in the text inside the canvas's board. Open the
+diff before you say what a red gate means. A gate leg that no runner took compared nothing.
 
 **Then** verify the end state rather than trusting the exit code, and only after that give the
 user the link `https://github.com/Kangentic/kangentic/releases`. Never open it with `start`: a
@@ -768,7 +845,8 @@ token, the request bodies, and the traps; do not re-derive them here.
    here. Step 5 has already tagged this release, so a fresh `git describe --tags --abbrev=0
    --match "v*"` now returns the NEW tag and the range comes back empty. That is the one silent
    failure this step has, and an empty range reads exactly like a clean run. Collect every shortId
-   the commit bodies name.
+   the commit subjects and bodies name. A list may carry the prefix on its first id only
+   ("DESKTOP-3Q, 67, 6B, 4Q, 89" on v0.75.0), so read the bare ids after it too.
 2. **Sort the candidates mechanically, then act without asking.** The scan produces candidates, not
    answers, because a commit body cites shortIds it does not fix. Read each candidate's issue
    payload first, both its `status` and its newest `set_resolved_in_release` activity entry: a

@@ -188,14 +188,31 @@ describe('project-scoped IPC parity', () => {
     ).toEqual([]);
   });
 
+  // Not in the shared mutation set, which the preload scan fills only from task, session,
+  // backlog demote and git channels. The profiles write replaces a board's whole list, and a
+  // column write that lands after a project switch edits another board.
+  it.each([
+    'BOARD_CONFIG_SET_BOARD_PROFILES',
+    'SWIMLANE_CREATE',
+    'SWIMLANE_UPDATE',
+    'SWIMLANE_DELETE',
+    'SWIMLANE_REORDER',
+    'AUTOMATION_REPLACE_FOR_COLUMN',
+  ])('the board write %s forwards an explicit projectId', (channel) => {
+    const call = new RegExp(`ipcRenderer\\.invoke\\(\\s*IPC\\.${channel}\\b([^)]*)\\)`).exec(source);
+    expect(call?.[1]).toMatch(/\bprojectId\b/);
+  });
+
   // A task's artifacts live in its project's folder, and a send or a warm-up starts that task's
   // Design agent, so each ARTIFACTS_* call routes by the project the view showed when it was
-  // made. These act on a window or a guest page instead, and name no task.
+  // made. These act on a window, a guest page or a global setting instead, and name no task.
   const ARTIFACTS_WINDOW_CHANNELS = new Set([
     'ARTIFACTS_SHOW_PUBLISH_BUTTONS',
     'ARTIFACTS_LIVE_LINK_GUEST',
     'ARTIFACTS_PICK_ELEMENT',
     'ARTIFACTS_OPEN_SETTINGS',
+    // The design guide is a global setting, so it names no task and no project.
+    'ARTIFACTS_SAVE_DESIGN_GUIDE',
   ]);
 
   it('every artifacts invoke forwards an explicit projectId, unless it acts on a window', () => {

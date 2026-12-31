@@ -164,8 +164,9 @@ msgid "Choose agent"
 msgstr "Выбрать агента"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgid "Click and type in this board"
-msgstr ""
+msgstr "Щёлкните, чтобы печатать на этой доске"
 
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
@@ -289,10 +290,20 @@ msgstr "Удалить v{version}?"
 msgid "Delete v{versionNumber}"
 msgstr "Удалить v{versionNumber}"
 
+#: src/renderer/components/artifacts/design-guide-toast.ts
+#, fuzzy
+msgid "Design guide updated"
+msgstr "Руководство по дизайну обновлено"
+
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Designer"
 msgstr "Дизайнер"
+
+#: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
+#, fuzzy
+msgid "Designer is working. Send a message"
+msgstr "Дизайнер работает. Отправьте сообщение"
 
 #: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
 #, fuzzy
@@ -325,6 +336,11 @@ msgstr "Изменить"
 msgid "Edit artifacts"
 msgstr "Изменить артефакты"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "button that zooms to one board"
+msgid "Fit"
+msgstr ""
+
 #: src/renderer/components/artifacts/view/ZoomControl.tsx
 #, fuzzy
 msgid "Fit view"
@@ -344,11 +360,6 @@ msgstr "Понятно"
 #, fuzzy
 msgid "Held for the next agent"
 msgstr "Отложено для следующего агента"
-
-#: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
-#, fuzzy
-msgid "Hotkey"
-msgstr "Горячая клавиша"
 
 #: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
@@ -386,17 +397,25 @@ msgstr "Оно заполняет окно задачи, поэтому арте
 msgid "Its task was deleted."
 msgstr "Задача удалена."
 
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "Last turn"
+msgstr "Последний ход"
+
 #: src/renderer/components/artifacts/view/LinkOpeningView.tsx
 #, fuzzy
 msgid "Leave the live page"
 msgstr "Покинуть живую страницу"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Leave this board"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
 msgid "Link to bring in"
 msgstr "Ссылка для добавления"
 
-#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #: src/renderer/components/artifacts/view/LiveLinkPage.tsx
 #, fuzzy
 msgid "Live"
@@ -454,9 +473,10 @@ msgid "Notes"
 msgstr "Заметки"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision not yet settled"
 msgid "Open"
-msgstr ""
+msgstr "Открыто"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -612,9 +632,10 @@ msgid "Resize the agent drawer"
 msgstr "Изменить размер панели агента"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision settled"
 msgid "Resolved"
-msgstr ""
+msgstr "Решено"
 
 #: src/renderer/components/artifacts/publish-toasts.ts
 #, fuzzy
@@ -653,8 +674,9 @@ msgid "Sending"
 msgstr "Отправка"
 
 #: src/renderer/components/artifacts/view/ArtifactTimeline.tsx
+#, fuzzy
 msgid "Sent by the task's agent"
-msgstr ""
+msgstr "Отправлено агентом задачи"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -706,11 +728,6 @@ msgstr "Это не ссылка. Вставьте ссылку, начинаю�
 msgid "The agent's bar slides it up."
 msgstr "Панель агента выдвигает его вверх."
 
-#: src/renderer/components/artifacts/view/ArtifactsView.tsx
-#, fuzzy
-msgid "The agent's turn ended without saving a version."
-msgstr "Ход агента завершился без сохранения версии."
-
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
 msgid "The Artifacts view"
@@ -755,6 +772,11 @@ msgstr "Представлению не удаётся прочитать canvas
 #, fuzzy
 msgid "This task's next agent gets your message first."
 msgstr "Следующий агент этой задачи первым делом получит ваше сообщение."
+
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "This turn"
+msgstr "Этот ход"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #, fuzzy
@@ -830,3 +852,7 @@ msgstr "Ваши изображения ждут в поле сообщения,
 #, fuzzy
 msgid "Zoom and pan"
 msgstr "Масштабирование и панорамирование"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Zoom to this board"
+msgstr ""

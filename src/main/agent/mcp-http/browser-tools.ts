@@ -14,11 +14,13 @@ import {
   type ResolveTargetSelector,
 } from '../../browser/browser-pane-registry';
 import { openPaneForCallerTask, closePanes } from '../../browser/browser-pane-opener';
+import { callerMayReachSurface, surfaceIsListedFor } from '../../browser/surface-reach';
 import { browserEngine } from '../../browser/browser-engine';
 import { popOutPaneForCallerTask, dockPaneForCallerTask } from '../../browser/browser-pane-detach';
 import type { ResolvedBrowserAutomationConfig } from '../../browser/browser-automation-config';
 import { GUEST_DRIVE_WAIT_TIMEOUT_MS } from '../../browser/guest-drive-queue';
 import { detectDevServerError, describeDevServerError, type DevServerError } from '../../browser/dev-server-error';
+import { answeredBefore, answerOrNullBefore, pageReadDeadline } from '../../browser/cdp/page-read';
 import {
   clickAtCenterOfSelector,
   pressAndRelease,
@@ -81,6 +83,7 @@ import {
   type ThrottleOutcome,
 } from '../../browser/throttle';
 import { driverToolResult, screenshotToolResult, errorToolResult, type McpToolResult } from './tool-result';
+import { noteOf } from '../../browser/driver-note';
 import { READ_ONLY_ANNOTATIONS, MUTATING_ANNOTATIONS } from './annotations';
 import { BROWSER_PANE_OPEN_PURPOSES, BROWSER_PANE_REASON_MAX_LENGTH } from '../../../shared/types';
 
@@ -244,6 +247,12 @@ export interface BrowserSessionLookup {
   getCommandTerminalSlot?(sessionId: string): string | undefined;
   /** The name a project's live Command Terminal in a slot shows, for `list_panes`. */
   getCommandTerminalName?(projectId: string, slot: string): string | undefined;
+  /**
+   * The task a Design agent session draws for, or undefined for any other
+   * session. `resolveMcpCaller` reads it to give the Designer a browser of its
+   * own (#1517).
+   */
+  getDesignAgentFor?(sessionId: string): string | undefined;
 }
 
 export interface BrowserToolDependencies {
@@ -306,13 +315,13 @@ function captureBudget(saveToFile: boolean | undefined, maxBytes: number | undef
  * `localhost` in one of these is the user's computer, not the agent's host.
  */
 function paneUrlResult<Data extends object>(result: DriverResult<Data>): McpToolResult {
-  return driverToolResult(result.ok ? { ok: true, data: { ...result.data, location: 'local' } } : result);
+  return driverToolResult(result.ok ? { ...result, data: { ...result.data, location: 'local' } } : result);
 }
 
-/** A saveToFile write that failed, as the tool's error result. */
-function saveFailedResult(subject: string, error: unknown): McpToolResult {
+/** A saveToFile write that failed, as the tool's error result. `drive` is the call that read it, for its note. */
+function saveFailedResult(subject: string, error: unknown, drive: DriverResult<unknown>): McpToolResult {
   const message = error instanceof Error ? error.message : String(error);
-  return errorToolResult({ kind: 'save-failed', detail: `${subject} could not be written: ${message}` });
+  return errorToolResult({ kind: 'save-failed', detail: `${subject} could not be written: ${message}` }, noteOf(drive).note);
 }
 
 function sleep(milliseconds: number): Promise<void> {
@@ -383,17 +392,19 @@ export function registerBrowserTools(
     shot: ScreenshotResponse,
     save: boolean,
     prefix: 'screenshot' | 'element',
+    // The drive that took it, for its note.
+    drive: DriverResult<unknown>,
   ): Promise<McpToolResult> => {
     if (shot.mode === 'file' || !save) {
       const copyDirectory = dependencies.captureCopyDirectory?.() ?? null;
       const copy = copyDirectory ? await copyScreenshotForCaller(copyDirectory, prefix, shot) : null;
-      if (shot.mode === 'inline') return screenshotToolResult({ ok: true, data: shot }, copy);
-      return screenshotToolResult({ ok: true, data: copy ? { ...shot, filePath: copy.filePath, fileUri: copy.fileUri } : shot });
+      if (shot.mode === 'inline') return screenshotToolResult({ ok: true, data: shot, ...noteOf(drive) }, copy);
+      return screenshotToolResult({ ok: true, data: copy ? { ...shot, filePath: copy.filePath, fileUri: copy.fileUri } : shot, ...noteOf(drive) });
     }
     try {
-      return screenshotToolResult({ ok: true, data: await saveScreenshotToFile(captureDirectory(), prefix, shot, deliver) });
+      return screenshotToolResult({ ok: true, data: await saveScreenshotToFile(captureDirectory(), prefix, shot, deliver), ...noteOf(drive) });
     } catch (error) {
-      return saveFailedResult('The screenshot', error);
+      return saveFailedResult('The screenshot', error, drive);
     }
   };
 
@@ -402,7 +413,7 @@ export function registerBrowserTools(
     'kangentic_browser_list_panes',
     {
       description:
-        'List the embedded Browser surfaces open in your project - at most one per task: each entry carries its surface handle (`sessionId`, pass it back as sessionId), `ownerSessionId` (the agent session it serves), taskId, kind (`pane` = a visible pane, `lane` = the offscreen form of the same surface, used when no pane can mount), `visibility` (showing = the user can see it; hidden = the user hid it behind the terminal; parked = its task window is closed; offscreen = a lane; every value is still driveable), current URL, and whether it is alive / debugger-attached. A pane the user CLOSED is not listed: its handle answers `surface-gone` saying the user closed the browser, and kangentic_browser_open_pane opens a fresh one. Use this to discover a handle or taskId to pass to the other kangentic_browser_* tools, or to confirm the user has a dev server loaded. Panes in other projects are excluded by default and cannot be driven from this connection; pass includeOtherProjects to see them too. Returns an empty list when no pane is open. `engine` names the pane\'s Chromium version, which can trail Chrome stable, and `engine.note` says what to do when a result depends on recent browser behavior.' + PANE_FREE_NOTE,
+        'List the embedded Browser surfaces open in your project - at most one per task, and a Design agent\'s own hidden page is listed only to that Design agent: each entry carries its surface handle (`sessionId`, pass it back as sessionId), `ownerSessionId` (the agent session it serves), taskId, kind (`pane` = a visible pane, `lane` = the offscreen form of the same surface, used when no pane can mount, and the only form a Design agent\'s page takes), `visibility` (showing = the user can see it; hidden = the user hid it behind the terminal; parked = its task window is closed; offscreen = a lane; every value is still driveable), current URL, and whether it is alive / debugger-attached. A pane the user CLOSED is not listed: its handle answers `surface-gone` saying the user closed the browser, and kangentic_browser_open_pane opens a fresh one. Use this to discover a handle or taskId to pass to the other kangentic_browser_* tools, or to confirm the user has a dev server loaded. Panes in other projects are excluded by default and cannot be driven from this connection; pass includeOtherProjects to see them too. Returns an empty list when no pane is open. `engine` names the pane\'s Chromium version, which can trail Chrome stable, and `engine.note` says what to do when a result depends on recent browser behavior.' + PANE_FREE_NOTE,
       inputSchema: z.object({
         includeOtherProjects: z
           .boolean()
@@ -415,11 +426,15 @@ export function registerBrowserTools(
     },
     async (args: { includeOtherProjects?: boolean }) => {
       const config = getAutomationConfig();
-      const scoped = browserPaneRegistry.listForProject(projectId);
+      const scoped = browserPaneRegistry.listForProject(projectId, callerTaskId);
       // `driveable` tracks `sameProject` today and is reported separately so a
       // future liveness or policy gate has somewhere to live without the agent
       // having to re-derive what it may act on.
-      const panes = (args.includeOtherProjects ? browserPaneRegistry.list() : scoped.panes).map(
+      // A Design agent's hidden page is listed to that Designer alone, and a
+      // Designer drives nothing but it (`surface-reach.ts`, #1517).
+      const listed = (args.includeOtherProjects ? browserPaneRegistry.list() : scoped.panes)
+        .filter((pane) => surfaceIsListedFor(callerTaskId, pane.taskId));
+      const panes = listed.map(
         (pane) => ({
           ...pane,
           // A Command Terminal's pane names its terminal as its header does, so an
@@ -428,7 +443,7 @@ export function registerBrowserTools(
             ? dependencies.sessions?.getCommandTerminalName?.(pane.projectId, pane.commandTerminalSlot) ?? null
             : null,
           sameProject: pane.projectId === projectId,
-          driveable: pane.projectId === projectId,
+          driveable: pane.projectId === projectId && callerMayReachSurface(callerTaskId, pane.taskId),
         }),
       );
       const payload = {
@@ -452,7 +467,7 @@ export function registerBrowserTools(
     'kangentic_browser_open_pane',
     {
       description:
-        "Open the embedded Browser pane for YOUR OWN task and load a URL, so you can drive it with the other kangentic_browser_* tools. Say why with `purpose` and `reason`. \"for-user\": a page the user should look at; the pane opens beside the terminal, and a pane the user hid is shown again. \"own-work\": a page you use yourself; the pane opens behind the terminal, where the user can open it to watch, and a pane already showing stays as it is. While you drive the page, its label reads \"Agent is <reason>\". It never opens, raises or focuses a window: with the task's window closed the pane runs out of sight, fully driveable, and `pane.visibility` says so. Returns the surface once it is registered and driveable; `pane.sessionId` is its handle, and `engine` names the pane's Chromium version, which can trail Chrome stable; `engine.note` says what to do when a result depends on recent browser behavior. A task has exactly ONE browser surface: calling again with a different url navigates it, and there is no way to open one for another task or project. If your project is not the one open in Kangentic, or your task's own agent is not running, the surface comes up OFFSCREEN (`offscreen: true`), fully driveable, and becomes a visible pane by itself once one can mount. " + PASSKEY_NOTE + PANE_LOCK_NOTE,
+        "Open the embedded Browser pane for YOUR OWN task and load a URL, so you can drive it with the other kangentic_browser_* tools. Say why with `purpose` and `reason`. \"for-user\": a page the user should look at; the pane opens beside the terminal, and a pane the user hid is shown again. \"own-work\": a page you use yourself; the pane opens behind the terminal, where the user can open it to watch, and a pane already showing stays as it is. While you drive the page, its label reads \"Agent is <reason>\". It never opens, raises or focuses a window: with the task's window closed the pane runs out of sight, fully driveable, and `pane.visibility` says so. Returns the surface once it is registered and driveable; `pane.sessionId` is its handle, and `engine` names the pane's Chromium version, which can trail Chrome stable; `engine.note` says what to do when a result depends on recent browser behavior. A task has exactly ONE browser surface: calling again with a different url navigates it, and there is no way to open one for another task or project. If your project is not the one open in Kangentic, the surface comes up OFFSCREEN (`offscreen: true`), fully driveable, and becomes a visible pane by itself once one can mount. A Design agent's browser is always a hidden page of its own. " + PASSKEY_NOTE + PANE_LOCK_NOTE,
       inputSchema: z.object({
         url: z
           .string()
@@ -499,7 +514,7 @@ export function registerBrowserTools(
     'kangentic_browser_close_pane',
     {
       description:
-        "Close embedded Browser panes, putting them away exactly as the user's Browser pill does. The task's detail window stays open. With no arguments this closes your own task's pane, and your own detached Browser window (from kangentic_browser_pop_out) if one is open, even when no pane is registered in it; pass all to close every pane in your project; a lane named by its handle is destroyed. A pane in a detached window is closed by closing that window. A pane you close this way is not handed off to a lane. Panes in other projects are left alone and reported as a count unless you pass includeOtherProjects. The response lists the surfaces actually closed and, as closedWindows, the detached windows it closed, so a partial close is never reported as complete." + PANE_FREE_NOTE,
+        "Close embedded Browser panes, putting them away exactly as the user's Browser pill does. The task's detail window stays open. With no arguments this closes your own task's pane, and your own detached Browser window (from kangentic_browser_pop_out) if one is open, even when no pane is registered in it; pass all to close every pane in your project; a lane named by its handle is destroyed. A Design agent closes only its own hidden page, whatever it passes. A pane in a detached window is closed by closing that window. A pane you close this way is not handed off to a lane. Panes in other projects are left alone and reported as a count unless you pass includeOtherProjects. The response lists the surfaces actually closed and, as closedWindows, the detached windows it closed, so a partial close is never reported as complete." + PANE_FREE_NOTE,
       inputSchema: z.object({
         ...TARGET_SHAPE,
         all: z
@@ -589,7 +604,9 @@ export function registerBrowserTools(
         | { blocked: null; shot: Awaited<ReturnType<typeof captureScreenshotWithBudget>> };
 
       const result = await drive<ScreenshotOutcome>('observe', { sessionId, taskId }, async (webContents, entry) => {
-        const devServerError = await detectDevServerError(webContents);
+        // Limited here, not in the probe, which must answer "nothing detected"
+        // rather than fail: a page that cannot answer this cannot be captured.
+        const devServerError = await answeredBefore(pageReadDeadline(), detectDevServerError(webContents));
         if (devServerError) return { blocked: devServerError };
         return {
           blocked: null,
@@ -604,10 +621,10 @@ export function registerBrowserTools(
       });
       if (!result.ok) return errorToolResult(result.error);
       if (result.data.blocked) {
-        return errorToolResult({ kind: 'dev-server-error', detail: describeDevServerError(result.data.blocked) });
+        return errorToolResult({ kind: 'dev-server-error', detail: describeDevServerError(result.data.blocked) }, result.note);
       }
-      if (!result.data.shot) return errorToolResult({ kind: 'screenshot-failed', detail: 'Page.captureScreenshot returned no data.' });
-      return screenshotResult(result.data.shot, saveToFile === true, 'screenshot');
+      if (!result.data.shot) return errorToolResult({ kind: 'screenshot-failed', detail: 'Page.captureScreenshot returned no data.' }, result.note);
+      return screenshotResult(result.data.shot, saveToFile === true, 'screenshot', result);
     },
   );
 
@@ -635,9 +652,9 @@ export function registerBrowserTools(
         }),
       );
       if (!result.ok) return errorToolResult(result.error);
-      if (!result.data) return errorToolResult({ kind: 'screenshot-failed', detail: 'Element clip capture returned no data.' });
-      if ('error' in result.data) return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
-      return screenshotResult(result.data, saveToFile === true, 'element');
+      if (!result.data) return errorToolResult({ kind: 'screenshot-failed', detail: 'Element clip capture returned no data.' }, result.note);
+      if ('error' in result.data) return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
+      return screenshotResult(result.data, saveToFile === true, 'element', result);
     },
   );
 
@@ -674,7 +691,7 @@ export function registerBrowserTools(
         };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       // A page's HTML, written to a file at the observe tier, so capturing a
       // DOM for an artifact needs neither eval nor another browser (task #977).
@@ -682,9 +699,9 @@ export function registerBrowserTools(
         const { outerHTML, ...rest } = result.data;
         try {
           const delivered = await deliver(await writeBrowserCaptureFile(captureDirectory(), 'dom', 'html', outerHTML));
-          return driverToolResult({ ok: true, data: { ...rest, ...captureFileFields(delivered) } });
+          return driverToolResult({ ok: true, data: { ...rest, ...captureFileFields(delivered) }, ...noteOf(result) });
         } catch (error) {
-          return saveFailedResult('The HTML', error);
+          return saveFailedResult('The HTML', error, result);
         }
       }
       return driverToolResult(result);
@@ -713,12 +730,12 @@ export function registerBrowserTools(
         }),
       );
       if (result.ok && result.data.error) {
-        return errorToolResult({ kind: 'evaluate-failed', detail: result.data.error });
+        return errorToolResult({ kind: 'evaluate-failed', detail: result.data.error }, result.note);
       }
       if (result.ok && !result.data.value) {
-        return errorToolResult({ kind: 'query-failed', detail: 'query-all returned no result.' });
+        return errorToolResult({ kind: 'query-failed', detail: 'query-all returned no result.' }, result.note);
       }
-      if (result.ok) return driverToolResult({ ok: true, data: result.data.value });
+      if (result.ok) return driverToolResult({ ok: true, data: result.data.value, ...noteOf(result) });
       return driverToolResult(result);
     },
   );
@@ -742,7 +759,7 @@ export function registerBrowserTools(
         return box ? { selector, ...box } : { error: 'selector-not-found' as const };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -816,13 +833,22 @@ export function registerBrowserTools(
       // Each poll used to raise the agent-input signal, and at 250 ms the burst
       // never closed, which held the user out of the pane for the whole wait.
       let result: DriverResult<{ matched: boolean; matchedAt?: string; timedOutAfterMs?: number }>;
+      // The driver says once per detach that the user has the page, and any poll can be the one it tells.
+      let note: { note?: string } = {};
       for (;;) {
         // Queued no longer than the time left, so a poll stuck behind a slow
         // call on the same guest cannot carry the wait past its deadline.
-        const lockWaitMs = Math.min(GUEST_DRIVE_WAIT_TIMEOUT_MS, Math.max(1, deadline - Date.now()));
+        const pollRequestedAt = Date.now();
+        const lockWaitMs = Math.min(GUEST_DRIVE_WAIT_TIMEOUT_MS, Math.max(1, deadline - pollRequestedAt));
+        const pollDeadline = pollRequestedAt + lockWaitMs;
+        let pollStarted = false;
         result = await drive('observe', { sessionId, taskId }, async (webContents) => {
+          pollStarted = true;
           const target = selector ?? 'body';
-          const html = await getOuterHtml(webContents, target);
+          // Bounded, because a page busy in its own code answers no read until it
+          // is done. By this poll's own bound and not the wait's, which can be 15 s
+          // later: a read still held then would keep the next poll queued.
+          const html = await answerOrNullBefore(pollDeadline, getOuterHtml(webContents, target));
           const hit = selector
             ? html !== null && (!domText || html.includes(domText))
             : html !== null && !!domText && html.includes(domText);
@@ -830,9 +856,21 @@ export function registerBrowserTools(
             ? { matched: true, matchedAt: new Date().toISOString() }
             : { matched: false };
         }, undefined, lockWaitMs);
+        note = { ...note, ...noteOf(result) };
 
-        // A refusal (pane gone, busy, policy) ends the wait immediately rather
-        // than being retried until the deadline: re-polling a pane that has
+        // The guest's queue times the poll it is running as well as one still
+        // queued, so at the poll's bound it can answer `pane-busy` for this wait's
+        // own read. A poll that had started was not queued: the page did not
+        // answer it, so it is an unmatched poll, and the wait goes on while it
+        // has time left. `page-not-answering` is the same thing one step earlier:
+        // the page was too busy to be made ready for the read.
+        const pageDidNotAnswer = !result.ok
+          && (result.error.kind === 'page-not-answering' || (result.error.kind === 'pane-busy' && pollStarted));
+        if (pageDidNotAnswer) {
+          result = { ok: true, data: { matched: false } };
+        }
+        // Any other refusal (pane gone, busy, policy) ends the wait immediately
+        // rather than being retried until the deadline: re-polling a pane that has
         // been destroyed just burns the full timeout to report the same thing.
         if (!result.ok) break;
         if (result.data.matched) break;
@@ -845,7 +883,7 @@ export function registerBrowserTools(
         // timeout by up to 5 s, and the timeout is held under the client's own.
         await sleep(Math.min(interval, remaining));
       }
-      return driverToolResult(result);
+      return result.ok ? driverToolResult({ ...result, ...note }) : errorToolResult(result.error, note.note);
     },
   );
 
@@ -909,7 +947,7 @@ export function registerBrowserTools(
           : kind === 'coord-mapping-failed'
             ? 'Could not read the screenshot density for image-space coordinate mapping.'
             : 'Provide either selector or both x and y.';
-        return errorToolResult({ kind, detail });
+        return errorToolResult({ kind, detail }, result.note);
       }
       return driverToolResult(result);
     },
@@ -948,7 +986,7 @@ export function registerBrowserTools(
         return { ok: true };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -981,8 +1019,8 @@ export function registerBrowserTools(
       });
       if (result.ok && 'error' in result.data) {
         return result.data.error === 'selector-not-found'
-          ? errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` })
-          : errorToolResult({ kind: 'unknown-key', detail: `Could not parse key combo: ${keys}.` });
+          ? errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note)
+          : errorToolResult({ kind: 'unknown-key', detail: `Could not parse key combo: ${keys}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1007,7 +1045,7 @@ export function registerBrowserTools(
         return ok ? { ok: true } : { error: 'selector-not-found' as const };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: 'Drag source or target selector did not match.' });
+        return errorToolResult({ kind: 'selector-not-found', detail: 'Drag source or target selector did not match.' }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1031,7 +1069,7 @@ export function registerBrowserTools(
         return ok ? { ok: true } : { error: 'selector-not-found' as const };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1068,7 +1106,7 @@ export function registerBrowserTools(
         return { ok: true, viewport: metrics ? { width: metrics.viewportWidth, height: metrics.viewportHeight } : null };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1108,7 +1146,7 @@ export function registerBrowserTools(
               : reason === 'no-match'
                 ? `${selector} is a <select>, but no option matched. Read its options with kangentic_browser_query_all on "${selector} option" and pass one of their values.`
                 : `No element matched ${selector}.`,
-        });
+        }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1139,7 +1177,7 @@ export function registerBrowserTools(
         return ok ? { ok: true, dropped: localPaths.length } : { error: 'selector-not-found' as const };
       });
       if (result.ok && 'error' in result.data) {
-        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` });
+        return errorToolResult({ kind: 'selector-not-found', detail: `No element matched ${selector}.` }, result.note);
       }
       return driverToolResult(result);
     },
@@ -1177,7 +1215,7 @@ export function registerBrowserTools(
         return errorToolResult({
           kind: 'no-history',
           detail: `There is nothing to go ${direction} to in this pane's history.`,
-        });
+        }, result.note);
       }
       return paneUrlResult(result);
     },
@@ -1222,7 +1260,7 @@ export function registerBrowserTools(
         ...TARGET_SHAPE,
         accept: z.boolean().optional().describe('True to press OK, false to Cancel. Default false.'),
         promptText: z.string().optional().describe('Text to enter for a prompt(). Only used when accept is true.'),
-        persist: z.boolean().optional().describe('True to answer every later dialog this way. Default false: the arm is consumed by the next dialog, then reverts to dismiss.'),
+        persist: z.boolean().optional().describe('True to answer every later dialog this way, until the user clicks or types in the page. Default false: the arm is consumed by the next dialog, then reverts to dismiss.'),
       }),
       annotations: MUTATING_ANNOTATIONS,
     },
@@ -1323,7 +1361,7 @@ export function registerBrowserTools(
     'kangentic_browser_throttle',
     {
       description:
-        "Slow the task's Browser surface down the way a slow visitor's machine would, to reproduce a bug that only shows when a page loads late: a race between two parts of the page, a spinner that never ends, a layout that measures too early. Three axes, each lasting until you lift it, and any mix of them: `network` (DevTools' presets, or a custom latency and throughput), `cpuSlowdown` (4 and 6 are DevTools' choices), and `delays`, which hold every request whose URL contains a given text for a fixed time before it is sent. A delay is the sharpest of the three for a race: it makes ONE side late, where a slow network makes everything late. Each axis you omit keeps what is in force, so call it twice to stack them, and call it with no arguments to read the state. Every response reports what is in force and how many requests are being held. Throttling survives navigation and reloads, and ends on `reset: true`, when your session ends, or when the page moves to a new surface (kangentic_browser_pop_out and kangentic_browser_dock start one with none). It reaches the page and its iframes, cross-site ones included (an embedded demo or widget on another origin), and while it is in force kangentic_browser_network and kangentic_browser_console list the iframes' requests and messages too; a worker's own fetches are not held. A delay on the page's own URL delays its load too, so kangentic_browser_navigate may time out waiting for it. The user sees their pane slowed as well, so pass `reset: true` when you are done." + PANE_LOCK_NOTE,
+        "Slow the task's Browser surface down the way a slow visitor's machine would, to reproduce a bug that only shows when a page loads late: a race between two parts of the page, a spinner that never ends, a layout that measures too early. Three axes, each lasting until you lift it, and any mix of them: `network` (DevTools' presets, or a custom latency and throughput), `cpuSlowdown` (4 and 6 are DevTools' choices), and `delays`, which hold every request whose URL contains a given text for a fixed time before it is sent. A delay is the sharpest of the three for a race: it makes ONE side late, where a slow network makes everything late. Each axis you omit keeps what is in force, so call it twice to stack them, and call it with no arguments to read the state. Every response reports what is in force and how many requests are being held. Throttling survives navigation and reloads, and ends on `reset: true`, when your session ends, when the page moves to a new surface (kangentic_browser_pop_out and kangentic_browser_dock start one with none), or when the user clicks or types in the page. It reaches the page and its iframes, cross-site ones included (an embedded demo or widget on another origin), and while it is in force kangentic_browser_network and kangentic_browser_console list the iframes' requests and messages too; a worker's own fetches are not held. A delay on the page's own URL delays its load too, so kangentic_browser_navigate may time out waiting for it. The user sees their pane slowed as well, so pass `reset: true` when you are done." + PANE_LOCK_NOTE,
       inputSchema: z.object({
         ...TARGET_SHAPE,
         network: z
@@ -1489,18 +1527,18 @@ export function registerBrowserTools(
         boundedEvaluate(webContents, expression),
       );
       if (result.ok && result.data.error) {
-        return errorToolResult({ kind: 'evaluate-failed', detail: result.data.error });
+        return errorToolResult({ kind: 'evaluate-failed', detail: result.data.error }, result.note);
       }
       if (result.ok && saveToFile === true) {
         const { text, extension } = evaluatedValueText(result.data.value);
         try {
           const delivered = await deliver(await writeBrowserCaptureFile(captureDirectory(), 'eval', extension, text));
-          return driverToolResult({ ok: true, data: captureFileFields(delivered) });
+          return driverToolResult({ ok: true, data: captureFileFields(delivered), ...noteOf(result) });
         } catch (error) {
-          return saveFailedResult('The value', error);
+          return saveFailedResult('The value', error, result);
         }
       }
-      if (result.ok) return driverToolResult({ ok: true, data: { value: result.data.value } });
+      if (result.ok) return driverToolResult({ ok: true, data: { value: result.data.value }, ...noteOf(result) });
       return driverToolResult(result);
     },
   );

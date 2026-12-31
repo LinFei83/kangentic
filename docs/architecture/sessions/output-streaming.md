@@ -23,6 +23,7 @@ sources:
   - resource: src/renderer/hooks/useTerminal.ts
   - resource: src/renderer/utils/terminal-find.ts
   - resource: src/renderer/utils/focused-terminals.ts
+  - resource: src/renderer/utils/terminal-focus-release.ts
   - resource: src/renderer/components/ErrorBoundary.tsx
   - resource: src/renderer/utils/terminal-layout-transition.ts
   - resource: src/renderer/utils/terminal-repaint-wait.ts
@@ -91,8 +92,9 @@ Now each renderer holds its own port to the host and main never relays a keystro
 - **One write queue, in the host.** A renderer's keystrokes and main's writes (an injected command,
   a paste, dictation) share the PTY's queue (`write-queue.ts`), so a key never lands inside a large
   paste. The prompt-draft ledger records each write in queue order and the host reports changes
-  (`promptDraft`), which main mirrors for `getPendingDraft`. The host also reports a write that
-  carries a human's key or text (`userInput`, with `at`, epoch ms), which is how main learns a
+  (`promptDraft`), which main mirrors for `getPendingDraft`. When the prompt empties, the report's
+  `sent` says whether Enter did it, which is what starts the clock on a Design agent's turn.
+  The host also reports a write that carries a human's key or text (`userInput`, with `at`, epoch ms), which is how main learns a
   Command Terminal was used when the keys never crossed it. It reports the first one at once, then
   at most once every 10 s, so `at` can trail the last keystroke by up to 10 s. Main keeps `at` as
   `getLastUserInputAt`, never moved by a write Kangentic makes: workflow recovery reads input in
@@ -295,11 +297,11 @@ spawn 56 to 67 ms with the build inside) to 3 (spawn 51 to 54 ms, React only).
   characters in flight, released 10,104 ms later while the renderer was still frozen, and the
   warning landed in the project log.
 - **The root error boundary releases its window's focus.** `ErrorBoundary.componentDidCatch`
-  publishes an empty focused set and empties the renderer's registry (`syncFocusedTerminals`), so
-  main stops routing output to a page whose terminals are gone. Try again remounts the tree, and
+  publishes an empty focused set and empties the renderer's registry (`releaseTerminalFocus` in
+  `utils/terminal-focus-release.ts`, which `focused-terminals.ts` registers with), so main stops routing output to a page whose terminals are gone. Try again remounts the tree, and
   its publisher sends the set again as on a cold boot. The publishers themselves have no cleanup,
-  on purpose: Fast Refresh re-runs every effect, so an unmount cleanup would drop and restore
-  every focused session on each dev save. A `PanelErrorBoundary` is narrower and releases
+  on purpose: they re-run on every focus change, so a cleanup would drop and restore every
+  focused session each time. A `PanelErrorBoundary` is narrower and releases
   nothing: one that catches inside a Command Terminal window unmounts that terminal while its
   session stays in the window's focused set, and the 10 s release above is what keeps that
   agent running.

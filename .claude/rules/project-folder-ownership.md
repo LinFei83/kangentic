@@ -2,6 +2,9 @@
 paths:
   - "src/main/project-ownership/**"
   - "src/main/transition-engine/resource-cleanup.ts"
+  - "src/main/transition-engine/orphan-worktree-facts.ts"
+  - "src/main/git/worktree-task-mark.ts"
+  - "src/main/git/task-worktree-folder.ts"
   - "src/main/transition-engine/session-startup/**"
   - "src/main/ipc/handlers/projects.ts"
   - "src/main/ipc/handlers/sessions.ts"
@@ -61,10 +64,43 @@ can do all of this, so the check lives in the app, not in a warning to whoever r
 - **A pass that would clear most of a folder clears none of it.** `wouldClearMostOf` refuses at 5 or
   more orphans that are over half the folder, and reports the refusal to Sentry, so a false trip on
   a real owner gets noticed. Measured on 16 real boards on 2026-11-05: no orphans in any folder.
+- **A worktree marked with another board's task is not an orphan.** Two installations can share a
+  folder on a host, and the host script writes each worktree's task id to `kangentic-task` in its git
+  admin folder (#1194, [[ssh-remote]]). The sweep reads that mark for each folder no row names
+  (`readTaskMark`, `src/main/git/worktree-task-mark.ts`), with file reads and no git, and keeps one
+  that names a task this database does not hold. A mark that is there and cannot be read keeps the
+  folder too, and so does a `.git` file written in another operating system's form. No mark, or an
+  empty one, says nothing, and the next bullet decides. A kept folder counts on neither
+  side of the refusal above. Only the host script writes the mark, so a worktree made on this computer
+  has none. A marked leftover of a task deleted here stays on disk too, because the mark cannot say
+  which installation the task was in.
+- **A git worktree Kangentic did not make is not an orphan.** An agent's `git worktree add ../name`
+  lands beside the task worktrees with no row, and the sweep moved it away with its uncommitted work
+  (#1396, Sentry DESKTOP-89). `keepsForeignWorktree` (`orphan-worktree-facts.ts`) keeps a folder whose
+  name is not one Kangentic makes when it has a `.git` of its own, or when git lists a worktree inside
+  it. The name decides first, because Kangentic's own leftovers have a `.git` too. A new folder shape
+  joins `isKangenticWorktreeFolder` (`src/main/git/task-worktree-folder.ts`), or its leftovers are
+  never cleared. The `.git` is asked for before git's list, which leaves out another repository's
+  checkout and a pruned worktree. A listed path that is gone is looked for under this project's own
+  worktrees folder, because a moved project's worktrees stay listed at the old path. An SSH project's
+  folders here are stand-ins, so there a missing `.git` says nothing, and a foreign name stays when the
+  host lists it or cannot answer. Git runs at most once per sweep, for a foreign name with no `.git` or
+  for a refusal's counts. Never lean on the 10 minute grace for this. It reads the top folder's mtime,
+  which an edit further down does not change. Accepted costs: a foreign checkout nobody wants stays
+  until someone removes it, one named exactly like ours (`review-1a2b3c4d`) is still set aside, and so
+  is one nested in a plain folder (`fix/login`) when git cannot answer or no longer lists it. The older
+  slug shape needs a letter in its id, so `spike-20261230` reads as a person's, and the 2% of older
+  leftovers whose id is all digits stay on disk.
+- **A task's own number never proves a folder is its own.** Two boards both have a task 5, so
+  `worktrees/5` can be another installation's. Code that clears a folder it worked out from a task's
+  number asks `isMarkedForAnotherTask` first. A first creation takes `<n>-<id8>` instead
+  (`avoidFolderOfAnotherTask`), a task pinned to the folder refuses the start, and the To Do pass and
+  the failed-creation cleanup leave the folder alone.
 - **A missing worktree never deletes a card, and never moves its agent.** The branch outlives the
   folder. Startup recovery keeps the row and shows the task as not running, with a suspended
   placeholder whose reason is `worktree-missing`, and Resume recreates the folder. `git worktree add`
-  refuses a path still registered, so `createWorktree` prunes first when it recreates one.
+  refuses a path still registered, so `createWorktree` prunes first when it recreates one, or after
+  the refusal when the row holds no path (Sentry DESKTOP-8M).
   `demoteMissingWorktree` is only for a task `canRecreateWorktree` says nothing can make one for, and
   `ensureTaskWorktree` applies it at runtime the same way: a start that makes no worktree for a task
   whose folder is gone demotes it rather than handing the spawn a path it will refuse
@@ -84,9 +120,14 @@ can do all of this, so the check lives in the app, not in a warning to whoever r
 - **Test (behavior):** `tests/unit/project-ownership.test.ts` runs every branch on real folders and
   real databases, the incident and a full data directory copy included.
   `tests/unit/project-folder-sweep.test.ts` runs the sweep with nothing mocked between it and the
-  disk. `tests/unit/project-open-lifecycle.test.ts` pins the gate on all three open paths.
-  `tests/unit/prune-orphaned-dirs.test.ts` pins the refusal and the set-aside.
-  `tests/unit/worktree-recreate-after-folder-gone.test.ts` pins the prune on real git.
+  disk, each answer of the task mark included, and foreign worktrees against Kangentic's leftovers on
+  real git. `tests/unit/task-worktree-folder.test.ts` pins the names Kangentic makes.
+  `tests/unit/project-open-lifecycle.test.ts` pins the gate on all three open paths.
+  `tests/unit/prune-orphaned-dirs.test.ts` pins the refusal and the set-aside, and
+  `tests/unit/orphan-sweep-refusal-report.test.ts` that a folder kept for its mark never hides one.
+  `tests/unit/worktree-recreate-after-folder-gone.test.ts` pins the prune on real git, and
+  `tests/unit/worktree-marked-for-another-task.test.ts` that no creation or cleanup clears a folder
+  marked for another task.
   `auto-spawn-first-spawn-lock-wiring.test.ts` and `resume-suspended-profile-scoped.test.ts` pin that
   recovery keeps the task, and `config-manager.test.ts` that a read writes no `cliPaths`.
   `tests/unit/session-resume-worktree-gone.test.ts` pins the runtime demotion on real git, and

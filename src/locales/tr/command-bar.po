@@ -42,6 +42,11 @@ msgstr "Bu konuşma bir terminalde açık."
 msgid "Add terminal"
 msgstr "Terminal ekle"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "Ajan kontrol ediyor"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -233,11 +238,6 @@ msgstr "Önceki bölümünden kalkar ve artık aranamaz. Aracı dökümünü sak
 #, fuzzy
 msgid "Its process may still be running."
 msgstr "İşlemi hâlâ çalışıyor olabilir."
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "Siz kapatana kadar açık tutulur"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 #, fuzzy

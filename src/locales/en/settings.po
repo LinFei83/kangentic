@@ -47,9 +47,17 @@ msgstr "{comboName} is already in use by your OS or another app. Pick another."
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, one {# change} other {# changes}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, one {# file} other {# files}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 msgid "{count} of {finished}"
@@ -655,6 +663,7 @@ msgid "Change foreground"
 msgstr "Change foreground"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 msgid "Changes"
 msgstr "Changes"
@@ -763,7 +772,11 @@ msgstr "Closes every open task window"
 msgid "Closes the focused task window"
 msgstr "Closes the focused task window"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+msgid "Closes unused browsers after 30 minutes."
+msgstr "Closes unused browsers after 30 minutes."
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 msgid "Closing now will discard your edits to the design guide."
 msgstr "Closing now will discard your edits to the design guide."
 
@@ -1131,7 +1144,7 @@ msgid "Description"
 msgstr "Description"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 msgid "Design guide"
 msgstr "Design guide"
 
@@ -1195,11 +1208,11 @@ msgstr "Dictation stopped after repeated crashes. Restart Kangentic to try again
 msgid "Diff view"
 msgstr "Diff view"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Discard"
 msgstr "Discard"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Discard unsaved changes?"
 msgstr "Discard unsaved changes?"
 
@@ -1395,16 +1408,32 @@ msgid "Font size"
 msgstr "Font size"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "For a crash while the app was closing, whether you, an update or the system closed it"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a pull request read whose output could not be read, a fixed code for its shape, a size range, what asked for it and a range for how long it ran (never the output)"
@@ -1415,12 +1444,20 @@ msgid "For a task folder that could not be removed, whether the app had just sto
 msgstr "For a task folder that could not be removed, whether the app had just stopped a process there and whether what held it was the app's own (never which program)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For an agent that failed to start, where its hooks found Node.js, the file type of its command, and a fixed code for a program the shell could not start (never its name)"
@@ -1453,6 +1490,10 @@ msgstr "Forwards encrypted traffic and never holds your keys."
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 msgid "Full control"
 msgstr "Full control"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+msgid "Full text"
+msgstr "Full text"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -1623,6 +1664,10 @@ msgid "How you hear about each event."
 msgstr "How you hear about each event."
 
 #: src/renderer/components/settings/settings-registry.ts
+msgid "Idle browsers"
+msgstr "Idle browsers"
+
+#: src/renderer/components/settings/settings-registry.ts
 msgid "Ignore whitespace"
 msgstr "Ignore whitespace"
 
@@ -1730,7 +1775,7 @@ msgstr "Keep"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "Keep capturing briefly after release so the last word is not clipped."
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Keep editing"
 msgstr "Keep editing"
 
@@ -2028,6 +2073,10 @@ msgstr "No agents with accounts"
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "No camera? Copy the link and paste it into the app."
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "No changes"
+msgstr "No changes"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 msgid "No devices paired yet."
@@ -2584,6 +2633,10 @@ msgstr "Reorder"
 msgid "Reorder {name}"
 msgstr "Reorder {name}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "Reset"
+msgstr "Reset"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 msgid "Reset all"
 msgstr "Reset all"
@@ -2591,6 +2644,10 @@ msgstr "Reset all"
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 msgid "Reset all hotkeys?"
 msgstr "Reset all hotkeys?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "Reset the design guide?"
+msgstr "Reset the design guide?"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2676,8 +2733,8 @@ msgstr "Runs on this machine unless you choose a cloud refinement."
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "Runs one short turn to see if {agentName} takes this account again"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 msgid "Save"
 msgstr "Save"
@@ -3384,6 +3441,10 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "Underline"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+msgid "Undo"
+msgstr "Undo"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 msgid "Unreachable"
@@ -3402,8 +3463,8 @@ msgid "Usage"
 msgstr "Usage"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
 
 #: src/renderer/components/settings/settings-registry.ts
 msgid "Usage bar and percentage"
@@ -3519,6 +3580,10 @@ msgid "What we don't collect"
 msgstr "What we don't collect"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "When a database write had to wait, a range for how long a background write held the database"
 
@@ -3567,8 +3632,16 @@ msgid "When moved to Done"
 msgstr "When moved to Done"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "When the app's search file is missing, a range for how many of the app's packages are missing"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "When the computer runs low on memory, ranges for how much the app, its agents and other programs were using"

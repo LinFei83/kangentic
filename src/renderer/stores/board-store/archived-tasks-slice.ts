@@ -1,7 +1,7 @@
 import { type StateCreator } from 'zustand';
 import { i18n } from '@lingui/core';
 import { msg, plural } from '@lingui/core/runtime-macro';
-import type { Task, TaskUnarchiveInput, TaskBulkDeleteProgress } from '../../../shared/types';
+import type { BoardArchivedPreview, Task, TaskUnarchiveInput, TaskBulkDeleteProgress } from '../../../shared/types';
 import { restoredLaneOrder } from '../../../shared/board/restore-lane-order';
 import { useSessionStore } from '../session-store';
 import { withoutSessionsForTasks } from '../session-store/session-index';
@@ -12,8 +12,9 @@ import { isWorkflowLockMessage } from '../../utils/board-workflow';
 import { boardWorkflowNow, refuseRestoreIfLocked, showWorkflowRefusal } from '../../utils/workflow-refusal';
 import { reportRendererFailure } from '../../utils/renderer-failure';
 import { openTaskFromNotification } from '../../utils/open-task-from-notification';
-import { applyStructuralSharing } from './structural-sharing';
+import { applyStructuralSharing, keepIfSameJson } from './structural-sharing';
 import { applyTaskListPayload } from './lane-pins';
+import type { MoveTaskResult } from './task-slice';
 import type { BoardStore } from './types';
 import { sharedModuleState } from '../hmr-store-pin';
 
@@ -53,19 +54,50 @@ const archivedTasksModuleState = sharedModuleState<{
  * Fetch the archived data appropriate to the current load state. When the full
  * archive is already loaded (a viewer is open), refetch the full list so the
  * open dialog reconciles against agent-driven archives; otherwise fetch only
- * the cheap newest-N preview. Exported for reconcile call sites in
- * `task-slice.ts`. Deliberately NOT named `load*`/`sync*` so the HMR re-sync
- * method scan (`hmr-resync.test.ts`) never treats it as a store load method.
+ * the cheap newest-N preview. Reads the flag again once the preview answers. A
+ * viewer can load the full archive while it is in flight, and applying the
+ * preview then would leave that viewer showing the newest few cards. Exported
+ * for reconcile call sites in `task-slice.ts`. Deliberately NOT named
+ * `load*`/`sync*` so the HMR re-sync method scan (`hmr-resync.test.ts`) never
+ * treats it as a store load method.
  */
 export async function fetchArchivedReconcile(
-  fullyLoaded: boolean,
-): Promise<{ tasks: Task[]; totalCount: number }> {
-  if (fullyLoaded) {
-    const tasks = await window.electronAPI.tasks.listArchived();
-    return { tasks, totalCount: tasks.length };
+  isFullyLoaded: () => boolean,
+): Promise<BoardArchivedPreview> {
+  if (!isFullyLoaded()) {
+    const preview = await window.electronAPI.tasks.listArchivedPreview(ARCHIVED_PREVIEW_LIMIT);
+    if (!isFullyLoaded()) return preview;
   }
-  const preview = await window.electronAPI.tasks.listArchivedPreview(ARCHIVED_PREVIEW_LIMIT);
-  return { tasks: preview.tasks, totalCount: preview.totalCount };
+  const tasks = await window.electronAPI.tasks.listArchived();
+  return { tasks, totalCount: tasks.length, olderLabelCounts: [] };
+}
+
+/** The store fields that describe the Done cards the board holds. They are one fact, so they are written together. */
+type HeldArchive = Pick<ArchivedTasksSlice, 'archivedTasks' | 'archivedTotalCount' | 'olderLabelCounts' | 'archivedFullyLoaded'>;
+
+/** A fetched archive payload as a store patch, reusing the held rows and counts that did not change. */
+export function applyArchivePayload(state: HeldArchive, payload: BoardArchivedPreview): Omit<HeldArchive, 'archivedFullyLoaded'> {
+  return {
+    archivedTasks: applyStructuralSharing(state.archivedTasks, payload.tasks),
+    archivedTotalCount: payload.totalCount,
+    olderLabelCounts: keepIfSameJson(state.olderLabelCounts, payload.olderLabelCounts),
+  };
+}
+
+/** The held archive before an optimistic change, for `restoreArchive` to put back. */
+export function snapshotArchive(state: HeldArchive): HeldArchive {
+  const { archivedTasks, archivedTotalCount, olderLabelCounts, archivedFullyLoaded } = state;
+  return { archivedTasks, archivedTotalCount, olderLabelCounts, archivedFullyLoaded };
+}
+
+/**
+ * Undo an optimistic change after its IPC failed. A full archive that loaded
+ * while the IPC ran is kept. It came from main and still holds the rows, and
+ * putting the preview back would leave an open Completed dialog, which loads
+ * the archive only on mount, showing the newest few cards.
+ */
+export function restoreArchive(state: HeldArchive, snapshot: HeldArchive): Partial<HeldArchive> {
+  return state.archivedFullyLoaded && !snapshot.archivedFullyLoaded ? {} : snapshot;
 }
 
 /** The restore toast's body: `"Fix login" is back in Planning.` */
@@ -92,6 +124,13 @@ export interface ArchivedTasksSlice {
   archivedTasks: Task[];
   /** Authoritative total archived count, source of truth for every header/badge. */
   archivedTotalCount: number;
+  /**
+   * How many Done cards missing from `archivedTasks` carry each label. Empty
+   * once the full archive is loaded. Written in the same `set()` as every
+   * archive payload and every rollback, or a card's labels count twice or not
+   * at all. An optimistic edit touches held rows only, so it leaves this alone.
+   */
+  olderLabelCounts: BoardArchivedPreview['olderLabelCounts'];
   /** True while `archivedTasks` holds the full archive rather than the preview. */
   archivedFullyLoaded: boolean;
   /**
@@ -107,7 +146,8 @@ export interface ArchivedTasksSlice {
   acquireArchiveView: () => void;
   releaseArchiveView: () => void;
   archiveTask: (id: string) => void;
-  unarchiveTask: (input: TaskUnarchiveInput) => Promise<void>;
+  /** `ok: false` when the restore was refused or did not finish. The store has already said why. */
+  unarchiveTask: (input: TaskUnarchiveInput) => Promise<MoveTaskResult>;
   deleteArchivedTask: (id: string) => Promise<void>;
   bulkDeleteArchivedTasks: (ids: string[]) => Promise<void>;
   bulkUnarchiveTasks: (ids: string[], targetSwimlaneId: string) => Promise<void>;
@@ -116,6 +156,7 @@ export interface ArchivedTasksSlice {
 export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], ArchivedTasksSlice> = (set, get) => ({
   archivedTasks: [],
   archivedTotalCount: 0,
+  olderLabelCounts: [],
   archivedFullyLoaded: false,
   archiveViewers: 0,
   bulkDeleteProgress: null,
@@ -135,8 +176,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
         // Structural sharing keeps the preview objects' identity when the full
         // list lands, so their already-mounted TaskCards don't churn.
         set((state) => ({
-          archivedTasks: applyStructuralSharing(state.archivedTasks, fullList),
-          archivedTotalCount: fullList.length,
+          ...applyArchivePayload(state, { tasks: fullList, totalCount: fullList.length, olderLabelCounts: [] }),
           archivedFullyLoaded: true,
         }));
       })
@@ -176,16 +216,23 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
 
   unarchiveTask: async (input) => {
     const previousTasks = get().tasks;
-    const previousArchivedTasks = get().archivedTasks;
-    const previousArchivedTotalCount = get().archivedTotalCount;
-    const archivedRecord = previousArchivedTasks.find((t) => t.id === input.id);
-    if (!archivedRecord) return;
+    const previousArchive = snapshotArchive(get());
+    const archivedRecord = previousArchive.archivedTasks.find((t) => t.id === input.id);
+    if (!archivedRecord) {
+      // Restored or deleted somewhere else while the control that asked was still on screen.
+      useToastStore.getState().addToast({
+        title: i18n._(msg`Couldn't restore task`),
+        message: i18n._(msg`This task is no longer available.`),
+        variant: 'error',
+      });
+      return { ok: false };
+    }
 
     const targetLane = get().swimlanes.find((lane) => lane.id === input.targetSwimlaneId);
     // A restore is a move out of Done: a running workflow's card reopens
     // anywhere but To Do. Every restore path (drop, menu, Completed dialog,
     // task detail) asks here, before anything moves.
-    if (refuseRestoreIfLocked(archivedRecord, targetLane)) return;
+    if (refuseRestoreIfLocked(archivedRecord, targetLane)) return { ok: false };
     const targetLaneTasks = previousTasks
       .filter((task) => task.swimlane_id === input.targetSwimlaneId)
       .sort((firstTask, secondTask) => firstTask.position - secondTask.position);
@@ -254,12 +301,11 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
 
       const [nextTasks, archivedReconcile] = await Promise.all([
         window.electronAPI.tasks.list(),
-        fetchArchivedReconcile(get().archivedFullyLoaded),
+        fetchArchivedReconcile(() => get().archivedFullyLoaded),
       ]);
       set((state) => ({
         ...applyTaskListPayload(state, nextTasks),
-        archivedTasks: applyStructuralSharing(state.archivedTasks, archivedReconcile.tasks),
-        archivedTotalCount: archivedReconcile.totalCount,
+        ...applyArchivePayload(state, archivedReconcile),
       }));
 
       useToastStore.getState().addToast({
@@ -282,6 +328,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
           onOpen: openRestoredTask,
         });
       }
+      return { ok: true };
     } catch (err) {
       // Reports a throw from this function's own work after the restore landed
       // (the list apply, the toasts); a rejection main saw is dropped there.
@@ -289,11 +336,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       // Snapshot restore for immediate visual revert, then loadBoard() to
       // reconcile against concurrent ops that may have mutated either array
       // during the await window. Matches the pattern in bulkUnarchiveTasks.
-      set({
-        tasks: previousTasks,
-        archivedTasks: previousArchivedTasks,
-        archivedTotalCount: previousArchivedTotalCount,
-      });
+      set((state) => ({ tasks: previousTasks, ...restoreArchive(state, previousArchive) }));
       await get().loadBoard();
       // The session record was evicted optimistically BEFORE the IPC, but the
       // IPC never landed, so the backend still holds it. loadBoard() refetches
@@ -307,13 +350,14 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       const message = describeIpcError(err);
       if (isWorkflowLockMessage(message, archivedRecord, boardWorkflowNow(archivedRecord))) {
         showWorkflowRefusal(archivedRecord, message);
-        return;
+        return { ok: false };
       }
       useToastStore.getState().addToast({
         title: i18n._(msg`Couldn't restore task`),
         ...ipcFailureToastFields(err),
         variant: 'error',
       });
+      return { ok: false };
     } finally {
       // Backend unarchive handler awaits the full spawn flow before returning,
       // so by the time we're here the session is either attached or isn't -
@@ -324,8 +368,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
 
   deleteArchivedTask: async (id) => {
     // Snapshot for rollback
-    const prevArchived = get().archivedTasks;
-    const prevArchivedTotalCount = get().archivedTotalCount;
+    const previousArchive = snapshotArchive(get());
     // Optimistic: remove from archivedTasks (decrement only when we actually
     // held the row, so a preview miss doesn't skew the count).
     set((s) => {
@@ -344,7 +387,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       // the revert below would otherwise hide; a rejection main saw is dropped there.
       reportRendererFailure('board', 'archived_delete', err);
       // Revert optimistic removal so stale tasks don't reappear on next load
-      set({ archivedTasks: prevArchived, archivedTotalCount: prevArchivedTotalCount });
+      set((state) => restoreArchive(state, previousArchive));
       useToastStore.getState().addToast({
         title: i18n._(msg`Couldn't delete task`),
         ...ipcFailureToastFields(err),
@@ -354,8 +397,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
   },
 
   bulkDeleteArchivedTasks: async (ids) => {
-    const prevArchived = get().archivedTasks;
-    const prevArchivedTotalCount = get().archivedTotalCount;
+    const previousArchive = snapshotArchive(get());
     const idSet = new Set(ids);
     // Optimistic removal. Decrement by the number of rows we actually held, so
     // ids not present in a preview don't skew the count.
@@ -405,7 +447,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       reportRendererFailure('board', 'archived_bulk_delete', error);
       // Hard failure (IPC threw - e.g. no project open). Revert optimistic
       // removal since we can't trust any partial state.
-      set({ archivedTasks: prevArchived, archivedTotalCount: prevArchivedTotalCount });
+      set((state) => restoreArchive(state, previousArchive));
       useToastStore.getState().addToast({
         title: i18n._(msg`Couldn't delete tasks`),
         ...ipcFailureToastFields(error),
@@ -424,8 +466,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       if (!ids.includes(record.id)) continue;
       if (refuseRestoreIfLocked(record, refusalTargetLane)) return;
     }
-    const prevArchived = get().archivedTasks;
-    const prevArchivedTotalCount = get().archivedTotalCount;
+    const previousArchive = snapshotArchive(get());
     const idSet = new Set(ids);
     // Optimistic removal from archived. Decrement by rows actually held.
     set((state) => {
@@ -461,7 +502,7 @@ export const createArchivedTasksSlice: StateCreator<BoardStore, [], [], Archived
       // Reports a throw from the list apply or the toast after the restore
       // landed; a rejection main saw is dropped there.
       reportRendererFailure('board', 'bulk_unarchive', error);
-      set({ archivedTasks: prevArchived, archivedTotalCount: prevArchivedTotalCount });
+      set((state) => restoreArchive(state, previousArchive));
       await get().loadBoard();
       // Same rollback gap as the singular path: the eviction ran before the IPC
       // that never landed, and loadBoard() does not refetch sessions.

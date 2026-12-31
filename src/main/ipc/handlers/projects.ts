@@ -23,8 +23,8 @@ import { TaskMoveRepository } from '../../db/repositories/task-move-repository';
 import { AttachmentRepository } from '../../db/repositories/attachment-repository';
 import { BacklogAttachmentRepository } from '../../db/repositories/backlog-attachment-repository';
 import { WorktreeManager, prepareWorktreeForRemoval } from '../../git/worktree-manager';
-import { clearWorktreeLinks } from '../../git/worktree-links';
-import { deleteRemovedWorktreesNow } from '../../git/removed-worktrees';
+import { worktreeOwnerOf } from '../../git/remote-worktree';
+import { removeWithRetry } from '../../git/rm-with-retry';
 import { isGitRepo, isInsideWorktree, isKangenticWorktree, ensureGitRepo, hasCommits } from '../../git/git-checks';
 import { readFileTracking } from '../../agent/shared/git-exclude';
 import { removeLocalIgnores } from '../helpers/project-setup';
@@ -63,7 +63,7 @@ import { gitFetchScheduler } from '../../git/git-fetch-scheduler';
 import { retrievalService } from '../../retrieval/retrieval-service';
 import { retrievalClient } from '../../retrieval/retrieval-client';
 import { repairToolBreakdownDurations } from '../helpers/tool-breakdown-repair';
-import type { Project, ProjectCreateInput, ProjectGroup, Task, ProjectSearchEntriesInput, ProjectRelocateOptions, ProjectPathProbe, ProjectEnsureGitResult, ProjectOpenByPathOverrides } from '../../../shared/types';
+import type { Project, ProjectCreateInput, ProjectGroup, Task, ProjectSearchEntriesInput, ProjectRelocateOptions, ProjectPathProbe, ProjectEnsureGitResult, ProjectOpenByPathOverrides, ProjectDeleteResult } from '../../../shared/types';
 import type { IpcContext } from '../ipc-context';
 import { RefusalError } from '../../../shared/error-reporting/refusal';
 import { reportRecoveryPassFailure } from '../helpers/recovery-report';
@@ -71,6 +71,13 @@ import { announceTaskBoardChange } from '../helpers/task-write-announce';
 import { sendToRenderer } from '../send-to-renderer';
 import { refreshIssueLinkTitles } from '../../issue-links/issue-link-refresh';
 import { handlerStepReporter } from '../helpers/handler-step-report';
+import { wasSentToErrorReporting } from '../../analytics/handled-report';
+import {
+  removeProjectFolder,
+  settleProjectDeletion,
+  trackProjectDeletion,
+  type RemoveProjectFolder,
+} from '../helpers/project-folder-removal';
 import {
   createProjectFromInput,
   findProjectAtPath,
@@ -101,20 +108,29 @@ async function closeUnlistedTaskWindows(context: IpcContext, projectId: string):
   closeProjectTaskWindows(projectId);
 }
 
+/** How long a delete retries an emptied `.claude/` folder another program holds. */
+const CLAUDE_FOLDER_REMOVAL_BUDGET_MS = 2_000;
+
 /**
  * Detach Kangentic from a project: kill PTY sessions, cleanly remove git
  * worktrees (branches with user code are preserved), strip our injected
- * activity hooks from `.claude/settings.local.json`, remove `.kangentic/`,
- * and delete the per-project database file from app data.
+ * activity hooks from `.claude/settings.local.json`, and delete the per-project
+ * database file from app data. Resolves with the last step, removing
+ * `.kangentic/`, for the caller to run once the project's row is gone: a
+ * folder another program holds is retried for 30 seconds.
  *
  * Does NOT touch the `.claude/` directory, git branches, or any user data.
  */
-export async function cleanupProject(context: IpcContext, projectId: string, projectPath: string): Promise<void> {
-  // Detach board config manager. The MCP HTTP server is global to main
-  // and shared across projects -- it has no per-project state to tear
-  // down. Once the project row is removed below, the server's per-request
-  // factory stops resolving CommandContexts for this project.
-  context.boardConfigManager.detach();
+export async function cleanupProject(context: IpcContext, projectId: string, projectPath: string): Promise<RemoveProjectFolder> {
+  // One board config manager serves the app, attached to the open project. Let go
+  // of it only when that is the project being deleted. Otherwise the open board
+  // stops saving to its kangentic.json (#1361). Before the first await, so its
+  // watchers and debounced write-back are gone before its files and database are.
+  if (context.currentProjectId === projectId) context.boardConfigManager.detach();
+
+  // The MCP HTTP server is shared by every project and holds nothing for this one.
+  // Once the project's row is gone, its per-request factory stops resolving
+  // CommandContexts for it.
 
   // Stop this project's background PR-refresh and remote-fetch timers (no-op if
   // it is not the active one). Before the path-exists guard so both cleanup
@@ -169,7 +185,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
     context.recoveredProjects.delete(projectId);
     context.snapshottedProjects.delete(projectId);
     forgetCommandTerminalRestore(context, projectId);
-    return;
+    return async () => null;
   }
 
   // 1. Kill all active PTY sessions belonging to this project's tasks
@@ -220,6 +236,10 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   // `session_id` names yet: cancelled and waited for, as every terminal
   // transition does before its reap, so no PTY starts in a worktree about to go.
   await Promise.all(allTasks.map((task) => context.sessionManager.removeByTaskId(task.id)));
+  // Its tasks' Design agents work in their worktrees, which go below. Ended
+  // before the windows close, or one still in its turn could open its hidden
+  // page again.
+  await endDesignAgentsOfProject(context, projectId);
   // Every task's pop-out windows and offscreen lane, now that no session is
   // left to hand a lane to. A closed Changes window makes the renderer save its
   // task's view on a debounce that lands after step 5 removed the database;
@@ -230,8 +250,6 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   if (!tasksRead) await closeUnlistedTaskWindows(context, projectId);
   // Its workflows' own agents run in the project root, which goes below.
   await endWorkflowAgentsOfProject(context, projectId);
-  // Its tasks' Design agents work in their worktrees, which go below.
-  await endDesignAgentsOfProject(context, projectId);
 
   // Kill whatever every task of the project left running, archived ones too,
   // once their sessions have exited and before the worktrees go: a live
@@ -249,6 +267,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
           await prepareWorktreeForRemoval(task.worktree_path, 'thorough');
           await worktreeManager.withLock(
             () => worktreeManager.removeWorktree(task.worktree_path!, {
+              owner: worktreeOwnerOf(task),
               caller: 'project_delete',
               reapLeftRunning: reapVerdict.tasksLeftRunningInWorktree.has(task.id),
             }),
@@ -263,8 +282,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
       }
     }
     // The spare worktree, and a build still making one: moved aside for the
-    // link-safe deleter in step 7. The rmSync there follows links, and a
-    // spare's pnpm junctions would take it out of the project.
+    // link-safe deleter that removes `.kangentic/`.
     await discardProjectSpares(context, projectPath, null);
   }
 
@@ -273,9 +291,8 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   //    but existing worktrees from before the change may still have our hooks)
   const directories = [projectPath];
   const worktreesDir = path.join(projectPath, '.kangentic', 'worktrees');
-  // False when the worktree folders could not be listed. Step 7 clears each one's links
-  // before it deletes `.kangentic/` recursively, and that delete follows a link it was
-  // never told about, so an unlisted folder means the recursive delete does not run.
+  // False when the worktree folders could not be listed, so the folder removal cannot clear
+  // their links first. It still runs, enters no link, and reports `links_cleared: no` if it fails.
   let worktreeFoldersListed = true;
   if (fs.existsSync(worktreesDir)) {
     try {
@@ -287,7 +304,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         worktreeFoldersListed = false;
         handlerStepReporter.report(error, { tags: { area: 'projects', step: 'delete_links_unreadable' } });
-        console.error(`[PROJECT_DELETE] Could not list ${worktreesDir}, so .kangentic stays on disk:`, error);
+        console.error(`[PROJECT_DELETE] Could not list ${worktreesDir}, so a link in it may not be cleared first:`, error);
       }
     }
   }
@@ -304,7 +321,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
     const entries = fs.readdirSync(claudeDir);
     const isOnlyOurs = entries.every((e) => e === 'settings.local.json');
     if (entries.length === 0 || isOnlyOurs) {
-      fs.rmSync(claudeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      await removeWithRetry(claudeDir, { budgetMs: CLAUDE_FOLDER_REMOVAL_BUDGET_MS });
     }
   } catch {
     // report-ok: ENOENT when the project has no .claude folder. One that cannot be read or
@@ -317,7 +334,8 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   await context.sessionManager.closeProjectInPtyHost(projectId);
   closeProjectDb(projectId);
 
-  // Steps 6-7 modify the repository's local exclude file, the board files and .kangentic/.
+  // Step 6 and the folder removal change the repository's local exclude file, the board files
+  // and .kangentic/.
   // Skip for worktrees: a worktree shares its repository's exclude file with the main
   // checkout, and its board files are the branch's.
   const isWorktree = isInsideWorktree(projectPath);
@@ -349,37 +367,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
     }
   }
 
-  // 7. Remove .kangentic/ directory (ours entirely)
-  if (!isWorktree) {
-    // Worktrees a Done move set aside go first, through the deleter that
-    // never enters a link, and without waiting for init scripts. The rmSync
-    // below would block main for the length of a whole node_modules.
-    const removedCopyHoldsLink = await deleteRemovedWorktreesNow(projectPath);
-    // Step 2 reached the worktrees a task on the board named. An archived
-    // task's or an unrecorded one still holds its links, and this rmSync
-    // follows a junction into the main checkout (measured on Electron 45).
-    // A set-aside copy left on disk with a link in it is followed the same way.
-    let linksCleared = worktreeFoldersListed;
-    if (removedCopyHoldsLink) linksCleared = false;
-    for (const worktreePath of directories.slice(1)) {
-      if (!(await clearWorktreeLinks(worktreePath))) linksCleared = false;
-    }
-    const kangenticDir = path.join(projectPath, '.kangentic');
-    if (!linksCleared) {
-      console.error(`[PROJECT_DELETE] Left ${kangenticDir}: a linked folder would not come out`);
-    } else if (fs.existsSync(kangenticDir)) {
-      try {
-        fs.rmSync(kangenticDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-      } catch (err) {
-        // The project is gone from the list while its `.kangentic` folder, worktrees
-        // included, stays on disk with nothing left to sweep it.
-        handlerStepReporter.report(err, { tags: { area: 'projects', step: 'delete_kangentic_folder' } });
-        console.error(`[PROJECT_DELETE] Failed to remove ${kangenticDir}:`, err);
-      }
-    }
-  }
-
-  // 8. Delete the per-project database file from app data
+  // 7. Delete the per-project database file from app data
   const dbPath = PATHS.projectDb(projectId);
   try { fs.unlinkSync(dbPath); } catch {
     // report-ok: ENOENT when the project never made its database. A file another process
@@ -388,7 +376,7 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   try { fs.unlinkSync(dbPath + '-wal'); } catch { /* report-ok: ENOENT after a clean close. */ }
   try { fs.unlinkSync(dbPath + '-shm'); } catch { /* report-ok: ENOENT after a clean close. */ }
 
-  // 9. Clear git queue and current project state
+  // 8. Clear git queue and current project state
   WorktreeManager.clearQueue(projectPath);
   if (context.currentProjectId === projectId) {
     context.currentProjectId = null;
@@ -400,6 +388,15 @@ export async function cleanupProject(context: IpcContext, projectId: string, pro
   forgetCommandTerminalRestore(context, projectId);
 
   console.log(`[PROJECT_DELETE] Cleaned up project at ${projectPath}`);
+
+  // 9. Remove .kangentic/ (ours entirely), left to the caller.
+  if (isWorktree) return async () => null;
+  return (signal) => removeProjectFolder({
+    projectPath,
+    worktreePaths: directories.slice(1),
+    worktreePathsListed: worktreeFoldersListed,
+    reapLeftRunning: reapVerdict.tasksLeftRunningInWorktree.size > 0,
+  }, signal);
 }
 
 /**
@@ -882,6 +879,9 @@ export async function openProjectByPath(context: IpcContext, projectPath: string
   // Normalize the path for comparison
   const normalized = path.resolve(projectPath);
 
+  // A delete of the project here may still be running. Its row would be found below.
+  await settleProjectDeletion(normalized);
+
   // Check if a project with this path already exists
   let project = findProjectAtPath(context.projectRepo.list(), normalized);
 
@@ -904,10 +904,10 @@ export async function openProjectByPath(context: IpcContext, projectPath: string
   // the set (new IpcContext); PROJECT_DELETE clears the project's entry.
   const isWarmReopen = context.recoveredProjects.has(project.id);
 
-  // Open the project
+  // Open the project. The write goes first because it can throw, as in PROJECT_OPEN.
+  context.projectRepo.updateLastOpened(project.id);
   context.currentProjectId = project.id;
   context.currentProjectPath = project.path;
-  context.projectRepo.updateLastOpened(project.id);
   // Fire-and-forget: nothing downstream reads its effect, it never rejects,
   // and its file I/O must not block the open critical path.
   void ensureLocalIgnores(project.path);
@@ -1347,20 +1347,30 @@ export function registerProjectHandlers(context: IpcContext): void {
     return createProjectFromInput(context, requested);
   });
 
-  ipcMain.handle(IPC.PROJECT_DELETE, async (_, id) => {
+  ipcMain.handle(IPC.PROJECT_DELETE, async (_, id): Promise<ProjectDeleteResult> => {
     const project = context.projectRepo.getById(id);
-    if (project) {
-      await cleanupProject(context, id, project.path);
+    if (!project) {
+      context.projectRepo.delete(id);
+      return { folderLeft: null };
     }
-    context.projectRepo.delete(id);
-    // A remote project's local folder is Kangentic's own shell folder, never the user's: it goes too.
-    // Nothing on the host is touched.
-    if (project?.remote) {
-      await context.remoteHosting?.admin?.removeShellFolder(project.path).catch((error: unknown) => {
+    return trackProjectDeletion(project.path, async (signal) => {
+      const removeFolder = await cleanupProject(context, id, project.path);
+      // The row goes before the folder, whose removal can wait 30 seconds for another program:
+      // a list read or a quit meanwhile must not bring back a project with no database.
+      context.projectRepo.delete(id);
+      const folderLeft = await removeFolder(signal);
+      const admin = context.remoteHosting?.admin;
+      // A remote project's local folder is Kangentic's own shell folder, never the user's: it goes too.
+      // Nothing on the host is touched. A `.kangentic` that stayed is inside it, so it is not tried again.
+      if (folderLeft || !project.remote || !admin) return { folderLeft };
+      try {
+        return { folderLeft: await admin.removeShellFolder(project.path) };
+      } catch (error) {
         // The deleted remote project's shell folder stays on this computer.
         handlerStepReporter.report(error, { tags: { area: 'projects', step: 'shell_folder_remove' } });
-      });
-    }
+        return { folderLeft: { path: project.path, reported: wasSentToErrorReporting(error) } };
+      }
+    });
   });
 
   ipcMain.handle(IPC.PROJECT_OPEN, async (_, id) => {
@@ -1385,9 +1395,11 @@ export function registerProjectHandlers(context: IpcContext): void {
     // the set (new IpcContext); PROJECT_DELETE clears the project's entry.
     const isWarmReopen = context.recoveredProjects.has(id);
 
+    // This write can throw, so it comes before the current project changes. A failed
+    // open then leaves the current project and the attached board files on the same project.
+    context.projectRepo.updateLastOpened(id);
     context.currentProjectId = id;
     context.currentProjectPath = project.path;
-    context.projectRepo.updateLastOpened(id);
     // Fire-and-forget: nothing downstream reads its effect, it never rejects,
     // and its file I/O must not block the switch critical path.
     void ensureLocalIgnores(project.path);
@@ -1523,7 +1535,9 @@ export function registerProjectHandlers(context: IpcContext): void {
     const { branch } = isGit ? await readWorktreeHeadUnqueued(normalized) : { branch: null };
     // Same gate as the branch read: only a repo can have commits, and the
     // check shells out, so a non-repo folder never pays for it.
-    const commits = isGit ? await hasCommits(normalized) : false;
+    // report-ok: hasCommits throws only when the Xcode license keeps git from running, the user's
+    // setup. The folder still opens, and the first task start says why git cannot run.
+    const commits = isGit ? await hasCommits(normalized).catch(() => false) : false;
     return {
       exists,
       isDirectory,

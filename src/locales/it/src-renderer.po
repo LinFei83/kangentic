@@ -264,6 +264,11 @@ msgstr "Sessione di {count} min"
 msgid "{days}d"
 msgstr "{days} g"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "{entryName} in questa cartella non può essere eliminato."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {Impossibile arrestare # processo da {taskCoun
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {Impossibile arrestare # processo da {taskCount, plural, one {# attività} many {# attività} other {# attività}}.} many {Impossibile arrestare # processi da {taskCount, plural, one {# attività} many {# attività} other {# attività}}.} other {Impossibile arrestare # processi da {taskCount, plural, one {# attività} many {# attività} other {# attività}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} è ancora sul disco."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Attenzione"
 msgid "Change not saved to disk"
 msgstr "Modifica non salvata su disco"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Controlla il terminale per verificare se il messaggio iniziale è arrivato."
@@ -821,7 +831,7 @@ msgstr "Impossibile modificare il punto di attesa dell'attività"
 msgid "Couldn't check account"
 msgstr "Impossibile verificare l'account"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Impossibile eseguire il checkout del ramo"
 
@@ -834,6 +844,11 @@ msgstr "Impossibile completare l'attività"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "Impossibile creare il flusso di lavoro"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Impossibile eliminare la cartella del progetto"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Impossibile eliminare le attività"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "Impossibile eliminare il flusso di lavoro"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Impossibile eliminare la cartella del worktree"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "Impossibile riprendere l'agente del flusso di lavoro"
 msgid "Couldn't run again"
 msgstr "Impossibile eseguire di nuovo"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "Impossibile eseguire il prompt"
@@ -1819,7 +1839,7 @@ msgstr "Progetto non disponibile"
 msgid "Projects"
 msgstr "Progetti"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "Consegna del prompt incerta"
@@ -2098,6 +2118,11 @@ msgstr "Preparazione in corso: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Ancora in esecuzione: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Arresta prima un terminale."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Questo host è in uso da parte di un'altra installazione di Kangentic ({
 msgid "This project is no longer in Kangentic."
 msgstr "Questo progetto non è più presente in Kangentic."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

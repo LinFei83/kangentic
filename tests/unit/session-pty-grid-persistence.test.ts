@@ -9,11 +9,16 @@
  *
  * The repository runs over a capturing mock DB, as in
  * session-repository-applied-settings.test.ts, so the tests pin the statements
- * issued rather than a database's contents.
+ * issued rather than a database's contents. One busy-retry case runs on a real
+ * database file, since the connection's busy wait is the driver's own.
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
+import { openTestDatabase } from './helpers/test-database';
 
 const hoisted = vi.hoisted(() => ({
   openDb: null as unknown,
@@ -28,10 +33,14 @@ vi.mock('../../src/main/shutdown-state', () => ({
   isShuttingDown: () => hoisted.shuttingDown,
 }));
 
+const reportHandledError = vi.hoisted(() => vi.fn());
+vi.mock('../../src/main/analytics/error-reporting', () => ({ reportHandledError }));
+
 import { getOpenProjectDb } from '../../src/main/db/database';
 import { SessionRepository } from '../../src/main/db/repositories/session-repository';
 import { recordedPtyGrid } from '../../src/main/db/recorded-pty-grid';
-import { persistPtyGrid } from '../../src/main/ipc/handlers/session-grid-persistence';
+import { PTY_GRID_BUSY_RETRY_MS, PTY_GRID_RETRY_BUSY_TIMEOUT_MS, persistPtyGrid } from '../../src/main/ipc/handlers/session-grid-persistence';
+import { handlerStepReporter } from '../../src/main/ipc/helpers/handler-step-report';
 import { resolveSpawnIntent } from '../../src/main/transition-engine/spawn-intent';
 import type { IpcContext } from '../../src/main/ipc/ipc-context';
 import type { SessionRecord } from '../../src/shared/types';
@@ -393,6 +402,194 @@ describe('persistPtyGrid (the pty-resize listener)', () => {
       expect(() => vi.runAllTimers()).not.toThrow();
 
       expect(failingPrepare).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // Sentry DESKTOP-5V: a resize that met a locked database was reported as an error nobody saw.
+  describe('when the database is busy', () => {
+    /** The connection's busy wait, and what it was at each statement. */
+    let busyTimeoutMs: number;
+    let busyTimeoutAtStatement: number[];
+
+    /** A database whose first `failures` statements find it locked. */
+    function busyDatabase(failures: number, code = 'SQLITE_BUSY'): typeof capture.db {
+      let remaining = failures;
+      const { prepare } = capture.db;
+      return {
+        pragma: (source: string) => {
+          const assigned = /^busy_timeout = (\d+)$/.exec(source);
+          if (assigned) busyTimeoutMs = Number(assigned[1]);
+          return busyTimeoutMs;
+        },
+        prepare: (sql: string) => {
+          busyTimeoutAtStatement.push(busyTimeoutMs);
+          if (remaining > 0) {
+            remaining -= 1;
+            throw Object.assign(new Error('database is locked'), { name: 'SqliteError', code });
+          }
+          return prepare(sql);
+        },
+      } as unknown as typeof capture.db;
+    }
+
+    /** The level each sent report went out at. */
+    const reportedLevels = (): unknown[] => reportHandledError.mock.calls.map((call) => call[4]);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      reportHandledError.mockReset();
+      handlerStepReporter.reset();
+      busyTimeoutMs = 5000;
+      busyTimeoutAtStatement = [];
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('writes the size on one later retry and reports nothing', () => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+      // Never at once: the write runs on main, which has just waited out the busy timeout.
+      expect(capture.runParams).toEqual([]);
+
+      vi.advanceTimersByTime(PTY_GRID_BUSY_RETRY_MS);
+
+      expect(capture.runParams).toEqual([[190, 50, 'session-1']]);
+      expect(reportHandledError).not.toHaveBeenCalled();
+    });
+
+    // The retry runs on main, so it must not wait the full timeout again, and the
+    // connection every other write shares must get its own wait back.
+    it.each([
+      { failures: 1, outcome: 'writes' },
+      { failures: 2, outcome: 'is busy again' },
+    ])('waits briefly for the lock on a retry that $outcome, then restores the wait', ({ failures }) => {
+      hoisted.openDb = busyDatabase(failures);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+
+      vi.runAllTimers();
+
+      expect(busyTimeoutAtStatement).toEqual([5000, PTY_GRID_RETRY_BUSY_TIMEOUT_MS]);
+      expect(busyTimeoutMs).toBe(5000);
+    });
+
+    // The fake above answers `pragma` with a number however it is asked. The real driver
+    // answers rows unless asked for the simple value, and a wait restored from rows does not
+    // take, so the connection every write of main's shares would keep the retry's short wait.
+    it('gets past a real lock on the retry and hands the real connection its own wait back', () => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'kangentic-pty-grid-'));
+      const database = openTestDatabase(path.join(folder, 'project.db'));
+      const otherWriter = openTestDatabase(path.join(folder, 'project.db'));
+      try {
+        database.pragma('journal_mode = WAL');
+        database.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, last_pty_cols INTEGER, last_pty_rows INTEGER)');
+        database.prepare('INSERT INTO sessions (id) VALUES (?)').run('session-1');
+        // Short so the first attempt gives up fast, and unlike the retry's own wait.
+        database.pragma('busy_timeout = 40');
+        hoisted.openDb = database;
+        const recordedRow = () => database.prepare('SELECT last_pty_cols, last_pty_rows FROM sessions').get();
+
+        otherWriter.exec('BEGIN IMMEDIATE');
+        persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+        expect(recordedRow()).toEqual({ last_pty_cols: null, last_pty_rows: null });
+        otherWriter.exec('ROLLBACK');
+
+        vi.advanceTimersByTime(PTY_GRID_BUSY_RETRY_MS);
+
+        expect(recordedRow()).toEqual({ last_pty_cols: 190, last_pty_rows: 50 });
+        expect(database.pragma('busy_timeout', { simple: true })).toBe(40);
+        expect(reportHandledError).not.toHaveBeenCalled();
+      } finally {
+        otherWriter.close();
+        database.close();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    });
+
+    it('retries a spawn\'s deferred write too', () => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 120, rows: 30 }, 'spawn');
+
+      vi.runAllTimers();
+
+      expect(capture.runParams).toEqual([[120, 30, 'session-1']]);
+      expect(reportHandledError).not.toHaveBeenCalled();
+    });
+
+    it('reports one warning, in an issue of its own, when the retry is busy too, and stops there', () => {
+      hoisted.openDb = busyDatabase(2);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+
+      vi.runAllTimers();
+
+      expect(reportedLevels()).toEqual(['warning']);
+      const [, tags, , fingerprint] = reportHandledError.mock.calls[0];
+      expect(tags).toMatchObject({ area: 'session_metrics', step: 'pty_grid_write', errno: 'SQLITE_BUSY' });
+      expect(fingerprint).toEqual(['handled-env', 'SqliteError', 'SQLITE_BUSY', 'warning']);
+      expect(capture.runParams).toEqual([]);
+    });
+
+    it.each(['desktop', 'park'] as const)('drops the retry when a newer %s size arrives', (origin) => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 210, rows: 48 }, origin);
+
+      vi.runAllTimers();
+
+      expect(capture.runParams).toEqual([[210, 48, 'session-1']]);
+    });
+
+    it('drops the retry of a spawn\'s deferred write when a newer size arrives', () => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 120, rows: 30 }, 'spawn');
+      // Runs the deferred write alone, which finds the database busy and arms the retry.
+      vi.advanceTimersToNextTimer();
+      expect(busyTimeoutAtStatement).toHaveLength(1);
+
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+      vi.runAllTimers();
+
+      expect(capture.runParams).toEqual([[190, 50, 'session-1']]);
+    });
+
+    it('keeps the retry when a phone\'s size arrives, which is never recorded', () => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 80, rows: 40 }, 'mobile');
+
+      vi.runAllTimers();
+
+      expect(capture.runParams).toEqual([[190, 50, 'session-1']]);
+    });
+
+    it('writes nothing on a retry that comes due during shutdown', () => {
+      hoisted.openDb = busyDatabase(1);
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+      hoisted.shuttingDown = true;
+
+      vi.runAllTimers();
+
+      expect(capture.runParams).toEqual([]);
+    });
+
+    it('sends any other failure of the machine as a warning at once, with no retry', () => {
+      hoisted.openDb = busyDatabase(1, 'SQLITE_IOERR');
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+
+      expect(reportedLevels()).toEqual(['warning']);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      { label: 'a TypeError', failure: new TypeError('grid is undefined') },
+      { label: 'a wrong statement', failure: Object.assign(new Error('no such column'), { name: 'SqliteError', code: 'SQLITE_ERROR' }) },
+    ])('sends a code defect as an error at once, with no retry: $label', ({ failure }) => {
+      hoisted.openDb = { prepare: () => { throw failure; } };
+      persistPtyGrid(contextFor('project-1'), 'session-1', { cols: 190, rows: 50 }, 'desktop');
+
+      expect(reportedLevels()).toEqual(['error']);
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });

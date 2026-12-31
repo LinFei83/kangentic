@@ -18,8 +18,14 @@ sources:
   - resource: src/main/ipc/helpers/task-git.ts
   - resource: src/main/transition-engine/session-startup/missing-worktree.ts
   - resource: src/main/transition-engine/resource-cleanup.ts
+  - resource: src/main/transition-engine/orphan-worktree-facts.ts
+  - resource: src/main/git/worktree-task-mark.ts
+  - resource: src/main/shared/git-file-pointer.ts
   - resource: src/main/ipc/helpers/session-folders.ts
   - resource: src/main/git/removed-worktrees.ts
+  - resource: src/main/git/removal-block.ts
+  - resource: src/main/git/remove-folder-within-budget.ts
+  - resource: src/main/ipc/helpers/project-folder-removal.ts
   - resource: src/main/project-ownership/project-ownership.ts
   - resource: src/main/project-ownership/set-aside.ts
   - resource: src/main/mobile-bridge/uploads/upload-sweep.ts
@@ -69,7 +75,8 @@ agent is not mid-turn.
 ## Worktree Directory Naming
 
 Worktree directory: `<project>/.kangentic/worktrees/{display_id}/` - always flat, and named for the
-task's `display_id` (the `#N` shown on its card), independent of the branch.
+task's `display_id` (the `#N` shown on its card), independent of the branch. A first creation that
+finds another installation's worktree at that number takes `{display_id}-{taskId8}` (below).
 
 The directory used to be `{slug}-{taskId8}`. Kangentic's own contribution to the path was therefore
 about 49 characters (`\.kangentic\worktrees\` plus a folder name of up to 28), with the
@@ -92,7 +99,8 @@ bonus rather than a fix.
 
 - Non-null: used verbatim. This covers every worktree created before the numeric scheme, which
   keeps its legacy `{slug}-{taskId8}` name. Nothing on disk is ever renamed or relocated.
-- Null: the folder is `String(display_id)`, and the caller persists it via
+- Null: the folder is `String(display_id)`, or `{display_id}-{taskId8}` when another installation's
+  worktree holds the number, and the caller persists it via
   `TaskRepository.recordWorktree`, which writes path, branch, folder, and the base the worktree
   was observed to be cut from, in one transaction. That last one is omitted rather than nulled
   when the caller cannot observe it, so a reattach to an existing branch cannot erase a base an
@@ -115,6 +123,18 @@ a project root can itself contain `.kangentic/worktrees/`, and a bare marker sea
 task that never had a worktree the enclosing worktree's name - permanently, since the column is
 write-once. The migration deliberately does not attempt this, because it receives only the database
 handle and has no project path to anchor against.
+
+Two installations can share a folder and number their tasks alike, so `{display_id}` can hold the
+other one's worktree. The host script marks each worktree with its task's id (`kangentic-task`, in its
+git admin folder). A first creation on this computer that finds a mark naming another task, or one it
+cannot read, takes `{display_id}-{taskId8}` (`avoidFolderOfAnotherTask`,
+`src/main/git/worktree-task-mark.ts`). A task already pinned to such a folder refuses the start.
+
+A project on an SSH host differs in two ways. The host picks `{display_id}` or `{display_id}-{taskId8}` and the caller records the one it
+answers with. And a To Do reset clears the name (`TaskRepository.clearWorktreeFolder`, only while
+`worktree_path` is null), so a task whose folder turned out to be another task's can start again in a
+new one. The reset deleted the task's sessions, so no conversation is filed under the old path. See
+[Worktrees on a host](../../platforms/ssh-remote.md#worktrees-on-a-host).
 
 One more shape: a task that adopted a [spare worktree](worktree-creation.md#the-spare-worktree)
 keeps the spare's folder, `spare_<8 hex>`, for good. It is written like any other, through
@@ -224,7 +244,7 @@ persisted: the task keeps its worktree.
 | `disabled` | `worktreesEnabled` is `false` for the project, or the task's `use_worktree` is `0` | One rule decides it, `taskUsesWorktree` in `src/shared/git/worktree-choice.ts`, which the New Task dialog and the branch hint read too. The [`git.worktreesEnabled`](../../settings/app-config.md#git) row says how the feature switch and the task's own choice combine. A NULL `use_worktree` means Worktree. Checked after the `reused` short-circuit, so a task with a live worktree keeps it, and before the structural reasons below. |
 | `not-a-repo` | The project is not a git repository | Nothing to branch from. |
 | `nested-worktree` | The project path itself is inside a worktree (`isInsideWorktree(this.projectPath)`) | Prevents nesting a worktree inside a worktree - a worktree checkout is never itself a valid parent for another `git worktree add`. |
-| `no-commits` | The repository has **no commits** (`hasCommits` in `src/main/git/git-checks.ts`) | A freshly `git init`-ed repo has an unborn HEAD: the branch exists in name only, so `git worktree add` fails with `fatal: invalid reference: <branch>`. This is the state Kangentic produces itself when it initialises a repo for a folder that had none (see `ensureGitRepo`), and the user's next action is usually a task move. Worktrees start working on their own once there is a first commit. |
+| `no-commits` | The repository has **no commits** (`hasCommits` in `src/main/git/git-checks.ts`) | A freshly `git init`-ed repo has an unborn HEAD: the branch exists in name only, so `git worktree add` fails with `fatal: invalid reference: <branch>`. This is the state Kangentic produces itself when it initialises a repo for a folder that had none (see `ensureGitRepo`), and the user's next action is usually a task move. Worktrees start working on their own once there is a first commit. A git that ran nothing because the Xcode license is not accepted is not this: `hasCommits` throws, and the start fails with git's text. |
 | `remote-agent` | The resolved agent's execution mode is `remote` (checked in `ensureTaskWorktree`, before `ensureWorktree` runs) | The agent runs against a server-side directory instead, so a local worktree would be unused. Resolution mirrors `resolveTargetAgent` exactly (task override, column profile, column override, project default, global fallback) - if the two disagree, a local agent spawns into the main checkout. The agent is NOT in the project folder in this case. |
 | `worktree-missing` | `task.worktree_path` is no longer on disk and the start makes no worktree for it. Startup recovery finds it (`session-startup/auto-spawn.ts`, `resume-suspended.ts`), and so does any start whose `ensureTaskWorktree` makes no worktree for a skip reason other than `reused` (worktrees off, not a repository, no commits, a nested worktree, a remote agent) while the project folder is still there, all through `demoteMissingWorktree` in `session-startup/missing-worktree.ts`. Before the runtime case, a Resume kept the stale path and the spawn refused it every time (Sentry DESKTOP-2P). The runtime case never applies to a project on an SSH host, where only the host proves a worktree absent | The checkout facts are dropped (`worktree_path`, `branch_name`, `resolved_base_branch`) and the agent falls back to the project path; the reason records that the fallback happened. The PR anchors that describe the WORK survive: `pushed_branch` is kept, and the surviving local branch ref's tip is captured into `head_sha` first (`readLocalBranchSha`), so the task can still link its PR. |
 
@@ -286,8 +306,11 @@ items. See [Task tools](../../integrations/mcp-server/task-tools.md#kangentic_cr
 
 ## When worktree creation fails with a written error
 
-Two distinct failure modes raise an actionable `Error` rather than falling back silently:
+Three distinct failure modes raise an actionable `Error` rather than falling back silently:
 
+- **The folder at the computed path is marked as another task's**, or its mark cannot be read. Nothing
+  in it is cleared (`WorktreeNotOursError`, `worktree-manager.ts`). A first creation never meets this,
+  since it takes another folder (see [Worktree Directory Naming](#worktree-directory-naming)).
 - **A stale directory** at the computed worktree path could not be removed and is not an empty,
   reusable husk (see [Creation Flow](worktree-creation.md#creation-flow) step 4) - `staleWorktreeError` in `worktree-manager.ts`.
 - **The base branch does not resolve**, even after the fallback chain and a fetch retry described
@@ -297,7 +320,7 @@ Two distinct failure modes raise an actionable `Error` rather than falling back 
   branches are capped at 10 (`MAX_LISTED_BRANCHES`) so a repo with hundreds of branches doesn't
   produce an unreadable toast.
 
-Both name what failed and what to do about it, rather than surfacing git's raw error text. Where
+Each names what failed, rather than surfacing git's raw error text. Where
 that error goes depends on the entry point:
 
 - **Task move** (`handleTaskMove` in `src/main/ipc/handlers/task-move.ts`) and **`SESSION_RESUME`**
@@ -588,9 +611,44 @@ of 8. Before each batch it waits while any Post-Worktree Script runs, in any pro
 the delete began before the install. It never enters a link: pnpm's junctions name absolute
 targets under the worktree's old path, which a restored worktree re-creates. On Windows, where
 `lstat` can report a junction as a directory, an entry counts as a real directory only when
-`readlink` answers EINVAL (not a link); any other error leaves that copy for the next open. On macOS and Linux it makes a
-read-only parent writable before it removes an entry. Measured on Windows over 6,239 entries, it
+`readlink` answers EINVAL (not a link); on any other error it is not entered and not deleted. On macOS and Linux it makes a
+read-only parent writable before it removes an entry, except for the folder the delete was asked
+for: that folder's parent is outside the tree (a project delete's is the user's own project
+folder), so its mode is never changed. Measured on Windows over 6,239 entries, it
 takes about 1.5 times as long as `fs.promises.rm`, and nothing waits on it.
+
+An entry that will not go keeps only itself and its parents. The walk notes it, removes everything
+else, and then fails with that entry's own error, whose `path` names it. When several stay, it names
+the first one access is refused to, else the first, because a program lets go of a held file and a
+refusal is what the user has to be told about. Once three entries have used up their retries, the
+rest get one try each, so a folder of held files does not cost 700 ms a file. A batch runs together,
+so the one that reaches the three can pass it by up to seven.
+
+#### A folder Windows denies access to
+
+One such folder used to end the walk at its first batch, so everything after it stayed, and a
+project delete then left all of `.kangentic/` behind (Sentry DESKTOP-86, DESKTOP-96). Kangentic
+never changes the rights or the owner of a folder to force a delete.
+
+Measured on Windows 11 with Electron 45.8.2, what each call answers:
+
+| Entry | `lstat` | `readlink` | `readdir` | `unlink` | `rmdir` |
+|---|---|---|---|---|---|
+| A folder with no rights | ok | `EPERM` | `EPERM` | `EPERM` | `EPERM` |
+| A file that may be read, not deleted | ok | `EINVAL` | `ENOTDIR` | `EPERM` | `EPERM` |
+| Marked for deletion, still open in a program | ok | `EPERM` | `EPERM` | `EPERM` | `EPERM` |
+| The same, once the program let go | `ENOENT` | `ENOENT` | `ENOENT` | | |
+| A running `.exe` or a loaded `.node` | ok | `EINVAL` | `ENOTDIR` | `EPERM` | `ENOENT` |
+| A process's working directory | ok | `EINVAL` | ok | `EBUSY` | `EBUSY` |
+
+A folder that is about to go answers exactly like one that never will. So no removal gives up early
+on a denied folder, and a project delete keeps its 30 seconds of retries for one. The deleter waits
+the same 30 seconds before it says anything: when access to a copy set aside in this run is refused,
+it looks again after that, and if the same entry is still refused it reports it and the user gets one
+persistent toast naming the entry (`setRemovedWorktreeLeftListener`, the `worktree:folderLeft` push). With no
+window open, as on macOS after the last one closes, the push waits for the next window to load. A copy
+another program holds, and one set aside in an earlier run, are retried at each project open with a
+log line only. There is no backoff, since what is left of such a copy is a few folders.
 
 A rename fails when something still holds the directory (Windows refuses to rename a folder with a
 file open in it). Then the worktree is removed in place as before, with the scheduled retries
@@ -598,15 +656,25 @@ file open in it). Then the worktree is removed in place as before, with the sche
 next project open sweeps the folder. Project relocation stops it before the folder moves, and a
 project delete runs it to the end, without the gate, before it removes `.kangentic/`. A Done move
 that lands while the deleter is stopping starts no new one inside that folder; the next open
-deletes its copy. A copy that fails to delete is skipped for the rest of that run and retried at
-the next open.
+deletes its copy. A copy that fails to delete is skipped for the rest of that pass and retried at
+the next open, or at the second look above. Stopping the deleter cancels that second look.
 
 A link that will not come out refuses the removal. When a `node_modules` junction or symlink, or a
-linked folder the record names, cannot be removed, or the link record itself cannot be read,
+linked folder the record names, cannot be removed, when Windows refuses to say whether
+`node_modules` is a link (any `readlink` error but `EINVAL` or `EISDIR`; libuv answers `EISDIR` for a
+file system that does not support the query, so it reads as not a link here, and no such volume was
+measured), or the link record itself cannot be read,
 `clearWorktreeLinks` answers false and `tryGitRemoval` stops before `git worktree remove --force`
 and the recursive delete: the worktree stays where it is, with its links. The removal then fails
 like any other (`removed: false`), and its failure report carries `refused: true`. A worktree is
 never removed through a live link, since that delete would empty the project's own `node_modules`.
+
+A project delete does not stop there. Its last step removes `.kangentic/` with the deleter's walker,
+which takes a link out as a link and never enters an entry it cannot identify. So a link that may be
+left is logged, the rest goes, and whatever still stays is named in the toast.
+
+A removal in place counts as done once the folder is gone, even when the `git worktree prune` after
+it fails. The registration it leaves is cleared by the next creation on that path.
 
 ### On Project Open
 
@@ -621,19 +689,20 @@ The proof is a token in the per-project database (`schema_meta.folder_owner_toke
 With no valid marker (every project before this shipped, a copied folder, a moved data directory) a database claims the folder only if it holds a task and a row names an entry on disk, or the swept folders are empty. An empty database never claims.
 
 - **`healMovedAttachments()`** (first, before the ownership read, no proof) - Points each attachment row a relocation left at the old folder at the same file in this project's attachment folder, when that file is there and the stored one is gone (`healMovedFiles` on `task_attachments` and `backlog_attachments`). A throw is reported as the `attachment_heal` recovery pass and the rows keep their old paths.
-- **A task whose worktree folder is gone** keeps its card. Nothing deletes it: the branch is intact, and Resume recreates the folder at the same path (`createWorktree` prunes first, because git refuses a path still registered). See [Crash recovery](../sessions/crash-recovery.md) for what the startup passes do with it.
-- **The To Do pass** (`cleanBacklogTaskResources()`) - Clears a stale checkout, branch and session from every To Do task, each under its task lock, from the row as it is then. A task restored from Done keeps its worktree and branch, and only its session is cleared. It ends a live session the way a move does: kill, then wait for the exit and for the churn capture it fired (`waitForChurnRead`), then remove, and a creation that started during the wait is asked about again. The task's session ids are read before its records are deleted, and `removeSessionFolders()` clears their folders after the lock is released, in a `finally`, so a task cut short partway still leaves none behind. A reset task's worktree is removed only after the session has exited.
+- **A task whose worktree folder is gone** keeps its card. Nothing deletes it: the branch is intact, and Resume recreates the folder at the same path (`createWorktree` prunes first, or after the refusal when the row holds no path, because git refuses a path still registered). See [Crash recovery](../sessions/crash-recovery.md) for what the startup passes do with it.
+- **The To Do pass** (`cleanBacklogTaskResources()`) - Clears a stale checkout, branch and session from every To Do task, each under its task lock, from the row as it is then. A folder marked as another task's, or whose mark cannot be read, is not one of the checkouts it clears. A task restored from Done keeps its worktree and branch, and only its session is cleared. It ends a live session the way a move does: kill, then wait for the exit and for the churn capture it fired (`waitForChurnRead`), then remove, and a creation that started during the wait is asked about again. The task's session ids are read before its records are deleted, and `removeSessionFolders()` clears their folders after the lock is released, in a `finally`, so a task cut short partway still leaves none behind. A reset task's worktree is removed only after the session has exited.
 - **`retryFailedDoneCleanups()`** - Every Done task whose `worktree_path` is still set: a removal that failed, or a quit before the Done move reached it. It moves the worktree aside as a Done move does, and removes it in place only when that fails. It takes the startup sweep's verdict (`sweepTerminalTaskLeftovers` runs first in `cleanupStaleResourcesAsync`), so a removal that fails on a folder the sweep left a process in is counted, not reported. So is a removal that fails `EBUSY` on Windows on the folder itself or on the `rmdir` of a folder inside it, with no holder seen (see [Counted, not reported](../../telemetry/error-reporting.md)). The sweep runs once per launch, and a later open in the same launch gets its verdict again.
 - **The spare worktree's startup pass** (`sweepSpareWorktreesAtOpen`, beside `cleanupStaleResourcesAsync`) - Discards a `spare_` folder no task names whose build was cut off (no ready record) or whose settings are stale, and keeps a ready one. The orphan sweep never takes a `spare_` folder. See [The spare worktree](worktree-creation.md#the-spare-worktree).
 - **`scheduleRemovedWorktreeDeletion()`** - Starts the deleter on `.kangentic/removed-worktrees/`, so a copy a quit left behind is deleted on the next open. Starting it again while it runs only makes it list the folder once more.
-- **`pruneOrphanedDirectories()`** - Clears folders under `worktrees/`, `sessions/`, `tasks/` and `artifacts/` that no row or live session names and that are past a 10 minute grace. It counts first and clears nothing in a folder where 5 or more orphans are over half of it, reporting that refusal to Sentry with how old the newest orphan is and how many tasks the database holds, both as buckets. `worktrees/`, `tasks/` and `artifacts/` entries move to `.kangentic/set-aside/<kind>/`, because a worktree can hold uncommitted work, a task folder holds attachments with no other copy, and an artifacts folder holds the pages and canvases a task's agents saved. `sessions/` entries are deleted. A failed move keeps the folder.
+- **`pruneOrphanedDirectories()`** - Clears folders under `worktrees/`, `sessions/`, `tasks/` and `artifacts/` that no row or live session names and that are past a 10 minute grace. A worktree whose `kangentic-task` mark names a task this database does not hold, or cannot be read, stays where it is, because two installations can share a folder on a host. Only the host script writes the mark, so a worktree made on this computer has none. A creation or cleanup here never clears a folder with another task's mark either: a task with no worktree yet takes `<n>-<id8>` when that folder sits at `<n>`, and a task pinned to the folder refuses the start. A git checkout with a name Kangentic does not make stays too, because an agent or a person made it, usually with `git worktree add`, and it can hold uncommitted work (`keepsForeignWorktree`, #1396). The names Kangentic makes are `<n>`, `<n>-<id8>`, the older `<slug>-<id8>` (`isKangenticWorktreeFolder`) and `spare_<8 hex>`. A folder with another name stays when it has a `.git` of its own, another repository's included, or when git lists a worktree inside it. A listed path that is gone is looked for under this project's own worktrees folder, because a moved project's worktrees stay listed at the old path. For a project on an SSH host the folders here are stand-ins with no `.git`, so one with another name stays when the host lists it or cannot answer. Git runs at most once per sweep, for a folder with another name and no `.git`, or for a refused sweep's counts. A foreign checkout nobody wants stays until someone removes it, and one named exactly like Kangentic's own is still set aside. So is one nested in a plain folder (`fix/login`) when git cannot answer or no longer lists it. The older slug shape needs a letter in its id, so `spike-20261230` reads as a person's, and the 2% of older leftovers whose id is all digits stay on disk. A folder kept either way is left out of the count below. The sweep counts first and clears nothing in a folder where 5 or more orphans are over half of it, reporting that refusal to Sentry with how old the newest orphan is and how many tasks the database holds, both as buckets, and for `worktrees/` with [counts of what the rows and the folders say](../../telemetry/error-reporting.md). `worktrees/`, `tasks/` and `artifacts/` entries move to `.kangentic/set-aside/<kind>/`, because a worktree can hold uncommitted work, a task folder holds attachments with no other copy, and an artifacts folder holds the pages and canvases a task's agents saved. `sessions/` entries are deleted. A failed move keeps the folder.
 - **`purgeExpiredSetAside()`** - Deletes what has been set aside for 14 days, read from the time in the entry's name, because a rename keeps the old mtime. To restore one, move it back by hand before then.
 - **`sweepExpiredUploads()`** - Deletes what a phone uploaded into `.kangentic/uploads/` once it is past keeping: a day after it began when it was never pasted, a week after its paste (a `.pasted` marker) when it was. The running app's own timers cover the same cases, counting the unused day from the last piece rather than the start; this pass covers what a quit left. It keeps a name the upload store did not write and an upload the store still holds ([Scope](../../integrations/mobile-bridge/scope.md), protocol 0.32.0).
 
 ### On Project Close/Delete
 
 - **`stripKangenticHooks()`** -- Removes all Kangentic hooks from `.claude/settings.local.json`. Backs up the file before modification, restores on error. Removes empty settings files and `.claude/` directories if they only contained our hooks.
-- **`cleanupProject()`** -- Kills all PTYs, closes each task's pop-out windows and offscreen browser lane (`closeTaskWindows`, or `closeProjectTaskWindows` when the task list cannot be read), reaps their leftover processes (`reapTaskLeftovers`), detaches worktrees, strips hooks, deletes the worktrees a Done move set aside (`deleteRemovedWorktreesNow`, without the init-script gate; not for a project that is itself a worktree), removes `.kangentic/` directory and DB files, removes Kangentic's block from `.git/info/exclude` (never the tracked `.gitignore`), and removes `kangentic.json` only when git does not track it. `.kangentic/` stays on disk, and the log says so, when a link may still be live under it: a worktree's link would not come out, the worktree folders could not be listed, or a set-aside copy still holds a link (`deleteRemovedWorktreesNow` answers true). The recursive delete would follow that link into the main checkout.
+- **`cleanupProject()`** -- Kills all PTYs, closes each task's pop-out windows and offscreen browser lane (`closeTaskWindows`, or `closeProjectTaskWindows` when the task list cannot be read), reaps their leftover processes (`reapTaskLeftovers`), detaches worktrees, strips hooks, removes the DB files, removes Kangentic's block from `.git/info/exclude` (never the tracked `.gitignore`), and removes `kangentic.json` only when git does not track it. It returns the last step, removing `.kangentic/`, which the caller runs once the project's row is gone. A project that is itself a worktree has no such step.
+- **`removeProjectFolder()`** (`src/main/ipc/helpers/project-folder-removal.ts`) is that step. It deletes the worktrees a Done move set aside (`deleteRemovedWorktreesNow`, without the init-script gate), clears each worktree's links, then removes `.kangentic/` with the walker that never enters a link (`removeFolderWithinBudget`). A folder another program holds is retried for 30 seconds without blocking main (Sentry DESKTOP-86). `project:delete` answers with a folder that stayed and the entry inside that kept it (`blockedPath`), and the renderer, which took the row away at once, names that entry in a toast whose card shows it. A link that would not come out first, or worktree folders that could not be listed, no longer keep the rest: the walker removes a link as a link and never enters an entry it cannot identify. The report's `links_cleared` reads `no` then, and when a set-aside copy that stayed may hold a link. Adding a project at the same path, or relocating one there, ends the retries first (`settleProjectDeletion`), or they would delete the new project's files. A quit does not wait, so a folder still held then stays with no word.
 - **`detachProjectFromWorkflows()`** runs first in `cleanupProject()`, before any PTY is killed and whether or not the folder still exists. It takes the project's tasks out of every workflow, drops links in other homes that name them, and releases the tasks on other boards of a workflow the project was home to. A running or paused workflow homed elsewhere that is left with no task is deleted, but only when every board could be read. `cleanupProject()` ends the project's workflow agents (`endWorkflowAgentsOfProject`) on both paths, before the project's database closes.
 
 ### On Task Delete

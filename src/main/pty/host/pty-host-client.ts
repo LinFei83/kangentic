@@ -172,6 +172,7 @@ export interface PtyHostLifecycleHandler {
  */
 export class RemotePty implements PtyHandle {
   private exited = false;
+  private firstKillSentAtMs: number | null = null;
   private currentCols: number;
   private currentRows: number;
 
@@ -208,6 +209,14 @@ export class RemotePty implements PtyHandle {
     return this.exited;
   }
 
+  /**
+   * When main first asked the host to kill it, or null when it never did. The first, since the host ignores every
+   * kill after it: one that arrived and did not end the shell is never repeated (Sentry DESKTOP-6S).
+   */
+  get killSentAtMs(): number | null {
+    return this.firstKillSentAtMs;
+  }
+
   /** Runs on a remote host (#913), so it has no pid here and a local host's death does not end it. */
   get isOnRemoteHost(): boolean {
     return this.pid === null;
@@ -231,6 +240,7 @@ export class RemotePty implements PtyHandle {
       error.code = 'ESRCH';
       throw error;
     }
+    this.firstKillSentAtMs ??= Date.now();
     this.transport.post({ type: 'kill', ptyId: this.ptyId });
   }
 
@@ -541,9 +551,42 @@ export class PtyHostClient {
    * while these keep running there, so they are sent with the host's `addHost` to be routed again.
    */
   liveRemotePtys(hostId: string): RemoteSessionRoute[] {
-    return [...this.handles.values()]
-      .filter((handle) => handle.hostId === hostId && !handle.hasExited)
-      .map((handle) => ({ sessionId: handle.sessionId, ptyId: handle.ptyId }));
+    return this.liveRemoteHandles(hostId).map((handle) => ({ sessionId: handle.sessionId, ptyId: handle.ptyId }));
+  }
+
+  /** The same PTYs as handles, which say whether and when a kill was sent. */
+  liveRemoteHandles(hostId: string): RemotePty[] {
+    return [...this.handles.values()].filter((handle) => handle.hostId === hostId && !handle.hasExited);
+  }
+
+  /** Whether this session's PTY is on an SSH host and has not been reported exited. */
+  hasLiveRemotePty(sessionId: string): boolean {
+    return [...this.handles.values()].some((handle) => handle.isOnRemoteHost && handle.sessionId === sessionId && !handle.hasExited);
+  }
+
+  /**
+   * End the handle of a PTY its host says is gone, through its own exit listener. The host delivers no exit for a
+   * PTY whose id it lost over a restart, and the handle would then count as live for the rest of the run, which
+   * holds an update of the host's program. An exit that still arrives finds no handle and does nothing.
+   */
+  settleGoneRemoteHandle(handle: RemotePty, exitCode: number | null): void {
+    if (this.handles.get(handle.ptyId) !== handle) return;
+    this.endRemoteHandle(handle, exitCode ?? PTY_HOST_LOST_EXIT_CODE);
+  }
+
+  /** End a remote PTY's handle through its own exit listener, for an exit its host did not deliver. */
+  private endRemoteHandle(handle: RemotePty, exitCode: number): void {
+    const listener = this.exitListeners.get(handle.ptyId);
+    this.handles.delete(handle.ptyId);
+    this.exitListeners.delete(handle.ptyId);
+    handle.markExited();
+    try {
+      listener?.(exitCode);
+    } catch (error) {
+      // One session's exit handling must not stop the others from ending.
+      sessionManagerReporter.report(error, { tags: { stage: 'host_lost_exit' } });
+      console.error('[pty-host] exit handling for a remote session that was gone failed:', error);
+    }
   }
 
   /**
@@ -877,18 +920,8 @@ export class PtyHostClient {
     const lostSessions: string[] = [];
     for (const handle of [...this.handles.values()]) {
       if (!handle.isOnRemoteHost || !lost.has(handle.sessionId)) continue;
-      const listener = this.exitListeners.get(handle.ptyId);
-      this.handles.delete(handle.ptyId);
-      this.exitListeners.delete(handle.ptyId);
-      handle.markExited();
       lostSessions.push(handle.sessionId);
-      try {
-        listener?.(PTY_HOST_LOST_EXIT_CODE);
-      } catch (error) {
-        // As above, for a session its SSH host reported lost after a reconnect.
-        sessionManagerReporter.report(error, { tags: { stage: 'host_lost_exit' } });
-        console.error('[pty-host] exit handling after a remote session was lost failed:', error);
-      }
+      this.endRemoteHandle(handle, PTY_HOST_LOST_EXIT_CODE);
     }
     if (lostSessions.length > 0) this.lifecycleHandler?.onHostLost(lostSessions);
   }

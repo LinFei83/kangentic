@@ -42,6 +42,11 @@ msgstr "터미널에서 이 대화를 열고 있습니다."
 msgid "Add terminal"
 msgstr "터미널 추가"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "에이전트가 조작 중"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -233,11 +238,6 @@ msgstr "이전 항목에서 사라지며 더 이상 검색할 수 없습니다. 
 #, fuzzy
 msgid "Its process may still be running."
 msgstr "프로세스가 아직 실행 중일 수 있습니다."
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "닫을 때까지 유지됨"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 #, fuzzy

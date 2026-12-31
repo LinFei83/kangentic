@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import type Database from 'better-sqlite3';
-import type { LocalArtifactSummary, Task, TaskArtifact, TaskArtifactChanges, TaskCreateInput, TaskUpdateInput, TaskMoveInput, TaskMoveProvenance, TaskWorkflowMembership, ArchivedTasksPreview, AutoCommandState, WorktreeSkipReason, PlanApproval } from '../../../shared/types';
+import type { LocalArtifactSummary, Task, TaskArtifact, TaskArtifactChanges, TaskCreateInput, TaskUpdateInput, TaskMoveInput, TaskMoveProvenance, TaskWorkflowMembership, ArchivedTasksPreview, BoardArchivedPreview, AutoCommandState, WorktreeSkipReason, PlanApproval } from '../../../shared/types';
 import { artifactKey, findNamedArtifactLinks, parseArtifactUrl } from '../../../shared/artifacts/artifact-platforms';
 import {
   applyArtifactChanges,
@@ -12,8 +12,10 @@ import {
 } from '../../../shared/artifacts/task-artifacts';
 import { worktreeFolderUnderRoot } from '../../git/worktree-folder';
 import { parseLocalArtifactSummaries } from '../../../shared/artifacts/local-artifacts';
+import { tallyLabelUsage } from '../../../shared/board/label-usage';
 import { devPortRepository } from './dev-port-repository';
 import { writeTransaction } from '../transaction';
+import { bindableColumns, type ColumnBinding } from '../bindable-columns';
 import { cachedStatement } from '../statement-cache';
 import { parseStringList } from '../string-list';
 import { removeLinksInWorkflowHome } from './workflow-home-links';
@@ -87,6 +89,54 @@ function rowToTask(row: TaskRow): Task {
 function storedFlag(value: boolean | null): number | null {
   return value === null ? null : value ? 1 : 0;
 }
+
+/** The columns `update` can write: every field of its input but the id, the JSON labels and the two change lists. */
+type UpdatedTaskColumn = Exclude<keyof TaskUpdateInput, 'id' | 'labels' | 'artifactChanges' | 'issueLinkChanges'>;
+
+/**
+ * The task columns `create`, `update` and `updateOverrides` bind from what a caller passed.
+ * `labels` is left out, since it is bound as JSON. So are the workflow columns, which
+ * `writeWorkflowColumns` binds in a statement of its own. `UpdatedTaskColumn` makes a field
+ * added to `TaskUpdateInput` fail to compile until it is named here.
+ */
+const TASK_COLUMN_BINDINGS = {
+  title: 'value',
+  description: 'value',
+  swimlane_id: 'value',
+  position: 'value',
+  agent: 'value',
+  session_id: 'value',
+  worktree_path: 'value',
+  branch_name: 'value',
+  pr_number: 'value',
+  pr_url: 'value',
+  pr_state: 'value',
+  pr_merge_readiness: 'value',
+  pr_head_sha: 'value',
+  pr_head_branch: 'value',
+  pr_head_repository: 'value',
+  pr_maintainer_can_push: 'boolean',
+  pr_head_local_sha: 'value',
+  head_sha: 'value',
+  pushed_branch: 'value',
+  external_id: 'value',
+  external_source: 'value',
+  external_url: 'value',
+  external_repository: 'value',
+  base_branch: 'value',
+  resolved_base_branch: 'value',
+  use_worktree: 'flag',
+  priority: 'value',
+  model_override: 'value',
+  effort_override: 'value',
+  agent_override: 'value',
+  permission_mode: 'value',
+  auto_command: 'value',
+  profile_id: 'value',
+  run_mode: 'value',
+  automations_disabled: 'boolean',
+  created_at: 'value',
+} as const satisfies Partial<Record<keyof Task, ColumnBinding>> & Record<UpdatedTaskColumn, ColumnBinding>;
 
 /**
  * The four "Advanced pin" fields. A task either pins these for its whole life OR
@@ -295,6 +345,18 @@ export class TaskRepository {
   }
 
   /**
+   * Forget a task's worktree directory name, for a full reset of a task on an SSH host (#1194), whose next
+   * start may need another folder than the one it had. Only with no worktree on the row: a task that still
+   * names its worktree keeps the folder's name. Never for a task that keeps its conversations, which are
+   * filed under the folder's path.
+   */
+  clearWorktreeFolder(id: string): void {
+    this.db
+      .prepare('UPDATE tasks SET worktree_folder = NULL WHERE id = ? AND worktree_path IS NULL')
+      .run(id);
+  }
+
+  /**
    * Persist a freshly created worktree: its path, its branch, the directory
    * name that must never change again, and the base it was actually cut from.
    *
@@ -424,7 +486,9 @@ export class TaskRepository {
     const now = new Date().toISOString();
     const createdAt = input.createdAt ?? now;
     const id = uuidv4();
-    const position = this.nextPositionInSwimlane(input.swimlane_id);
+    // The position lookup binds the column before the row below is checked.
+    const { swimlane_id: swimlaneId } = bindableColumns({ swimlane_id: input.swimlane_id }, TASK_COLUMN_BINDINGS);
+    const position = this.nextPositionInSwimlane(swimlaneId);
 
     const displayId = this.allocateDisplayId();
 
@@ -440,7 +504,7 @@ export class TaskRepository {
       run_mode: input.run_mode ?? 'column_settings',
     }, input);
 
-    const task: Task = {
+    const task: Task = bindableColumns<Task>({
       id,
       display_id: displayId,
       title: input.title,
@@ -500,7 +564,7 @@ export class TaskRepository {
       archived_at: null,
       created_at: createdAt,
       updated_at: now,
-    };
+    }, TASK_COLUMN_BINDINGS);
 
     this.db.prepare(`
       INSERT INTO tasks (id, display_id, title, description, swimlane_id, position, agent, session_id, worktree_path, branch_name, pr_number, pr_url, pr_state, pr_merge_readiness, head_sha, external_id, external_source, external_url, external_repository, base_branch, use_worktree, labels, priority, model_override, effort_override, agent_override, permission_mode, auto_command, profile_id, run_mode, automations_disabled, created_at, updated_at)
@@ -807,7 +871,8 @@ export class TaskRepository {
 
     // Artifacts are not a column of the generic write below: they have their
     // own read-merge-write, run after it in this same transaction.
-    const { artifactChanges, issueLinkChanges, ...columnInput } = input;
+    const { artifactChanges, issueLinkChanges, ...callerColumns } = input;
+    const columnInput = bindableColumns(callerColumns, TASK_COLUMN_BINDINGS);
     const merged: Task = {
       ...existing,
       ...Object.fromEntries(Object.entries(columnInput).filter(([, value]) => value !== undefined)),
@@ -872,9 +937,10 @@ export class TaskRepository {
    * (block, warn, or allow); until it is answered this repository is the only
    * enforcement point, which is why the rule lives here rather than in the UI.
    */
-  updateOverrides(taskId: string, patch: { model_override?: string | null; effort_override?: string | null }): void {
+  updateOverrides(taskId: string, overrides: { model_override?: string | null; effort_override?: string | null }): void {
     const existing = this.getById(taskId);
     if (!existing) throw new RefusalError(`Task ${taskId} not found`);
+    const patch = bindableColumns(overrides, TASK_COLUMN_BINDINGS);
     const newModel = patch.model_override !== undefined ? patch.model_override : existing.model_override;
     const newEffort = patch.effort_override !== undefined ? patch.effort_override : existing.effort_override;
     const exclusive = applyProfileExclusivity(
@@ -1114,8 +1180,13 @@ export class TaskRepository {
    * board hydrate the Done column's count + inline preview without fetching the
    * whole archive (which can be many MB once hundreds of tasks accumulate). The
    * full list is fetched via `listArchived` only when the Completed dialog opens.
+   *
+   * The archived tasks left out of the preview still count towards the board's
+   * labels, so their labels come along as `olderLabelCounts`. The rows are
+   * skipped by id, not by a second OFFSET query. Tasks archived in the same
+   * millisecond have no order between them, so an OFFSET could count one twice.
    */
-  listArchivedPreview(limit: number): ArchivedTasksPreview {
+  listArchivedPreview(limit: number): BoardArchivedPreview {
     const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const { count } = this.db
       .prepare('SELECT COUNT(*) AS count FROM tasks WHERE archived_at IS NOT NULL')
@@ -1124,7 +1195,20 @@ export class TaskRepository {
       WHERE t.archived_at IS NOT NULL
       ORDER BY t.archived_at DESC
       LIMIT ?`).all(boundedLimit) as TaskRow[];
-    return { totalCount: count, tasks: rows.map(rowToTask) };
+    const previewIds = new Set(rows.map((row) => row.id));
+    return { totalCount: count, tasks: rows.map(rowToTask), olderLabelCounts: this.archivedLabelCounts(previewIds) };
+  }
+
+  /** How many archived tasks carry each label, leaving out the tasks in `skippedIds`. */
+  private archivedLabelCounts(skippedIds: ReadonlySet<string>): Array<[label: string, count: number]> {
+    const rows = this.db
+      .prepare('SELECT id, labels FROM tasks WHERE archived_at IS NOT NULL')
+      .all() as Array<{ id: string; labels: string }>;
+    const labelLists: string[][] = [];
+    for (const row of rows) {
+      if (!skippedIds.has(row.id)) labelLists.push(parseStringList(row.labels));
+    }
+    return [...tallyLabelUsage(labelLists).counts];
   }
 
   /**

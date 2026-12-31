@@ -273,6 +273,10 @@ msgid "If this task is resumed, the worktree will be recreated from the branch's
 msgstr "If this task is resumed, the worktree will be recreated from the branch's last commit."
 
 #: src/renderer/components/board/task-card-view.tsx
+msgid "Its folder on the host isn't this task's. Resume says what to do."
+msgstr "Its folder on the host isn't this task's. Resume says what to do."
+
+#: src/renderer/components/board/task-card-view.tsx
 msgid "Its launcher could not be read, so it could not start safely from this shell."
 msgstr "Its launcher could not be read, so it could not start safely from this shell."
 
@@ -590,6 +594,10 @@ msgstr "Waiting on you for {duration}"
 #: src/renderer/components/board/task-card-view.tsx
 msgid "Worktree missing"
 msgstr "Worktree missing"
+
+#: src/renderer/components/board/task-card-view.tsx
+msgid "Worktree taken"
+msgstr "Worktree taken"
 
 #: src/renderer/components/board/SendToBacklogDialog.tsx
 msgid "You can move it back to the board later."

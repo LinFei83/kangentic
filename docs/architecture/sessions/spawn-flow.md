@@ -13,6 +13,7 @@ sources:
   - resource: src/main/transition-engine/session-isolation.ts
   - resource: src/shared/board/task-description-limit.ts
   - resource: src/main/pty/spawn/typed-launch.ts
+  - resource: src/main/pty/spawn/typed-launch-input.ts
   - resource: src/main/pty/spawn/pty-spawn.ts
   - resource: src/main/pty/spawn/agent-start-refused.ts
   - resource: src/main/transition-engine/agent-cwd.ts
@@ -79,7 +80,7 @@ Three account processes start the agent CLI without being sessions at all, so no
 chokepoint: the sign-in terminal (`src/main/accounts/account-login.ts`), a raw PTY through
 `spawnOffMainPty` with no registry row, hooks or task tag; the idle usage reader
 (`readClaudeIdleUsage`), a `claude -p /usage --no-session-persistence --safe-mode` run through
-`runClaudeCli`; and the Codex signed-in check (`codexLoginStatus`), built and not enabled. See
+`runClaudeCli`, skipped for a Claude Code before 2.1.169, which lacks `--safe-mode`; and the Codex signed-in check (`codexLoginStatus`), built and not enabled. See
 [Agent accounts](../../integrations/accounts.md).
 
 ## Engine spawn (board-driven path)
@@ -130,7 +131,8 @@ chokepoint: the sign-in terminal (`src/main/accounts/account-login.ts`), a raw P
      - A start an SSH host refused because the task's earlier PTY is still alive there
        (`SPAWN_REFUSED_LIVE`) is settled before the siblings' host rings are dropped
        (`remote/live-spawn-refusal.ts`, see [SSH remote hosts](../../platforms/ssh-remote.md)): a wait for
-       this app's own exiting PTY, or a hangup of one nothing here holds and no `running` record names.
+       this app's own exiting PTY, or a hangup of one no `running` record names that nothing here holds,
+       or that this app let go of and that outlived its grace.
        Only a settle that cleared the refusal is followed by one more start. A refusal that still stands
        carries its outcome to the report and sets the card's reason to `host-terminal-live`. The drain
        then treats each sibling's host session by `siblingHostRemoval`: one whose PTY this app holds is
@@ -160,7 +162,8 @@ modes and their failure handling: [Worktree creation](../worktrees/worktree-crea
    `hiddenUntilAdopted`, `seedIdle`, `inputInAlternateScreen` and `mintedAgentSessionId` (it is a
    fresh launch, so the id it was given is minted for it and its record, once adopted, is marked
    when it ends before its CLI ran). Nothing is written to the database. Every spawn the engine makes carries that last flag when the adapter answers true, so
-   a later background paste waits for the alternate screen too (`awaitInputReady`).
+   a later background paste waits for the alternate screen too, or for a sign the agent is past its
+   boot screens (`awaitInputReady`).
 2. **Hidden.** `SessionManager.emit` keeps every event of a hidden session from listeners except
    the raw output signals; its `exit` reaches `awaitExit` alone. It is left out of
    `listSessions`, the caches a renderer syncs from, `findLiveSessionByTaskId` and the idle sweep,
@@ -231,6 +234,19 @@ blocks its `.ps1` or the sibling is missing. So:
    it, then the paste landed whole and the agent quoted the prompt's last line.
    A workflow's own agent decides the same way: its first message holds the task it was made from,
    so a long brief passes the limit by itself, and it goes in by `pasteAgentMessageInBackground`.
+
+   A `.cmd` shim that cannot be read past limits the whole line, not the prompt, and the whole line
+   exists only once the command is built. So each caller then asks `unreadShimStartOf`
+   (`src/main/pty/spawn/typed-launch-input.ts`), which builds the same launch `performSpawn` will.
+   When the line is at such a shim, the caller takes the prompt off and builds the command again: a
+   fresh prompt that may be typed is typed, and a resume's prompt is handed back as any other the
+   line cannot carry. A print-mode prompt stays on the line. The engine does it in
+   `prepareLaunch`, and `workflow-agent.ts` and the Command Terminal's saved prompt do the same.
+   Before this the prompt was measured alone in characters and the whole line was refused in bytes.
+   A plain ASCII prompt within about 200 characters of the first limit passed that check and failed
+   the second, and so did much shorter text in other scripts (Sentry DESKTOP-3Y, on 0.74.0). A shim
+   that can be read past is unchanged. So is a line under the budget, unless its shim cannot be read
+   past and cmd would act on its arguments, when a prompt that may be typed is typed too.
 3. **Neither.** The prompt stays on the command, and `performSpawn` refuses it with
    `AgentCommandTooLongError` before it has a PTY and ahead of the sibling drain. `commandFitsShell`
    measures what the process would receive, so PowerShell's backtick escapes count for nothing. The
@@ -239,10 +255,13 @@ blocks its `.ps1` or the sibling is missing. So:
    toast. For a startup replay of a failed launch, Resume then types what startup could not.
    Both refusals come from `launchRefusal` (`src/main/pty/spawn/typed-launch.ts`). The second is a
    launch past cmd's typed budget, in any shell, whose `.cmd` shim cannot be read past
-   (`AgentBatchShimUnresolvedError`, the same card reason), which used to type a named refusal into
-   its terminal and show a working agent until the absence sweep found it (Sentry DESKTOP-3R). The
-   same error, with its own card reason `shim-unreadable`, refuses a PowerShell or Git Bash launch
-   under that budget whose `.cmd` shim cannot be read past and whose arguments hold something the
+   (`AgentBatchShimUnresolvedError`, card reason `prompt-too-long`), which used to type a named refusal into
+   its terminal and show a working agent until the absence sweep found it (Sentry DESKTOP-3R).
+   An agent's line past that budget only in bytes goes through the shim, since cmd's limit counts
+   characters. Under PowerShell and Git Bash it must also hold nothing the shim's cmd would act on.
+   So a multi-byte prompt that cannot be typed (the classic renderer, a slash command) can still
+   start. The same error, with its own card reason `shim-unreadable`, refuses a PowerShell or Git
+   Bash launch under that budget whose `.cmd` shim cannot be read past and whose arguments hold something the
    shim's cmd would act on: any of `< > & | ^ %` in a value with no space, which reaches cmd
    bare, or a `%` in a quoted one, and every value counts as bare once one holds a `"`
    (`cmdWouldActOn`, Sentry DESKTOP-4Z). A
@@ -251,7 +270,9 @@ blocks its `.ps1` or the sibling is missing. So:
    starts what the last one starts (Sentry DESKTOP-3Y). A shim whose target is a `.ps1` starts the
    PowerShell the shim names, with the shim's own flags, when its text names one such start and no
    shim of the chain sets `NODE_PATH` or a variable of its own that cannot be carried. Any other
-   `.ps1` shim is still refused (the same issue again, on 0.60.0). A variable the chain sets for what
+   `.ps1` shim is still refused (the same issue again, on 0.60.0). A shim whose target has no
+   extension starts node when the shim's own line hands it to node, and is refused for any other
+   program (the same issue again, on 0.75.0). A variable the chain sets for what
    it starts is carried: the launch returns it (`TypedLaunch.environment`), and `performSpawn` puts it
    on the PTY's environment after the adapter's and before the task tag and `buildSpawnEnv`, which
    keeps a `CLAUDE_CODE_*` it names (the same issue again, on 0.66.0; what is carried is in
@@ -269,7 +290,8 @@ blocks its `.ps1` or the sibling is missing. So:
 
 A column message that follows the column's first message (`carriedMessageJoinsTemplate`, #1138) is
 measured with it, and it never decides the third path. `resolveLaunch` joins it only when the
-whole opening still reaches the agent, on the command line or typed (the second path). Otherwise
+whole opening still reaches the agent, on the command line or typed (the second path), and
+`prepareLaunch` drops it again from a line a `.cmd` shim would refuse. Otherwise
 the launch starts on the first message alone, as it would have without the message, and the message
 comes back in `SpawnOutcome.unsentPrompt` to go out after the spawn. A message too long for the
 line therefore costs the early delivery, never the start.

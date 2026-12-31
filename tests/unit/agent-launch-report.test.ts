@@ -465,6 +465,13 @@ describe('launchTagsOf', () => {
     expect(launchTagsOf(session({ resumeEvidence }), NOW)).not.toHaveProperty('resume_account');
   });
 
+  it('sends how the resumed session ended, only once the check read it', () => {
+    const resumeEvidence = { turns: 'no', agentReport: 'none', transcript: 'not_reported', cwd: 'same' } as const;
+
+    expect(launchTagsOf(session({ resuming: true, resumeEvidence: { ...resumeEvidence, previousEnd: 'paused_user' } }), NOW).resume_previous_end).toBe('paused_user');
+    expect(launchTagsOf(session({ resuming: true, resumeEvidence }), NOW)).not.toHaveProperty('resume_previous_end');
+  });
+
   // DESKTOP-7D: a resume refused with its transcript on disk, and every tag saying it should have worked.
   it('sends where the transcript is and whether it holds a message, only once the check read them', () => {
     const resumeEvidence = { turns: 'yes', agentReport: 'none', transcript: 'on_disk', cwd: 'same' } as const;
@@ -1122,6 +1129,32 @@ describe('reportSessionLaunchFailure', () => {
     });
   });
 
+  // Sentry DESKTOP-93: three stalls of one Design agent could not say whether Claude had started,
+  // or where the renderer Kangentic waited for was chosen.
+  describe('a stalled start\'s agent_started and renderer_from', () => {
+    async function stalledTags(overrides: Partial<ManagedSession>): Promise<Record<string, string>> {
+      reportStalledStart(session({ resuming: false, ...overrides }), async () => 'an input box Kangentic did not recognize\r\n', false);
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+      return reportHandledError.mock.calls[0][1];
+    }
+
+    it.each(['environment', 'settings', 'default'] as const)('says the agent started, and that its renderer came from %s', async (rendererFrom) => {
+      expect(await stalledTags({ agentStartObservedAt: STARTED_AT_MS + 2_000, rendererFrom })).toMatchObject({ stage: 'start_stalled', agent_started: 'yes', renderer_from: rendererFrom });
+    });
+
+    it('says the agent had not started, with no renderer tag for an agent that does not say', async () => {
+      const tags = await stalledTags({ agentStartObservedAt: undefined, rendererFrom: null });
+      expect(tags.agent_started).toBe('no');
+      expect(tags).not.toHaveProperty('renderer_from');
+    });
+
+    it('sends other for a renderer source outside the known words, and not its text', async () => {
+      const tags = await stalledTags({ rendererFrom: 'C:\\Users\\dev\\settings.json' as unknown as ManagedSession['rendererFrom'] });
+      expect(tags.renderer_from).toBe('other');
+      expect(JSON.stringify(tags)).not.toContain('settings.json');
+    });
+  });
+
   // Sentry DESKTOP-76 and 3Q on 0.72.0: cmd could not run a term that is nowhere in the typed line, and the
   // report said only `unrecognized_term=other`. A `.cmd` head whose own program is gone prints exactly that.
   describe('a .cmd head whose shim starts a program cmd cannot find', () => {
@@ -1762,8 +1795,69 @@ describe('reportSessionLaunchFailure', () => {
       expect(missingProgramOf(output, POSIX_TYPED_LINE)).toBeNull();
     });
 
-    it('says nothing with no typed line, and for a term PowerShell quoted', () => {
-      expect(missingProgramOf('bash: node: command not found\r\n', null)).toBeNull();
+    // Sentry DESKTOP-3Q on 0.73.1: a macOS zsh start through a launcher file, which has no typed
+    // line, read `command_not_found` twice and named nothing.
+    describe('with no typed line, as a launcher file and an SSH host have none', () => {
+      const HEAD = '/Users/dev/.local/bin/claude';
+      const LINES = [
+        ['zsh naming node', 'zsh: command not found: node\r\n', 'node'],
+        ['zsh naming the head', 'zsh: command not found: claude\r\n', 'head'],
+        ['zsh naming another program', 'zsh: command not found: secret-tool\r\n', 'other'],
+        ['bash naming node', 'bash: line 1: node: command not found\r\n', 'node'],
+        ['bash naming the head whole', `bash: ${HEAD}: command not found\r\n`, 'head'],
+        ['bash naming another program', 'bash: secret-tool: command not found\r\n', 'other'],
+        ['dash naming node', 'sh: 1: node: not found\r\n', 'node'],
+        ['dash naming the head', 'sh: 1: claude: not found\r\n', 'head'],
+        ['dash naming another program', 'sh: 1: secret-tool: not found\r\n', 'other'],
+      ] as const;
+
+      it.each(LINES)('sends one word for %s, from a launcher start and from a host, and no term', async (_label, output, word) => {
+        for (const overrides of [{ launcherUsed: true }, { hostId: 'host-1' }]) {
+          reportHandledError.mockClear();
+          resetLaunchReports();
+          reportSessionLaunchFailure({
+            session: session({ shell: '/bin/zsh', typedLine: null, agentCliPath: HEAD, ...overrides }),
+            stage: 'never_started',
+            readOutput: async () => output,
+          });
+          await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+          const tags = reportHandledError.mock.calls[0][1];
+          expect(tags).toMatchObject({ output_class: 'command_not_found', missing_program: word });
+          expect(tags).not.toHaveProperty('unrecognized_term');
+          const sent = JSON.stringify(reportHandledError.mock.calls[0]);
+          for (const piece of ['secret-tool', '.local', '/Users/dev']) expect(sent).not.toContain(piece);
+        }
+      });
+
+      it('names node with no head recorded, and nothing else, since there is nothing to compare with', () => {
+        expect(missingProgramOf('bash: node: command not found\r\n', null)).toBe('node');
+        expect(missingProgramOf('bash: claude: command not found\r\n', null)).toBeNull();
+        expect(missingProgramOf('zsh: command not found:\r\n', null, { commandHead: HEAD })).toBeNull();
+      });
+
+      // The launcher file's own words cannot be compared, so a person's typing cannot be told from them.
+      it('lets a refusal decide though a person typed', () => {
+        const typed = { typedLine: null, commandHead: HEAD, userTyped: true };
+        expect(classifyLaunchOutput('zsh: command not found: mistyped\r\n', undefined, null, typed)).toBe('command_not_found');
+      });
+
+      it('passes over a profile\'s refusal ahead of the clear, and reads one after it', () => {
+        const typed = { typedLine: null, commandHead: 'C:\\Users\\Public\\kcap\\npm\\claude.cmd' };
+        const capture = launchCaptures.cmdStartupCommandMissing;
+        expect(classifyLaunchOutput(capture, undefined, null, typed)).toBe('other');
+        expect(launchOutputDetailTags(capture, 'other', undefined, typed)).toMatchObject({ startup_refused: 'yes' });
+        const refusal = "'missing-startup-tool' is not recognized as an internal or external command,\r\noperable program or batch file.";
+        const refusedAfterTheClear = capture.replace('Something the agent printed', () => refusal);
+        expect(refusedAfterTheClear).not.toBe(capture);
+        expect(classifyLaunchOutput(refusedAfterTheClear, undefined, null, typed)).toBe('command_not_found');
+        // With no head there is nothing to compare with, so the refusal still decides.
+        expect(classifyLaunchOutput(capture, undefined, null, { typedLine: null })).toBe('command_not_found');
+        const headRefusal = capture.replace("'missing-startup-tool'", () => "'C:\\Users\\Public\\kcap\\npm\\claude.cmd'");
+        expect(classifyLaunchOutput(headRefusal, undefined, null, typed)).toBe('command_not_found');
+      });
+    });
+
+    it('says nothing for a term PowerShell quoted', () => {
       expect(missingProgramOf(launchCaptures.powershell51MissingHead, launchCaptures.windowsTermTypedLines.powershell51MissingHead)).toBeNull();
     });
 
@@ -2382,6 +2476,28 @@ describe('reportLaunchRecovered', () => {
     // The retry started the agent: the user saw a working start, so it sends as a warning.
     expect(reportHandledError.mock.calls[0][4]).toBe('warning');
   });
+
+  it('says when the shell ran the retry\'s own typed line', () => {
+    const startedAtMs = Date.now() - 90_000;
+    reportLaunchRecovered(session({ startPath: 'retry', startedAt: new Date(startedAtMs).toISOString(), agentOutputAt: startedAtMs + 72_000 }));
+
+    expect(reportHandledError.mock.calls[0][1]).toMatchObject({ retry: 'recovered', typed_line_s: '60-300' });
+  });
+});
+
+describe('typed_line_s on a launch report (DESKTOP-2E on 0.74.0)', () => {
+  const startedAtMs = Date.now() - 200_000;
+  const startedAt = new Date(startedAtMs).toISOString();
+
+  it.each([
+    { label: 'ran late', agentOutputAt: startedAtMs + 100_000, expected: '60-300' },
+    { label: 'ran at once', agentOutputAt: startedAtMs + 3_000, expected: '1-5' },
+    { label: 'never ran', agentOutputAt: undefined, expected: 'not_run' },
+  ])('says a never_started launch whose line $label', ({ agentOutputAt, expected }) => {
+    reportSessionLaunchFailure({ session: session({ startedAt, agentOutputAt }), stage: 'never_started', readOutput: null });
+
+    expect(reportHandledError.mock.calls[0][1]).toMatchObject({ stage: 'never_started', typed_line_s: expected });
+  });
 });
 
 describe('reportPtyPortFailure', () => {
@@ -2418,6 +2534,22 @@ describe('the session id capture reports', () => {
     noteSessionIdCaptureWindowPassed(pastWindow, storeCheck, null, null, options);
     reportSessionIdCaptureOutcome(pastWindow.id, outcome, 'running');
     await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalled());
+  }
+
+  /** `settle` for a prompt that was given and never seen: the report waits 2 s for it, stepped here. */
+  async function settleUnseenPrompt(
+    sessionOverrides: Partial<ManagedSession>,
+    outcome: Parameters<typeof reportSessionIdCaptureOutcome>[1],
+  ): Promise<void> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pastWindow = session({ resuming: false, ...sessionOverrides });
+      noteSessionIdCaptureWindowPassed(pastWindow, null);
+      reportSessionIdCaptureOutcome(pastWindow.id, outcome, 'running');
+      await vi.advanceTimersByTimeAsync(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
   }
 
   /** Past every microtask the report's store-check chain takes, so a report that was going to fire has. */
@@ -2461,6 +2593,8 @@ describe('the session id capture reports', () => {
       session_status: 'running',
       agent_ran_for_s: 'not_run',
       agent_life_s: 'not_run',
+      status_working: 'unknown',
+      screen_before_exit: 'unknown',
       agent_ran_by: 'not_run',
       typed_line_s: 'not_run',
       user_input: 'no',
@@ -2552,7 +2686,8 @@ describe('the session id capture reports', () => {
       agentCliVersion: '0.172.0',
       resuming: false,
       openingPrompt: 'command_line',
-      // The typed line ran 45 s in, so an id at 120 s is late by that output too.
+      promptObservedAt: STARTED_AT_MS + 46_000,
+      // The typed line ran 45 s in, so an id at 120 s is late by that output and by its prompt too.
       agentOutputAt: STARTED_AT_MS + 45_000,
       agentRanAt: STARTED_AT_MS + 45_000,
       agentRanBy: 'synthetic_event',
@@ -2801,12 +2936,20 @@ describe('the session id capture reports', () => {
       const signInThenPrompt = {
         kind: 'late', capturedAfterMs: 90_000, capturedAt: STARTED_AT_MS + 90_000, capturedBy: 'hook', filesystemScan: 'pending',
       } as const;
-      await settleWithLogin({ openingPrompt: 'command_line' }, signInThenPrompt, 'present', signedOut);
-      expect(reportHandledError).not.toHaveBeenCalled();
+      // Neither prompt is ever seen, so each outcome waits its 2 s for one.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await settleWithLogin({ openingPrompt: 'command_line' }, signInThenPrompt, 'present', signedOut);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(reportHandledError).not.toHaveBeenCalled();
 
-      await settleWithLogin({ id: 'session-2-long-id', openingPrompt: 'command_line' }, signInThenPrompt, 'present', async () => 'signed_in');
-      expect(reportHandledError).toHaveBeenCalledTimes(1);
-      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ login: 'signed_in', id_store: 'present', captured_by: 'hook' });
+        await settleWithLogin({ id: 'session-2-long-id', openingPrompt: 'command_line' }, signInThenPrompt, 'present', async () => 'signed_in');
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ login: 'signed_in', id_store: 'present', captured_by: 'hook' });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     // A CLI that took a prompt is working, whatever its login check answered, so
@@ -3159,9 +3302,131 @@ describe('the session id capture reports', () => {
       return reportHandledError.mock.calls.filter((call) => (call[0] as Error).name === 'AgentSessionIdCapturedLateError').length;
     }
 
-    it.each(['command_line', 'typed'] as const)('still reports a session whose opening prompt was %s, however close its prompt is', async (openingPrompt) => {
+    it.each(['command_line', 'typed'] as const)('still reports a session whose opening prompt was %s and whose id came 3 s after it', async (openingPrompt) => {
       await settle({ agentName: 'codex', openingPrompt, promptObservedAt: PROMPT_AT }, capturedAt(PROMPT_AT + 3_000));
       expect(reportHandledError.mock.calls[0][1]).toMatchObject({ opening_prompt: openingPrompt, after_prompt_s: '1-5' });
+    });
+  });
+
+  // Sentry DESKTOP-4J and DESKTOP-4C on 0.73.1: the agent was slow to start or to
+  // take its first turn, and its id came with that turn. The capture was not slow.
+  describe('a late capture that landed with the first prompt', () => {
+    const PROMPT_AT = STARTED_AT_MS + 60_000;
+    const capturedAt = (at: number) => ({ kind: 'late', capturedAfterMs: at - STARTED_AT_MS, capturedAt: at, capturedBy: 'hook', filesystemScan: 'none' } as const);
+    beforeEach(() => { vi.mocked(trackEvent).mockClear(); });
+    const COUNTED = expect.objectContaining({ source: 'agent_session_id', reason: 'id_with_first_prompt' });
+
+    /** A session with a prompt on its command line, past the window, then its late id. */
+    function outcomeOf(overrides: Partial<ManagedSession>, at: number, options: Parameters<typeof noteSessionIdCaptureWindowPassed>[4] = {}): ManagedSession {
+      const target = session({ agentName: 'codex', resuming: false, openingPrompt: 'command_line', ...overrides });
+      noteSessionIdCaptureWindowPassed(target, null, null, null, options);
+      reportSessionIdCaptureOutcome(target.id, capturedAt(at), 'running');
+      return target;
+    }
+
+    it.each(['command_line', 'typed'] as const)('is counted and not reported, for an opening prompt that was %s', async (openingPrompt) => {
+      outcomeOf({ openingPrompt, promptObservedAt: PROMPT_AT, agentOutputAt: STARTED_AT_MS + 2_000 }, PROMPT_AT + 999);
+      await vi.waitFor(() => expect(trackEvent).toHaveBeenCalledWith('app_error', COUNTED));
+      expect(trackEvent).toHaveBeenCalledWith('app_error', expect.objectContaining({
+        agent: 'codex', opening_prompt: openingPrompt, typed_line_s: '1-5', captured_after_s: '60-300', platform: process.platform,
+      }));
+      expect(reportHandledError).not.toHaveBeenCalled();
+    });
+
+    it('is counted once per agent per run, and leaves the late report for a real one a second after the prompt', async () => {
+      outcomeOf({ promptObservedAt: PROMPT_AT }, PROMPT_AT);
+      await vi.waitFor(() => expect(trackEvent).toHaveBeenCalledWith('app_error', COUNTED));
+      outcomeOf({ promptObservedAt: PROMPT_AT, id: 'session-2-long-id' }, PROMPT_AT);
+      await flushReportChain();
+      expect(vi.mocked(trackEvent).mock.calls.filter(([, properties]) => properties?.reason === 'id_with_first_prompt')).toHaveLength(1);
+
+      outcomeOf({ promptObservedAt: PROMPT_AT, id: 'session-3-long-id' }, PROMPT_AT + 1_000);
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ opening_prompt: 'command_line', after_prompt_s: '1-5' });
+    });
+
+    // Main reads the ids of a batch ahead of its events, so the prompt of the id's own turn is not on the row yet.
+    it('waits for the prompt that reaches the row just after the id, and reports when none does', async () => {
+      vi.useFakeTimers();
+      try {
+        const promptFollows = outcomeOf({}, PROMPT_AT);
+        promptFollows.promptObservedAt = PROMPT_AT + 400;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(trackEvent).toHaveBeenCalledWith('app_error', COUNTED);
+        expect(reportHandledError).not.toHaveBeenCalled();
+
+        outcomeOf({ id: 'session-2-long-id' }, PROMPT_AT);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ prompt_seen: 'no', after_prompt_s: 'none' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  // A typed opening is a prompt Kangentic typed, and its turn reaches the row like a command-line one.
+  describe('a late capture waiting for the prompt of a typed opening', () => {
+    const PROMPT_AT = STARTED_AT_MS + 60_000;
+    const lateByHook = { kind: 'late', capturedAfterMs: 60_000, capturedAt: PROMPT_AT, capturedBy: 'hook', filesystemScan: 'none' } as const;
+
+    it('holds its report for the prompt, and counts the id when the prompt lands with it', async () => {
+      vi.mocked(trackEvent).mockClear();
+      vi.useFakeTimers();
+      try {
+        const typed = session({ agentName: 'codex', resuming: false, openingPrompt: 'typed' });
+        noteSessionIdCaptureWindowPassed(typed, null);
+        reportSessionIdCaptureOutcome(typed.id, lateByHook, 'running');
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(reportHandledError).not.toHaveBeenCalled();
+
+        typed.promptObservedAt = PROMPT_AT + 400;
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(trackEvent).toHaveBeenCalledWith('app_error', expect.objectContaining({ reason: 'id_with_first_prompt', opening_prompt: 'typed' }));
+        expect(reportHandledError).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('hook_seen at the outcome', () => {
+    const confirmedCodex = { agentName: 'codex', hookTrust: 'confirmed', promptObservedAt: STARTED_AT_MS + 10_000 } as const satisfies Partial<ManagedSession>;
+
+    it('is yes for a hook that spoke after the window and before the outcome', async () => {
+      const target = session({ ...confirmedCodex, resuming: false });
+      noteSessionIdCaptureWindowPassed(target, null);
+      target.agentHookLineAt = STARTED_AT_MS + 41_000;
+      reportSessionIdCaptureOutcome(target.id, late, 'running');
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalled());
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ hook_seen: 'yes', hook_trust: 'confirmed' });
+      expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('hook_finding');
+    });
+
+    it.each([
+      ['a late id', late, null],
+      ['a conversation in the store', never, async () => 'present' as const],
+    ])('names trusted hooks that never spoke, given %s', async (_label, outcome, storeCheck) => {
+      await settle(confirmedCodex, outcome, storeCheck);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ hook_seen: 'no', hook_finding: 'trusted_never_spoke' });
+    });
+
+    it.each([
+      ['hooks not confirmed as trusted', { ...confirmedCodex, hookTrust: 'not_confirmed' } satisfies Partial<ManagedSession>, late],
+      ['no sign of a conversation', confirmedCodex, never],
+    ])('says nothing of the hooks for %s', async (_label, overrides, outcome) => {
+      await settle(overrides, outcome);
+      expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('hook_finding');
+    });
+
+    // The hook wrote its line and main never read it, so it did speak.
+    it('does not say the hooks never spoke when their events file holds a line', async () => {
+      const target = session({ ...confirmedCodex, resuming: false });
+      noteSessionIdCaptureWindowPassed(target, null, null, async () => 'events');
+      reportSessionIdCaptureOutcome(target.id, late, 'running');
+      await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalled());
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ hook_seen: 'no', hook_load: 'events' });
+      expect(reportHandledError.mock.calls[0][1]).not.toHaveProperty('hook_finding');
     });
   });
 
@@ -3190,7 +3455,7 @@ describe('the session id capture reports', () => {
       expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('on time by that output'));
 
       // Not spent on it: the same agent's id a minute after output it drew at 4 s still reports.
-      await settle(
+      await settleUnseenPrompt(
         { ...silentPrintRun, id: 'session-2-long-id', agentOutputAt: STARTED_AT_MS + 4_000 },
         capturedAt(STARTED_AT_MS + 64_000),
       );
@@ -3208,6 +3473,33 @@ describe('the session id capture reports', () => {
       });
     });
 
+    // A typed opening is a prompt that could change nothing here, as a command-line one is.
+    it('does not wait for the unseen prompt of a typed opening when the output already put the id on time', async () => {
+      const typed = session({ ...silentPrintRun, openingPrompt: 'typed', resuming: false, agentOutputAt: STARTED_AT_MS + 63_000 });
+      noteSessionIdCaptureWindowPassed(typed, null);
+      reportSessionIdCaptureOutcome(typed.id, capturedAt(STARTED_AT_MS + 64_000), 'running');
+      await flushReportChain();
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('on time by that output'));
+      expect(reportHandledError).not.toHaveBeenCalled();
+    });
+
+    // With no opening prompt, the first prompt may put the id on time by itself, which outranks the output.
+    it('still waits for the first prompt of a session with no opening prompt, even with the output on time', async () => {
+      vi.useFakeTimers();
+      try {
+        const untyped = session({ ...silentPrintRun, openingPrompt: 'none', resuming: false, agentOutputAt: STARTED_AT_MS + 63_000 });
+        noteSessionIdCaptureWindowPassed(untyped, null);
+        reportSessionIdCaptureOutcome(untyped.id, capturedAt(STARTED_AT_MS + 64_000), 'running');
+        await vi.advanceTimersByTimeAsync(100);
+        untyped.promptObservedAt = STARTED_AT_MS + 64_400;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining('on time by that output'));
+        expect(reportHandledError).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('tags a late id with no output seen as after_output_s none', async () => {
       await settle({ agentName: 'codex' }, { kind: 'late', capturedAfterMs: 64_000, capturedAt: STARTED_AT_MS + 64_000, capturedBy: 'hook', filesystemScan: 'none' });
       expect(reportHandledError.mock.calls[0][1]).toMatchObject({ after_output_s: 'none' });
@@ -3222,7 +3514,7 @@ describe('the session id capture reports', () => {
       await flushReportChain();
       expect(reportHandledError).not.toHaveBeenCalled();
 
-      await settle({ ...silentPrintRun, id: 'session-2-long-id', agentOutputAt: outputAt }, capturedAt(outputAt + 30_001));
+      await settleUnseenPrompt({ ...silentPrintRun, id: 'session-2-long-id', agentOutputAt: outputAt }, capturedAt(outputAt + 30_001));
       expect(reportHandledError).toHaveBeenCalledTimes(1);
       expect(reportHandledError.mock.calls[0][1]).toMatchObject({ after_output_s: '30-60' });
     });
@@ -3352,6 +3644,8 @@ describe('the session id capture reports', () => {
         session_status: 'exited',
         agent_ran_for_s: '15-30',
         agent_life_s: '15-30',
+        status_working: 'unknown',
+        screen_before_exit: 'unknown',
         // The DESKTOP-4Z shape: the PTY's stand-in for shell output is what said it ran.
         agent_ran_by: 'synthetic_event',
         user_input: 'no',
@@ -3723,9 +4017,31 @@ describe('the session id capture reports', () => {
         expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
       });
 
+      it('sends the launch report for one typed into whose status record never read working', async () => {
+        await settleRemovedAfterWindowExit({ hasUserInput: true, programStatus: { working: 'no', lastScreen: 'idle' } });
+        expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
+      });
+
+      it('keeps the capture report for an untouched one whose status record read working', async () => {
+        await settleRemovedAfterWindowExit({ programStatus: { working: 'yes', lastScreen: 'done' } });
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+      });
+
+      it('keeps the capture report for one that never worked but was stopped before the read', async () => {
+        await settleRemovedAfterWindowExit({ intentionalExit: true, programStatus: { working: 'no', lastScreen: 'idle' } });
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+      });
+
       it('sends no launch report for a late id behind the same exited screen', async () => {
-        await settleRemovedAfterWindowExit({}, 'absent', { outcome: late });
-        expect(sentNames()).not.toContain('AgentLaunchAgentExitedError');
+        // Its prompt is never seen, so the outcome waits 2 s for one.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          await settleRemovedAfterWindowExit({}, 'absent', { outcome: late });
+          await vi.advanceTimersByTimeAsync(2_000);
+          expect(sentNames()).toEqual(['AgentSessionIdCapturedLateError']);
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it('keeps the capture report when the agent was still running at the read', async () => {
@@ -3834,7 +4150,8 @@ describe('the session id capture reports', () => {
         reportSessionIdCaptureOutcome(held.id, options.outcome ?? atCeiling, options.status === undefined ? 'running' : options.status);
         await flushReportChain();
         await flushReportChain();
-        return { held, reads };
+        // A getter, so a caller that steps an outcome on reads the count as it then stands.
+        return { held, get reads() { return reads; } };
       }
 
       it('sends it to the launch report as never_started, with no capture report', async () => {
@@ -3939,8 +4256,16 @@ describe('the session id capture reports', () => {
       });
 
       it('reads once for a late id, which is no never-captured outcome', async () => {
-        const { reads } = await settleNeverRan({}, { outcome: late });
-        expect(reads).toBe(1);
+        // Its prompt is never seen, so the outcome waits 2 s for one.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          const settled = await settleNeverRan({}, { outcome: late });
+          await vi.advanceTimersByTimeAsync(2_000);
+          expect(sentNames()).toEqual(['AgentSessionIdCapturedLateError']);
+          expect(settled.reads).toBe(1);
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it('keeps the capture report when the read at the outcome found a clear Kangentic did not recognize', async () => {
@@ -3948,6 +4273,52 @@ describe('the session id capture reports', () => {
         expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
         expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_read: 'at_outcome', window_output_class: 'other' });
         expect(reportHandledError.mock.calls[0][1].clear_shape).not.toBe('none');
+      });
+
+      // Sentry DESKTOP-36 on 0.75.0: a workflow's Codex under zsh on Ubuntu 22.04. The event held only
+      // tags, so this print is a stand-in for them: a question from a startup file, under the rows it erased.
+      const zshQuestionUnderErasedRows = `${zshStillLoading}${'\x1b[K\r\n'.repeat(4)}Would you like to update the plugins? [Y/n] `;
+
+      it('sends it as never_started when the shell stopped at a question under rows it had erased', async () => {
+        const { readTags } = classifiedOutputOf(session({ agentName: 'codex', resuming: false }), zshQuestionUnderErasedRows);
+        expect(readTags).toMatchObject({ clear_shape: 'row_erases', other_unknown_by: 'no_handoff', newest_line: 'question' });
+
+        await settleNeverRan({ startPath: 'workflow' }, { outcomeText: zshQuestionUnderErasedRows });
+
+        expect(sentNames()).toEqual(['AgentLaunchNeverStartedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ stage: 'never_started', judge: 'id_ceiling', clear_shape: 'row_erases', newest_line: 'question' });
+      });
+
+      it('keeps the capture report for erased rows with no question after them, which can be a clear Kangentic does not know', async () => {
+        const erasedRowsThenText = `${zshStillLoading}${'\x1b[K\r\n'.repeat(4)}something the agent drew\r\n`;
+        expect(classifiedOutputOf(session(), erasedRowsThenText).readTags).toMatchObject({ clear_shape: 'row_erases', other_unknown_by: 'no_handoff' });
+
+        await settleNeverRan({}, { outcomeText: erasedRowsThenText });
+
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+      });
+
+      // Five Debian 12 events of 2026-12-24 (0.73.1, bash): the shell ran the line and Codex drew nothing.
+      it('keeps the capture report for a bash that ran the line and an agent that then drew nothing', async () => {
+        const bashRanTheLine = 'dev@host:~/project$ clear; codex\r\n\x1b[H\x1b[2J\x1b[3J';
+        expect(classifiedOutputOf(session(), bashRanTheLine).readTags).toMatchObject({ clear_shape: 'ed2', other_from: 'agent_running' });
+
+        // `agentOutputAt` stays unset, so the print alone decides.
+        await settleNeverRan({ shell: '/bin/bash' }, { outcomeText: bashRanTheLine });
+
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_read: 'at_outcome', clear_shape: 'ed2' });
+      });
+
+      it('keeps the capture report for a print that handed off to the agent and ends in a question', async () => {
+        const handedOffThenAsked = 'dev@host:~/project$ clear; codex\r\n\x1b[H\x1b[2J\x1b[3JWould you like to update the plugins? [Y/n] ';
+        const { readTags } = classifiedOutputOf(session(), handedOffThenAsked);
+        expect(readTags).toMatchObject({ clear_shape: 'ed2', other_from: 'agent_running' });
+
+        await settleNeverRan({ shell: '/bin/bash' }, { outcomeText: handedOffThenAsked });
+
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_read: 'at_outcome', clear_shape: 'ed2' });
       });
 
       it('keeps the capture report when the store holds a conversation', async () => {
@@ -4006,6 +4377,107 @@ describe('the session id capture reports', () => {
       expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
     });
 
+    // Sentry DESKTOP-36 on 0.74.0: a board Codex 0.179.0 under PowerShell 7 with its prompt on the
+    // command line, typed into, that ran for minutes and exited 0 by itself. It wrote no rollout and
+    // its own status record never read `working`, so no turn ran and there was no conversation.
+    describe('an agent that left without ever working (Sentry DESKTOP-36 on 0.74.0)', () => {
+      const leftUnused = {
+        agentCliVersion: '0.179.0 (Codex CLI)',
+        hasUserInput: true,
+        agentOutputAt: STARTED_AT_MS + 2_000,
+        agentRanBy: 'alt_screen',
+        exitedAt: STARTED_AT_MS + 185_000,
+        exitCode: 0,
+        programStatus: { working: 'no', lastScreen: 'idle' },
+      } satisfies Partial<ManagedSession>;
+      const printed = { readOutput: async () => 'something Codex printed before it left\r\n' };
+
+      it('goes to the launch report, and says what screen was up', async () => {
+        await settleAtCeiling(leftUnused, printed);
+        expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({
+          stage: 'agent_exited',
+          cause: 'no_conversation',
+          user_input: 'yes',
+          agent_life_s: '60-300',
+          exit_code: '0',
+          output_class: 'other',
+          status_working: 'no',
+          screen_before_exit: 'idle',
+        });
+      });
+
+      // The sweep retires a shell whose agent is gone, and masks its exit code to 0.
+      it('goes there when the sweep retired its shell', async () => {
+        await settleAtCeiling({ ...leftUnused, intentionalExit: true, overrideExitCode: 0 }, printed);
+        expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
+      });
+
+      it('names the startup dialog it left from', async () => {
+        await settleAtCeiling({ ...leftUnused, programStatus: { working: 'no', lastScreen: 'trust_prompt' } }, printed);
+        expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ status_working: 'no', screen_before_exit: 'trust_prompt' });
+      });
+
+      // Quit while it still loads, Codex 0.179.0 writes no record at all. A version known to write one
+      // for every turn ran none, so its silence is the same proof.
+      const quitWhileLoading = {
+        ...leftUnused,
+        agentParser: new CodexAdapter() as unknown as AgentParser,
+        programStatus: { working: 'no_records', lastScreen: 'unknown' },
+      } satisfies Partial<ManagedSession>;
+
+      it('goes there with no record at all from a version that writes one for every turn', async () => {
+        await settleAtCeiling(quitWhileLoading, printed);
+        expect(sentNames()).toEqual(['AgentLaunchAgentExitedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ status_working: 'no_records', screen_before_exit: 'unknown' });
+      });
+
+      it.each<[string, string | null]>([
+        ['too old to write them', '0.170.0'],
+        ['with no known version', null],
+      ])('keeps the capture report when no record came from a Codex %s', async (_label, agentCliVersion) => {
+        await settleAtCeiling({ ...quitWhileLoading, agentCliVersion }, printed);
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+      });
+
+      // Every other answer is a missed id, or not proof that there was nothing to miss.
+      it.each<[string, Partial<ManagedSession>, SessionIdStoreEvidence | 'unknown']>([
+        ['its record did read working', { programStatus: { working: 'yes', lastScreen: 'idle' } }, 'absent'],
+        ['no record came and its adapter does not promise any', { programStatus: { working: 'no_records', lastScreen: 'unknown' } }, 'absent'],
+        ['nothing read its records', { programStatus: undefined }, 'absent'],
+        ['its store holds a conversation', {}, 'present'],
+        ['its store could not be read', {}, 'unknown'],
+        ['a prompt was seen', { promptObservedAt: STARTED_AT_MS + 20_000 }, 'absent'],
+        ['Kangentic suspended it', { intentionalExit: true }, 'absent'],
+      ])('keeps the capture report as an error when %s', async (_label, overrides, store) => {
+        await settleAtCeiling({ ...leftUnused, ...overrides }, { ...printed, store });
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+        expect(reportHandledError.mock.calls[0][4]).toBe('error');
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({
+          status_working: (overrides.programStatus ?? ('programStatus' in overrides ? { working: 'unknown' } : leftUnused.programStatus)).working,
+        });
+      });
+
+      // Someone opened it, typed /quit and left. Nothing was asked of it, so nothing went wrong.
+      it('sends nothing for one started with no opening prompt', async () => {
+        await settleAtCeiling({ ...leftUnused, openingPrompt: 'none' }, printed);
+        expect(reportHandledError).not.toHaveBeenCalled();
+      });
+
+      it('keeps the capture report when no filesystem scan looked', async () => {
+        await settleAtCeiling(leftUnused, { ...printed, outcome: { ...atCeiling, filesystemScan: 'none' } });
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+      });
+
+      // A turn that ran made a conversation, so an exit seconds later still lost its id.
+      it('keeps the capture report for a session that worked and was gone inside a minute', async () => {
+        await settleAtCeiling({ programStatus: { working: 'yes', lastScreen: 'done' } }, printed);
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ status_working: 'yes', screen_before_exit: 'done' });
+      });
+    });
+
     // Sentry DESKTOP-36 on 0.64.0: a Codex dead at start whose shell the sweep retired
     // measured past the minute, because the shell's repaints kept its last output moving.
     describe('a death at start the minute missed (Sentry DESKTOP-36)', () => {
@@ -4039,6 +4511,14 @@ describe('the session id capture reports', () => {
           agent_life_s: '60-300',
           agent_ran_for_s: '60-300',
         });
+      });
+
+      // A turn that ran made a conversation, so a failure's words on screen do not end it at start.
+      it('keeps the capture report, with the identified class, when its status record read working', async () => {
+        await settleAtCeiling({ ...sweptLate, programStatus: { working: 'yes', lastScreen: 'done' } }, { readOutput: async () => cmdCannotFindThePath });
+
+        expect(sentNames()).toEqual(['AgentSessionIdNotCapturedError']);
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_class: 'no_such_file', status_working: 'yes' });
       });
 
       it('still reads the output of an agent whose capture report is spent', async () => {
@@ -5205,6 +5685,28 @@ describe('the session id capture reports', () => {
           expect(reportHandledError).toHaveBeenCalledTimes(1);
           expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_class: 'startup_screen', startup_screen: 'hooks_review' });
           expect(countedBehindScreen()).toEqual([]);
+        });
+
+        // Answering the screen lets the prompt and the id through together, which is also the
+        // shape of a slow first turn. Counting it would hide that our own trust did not take.
+        it('still sends when the prompt and the id came together once that screen was answered', async () => {
+          const answered = session({ resuming: false, ...codexSession, openingPrompt: 'command_line', hookTrust: 'not_confirmed' });
+          noteSessionIdCaptureWindowPassed(answered, null, null, null, { readOutput: async () => hooksReviewScreen });
+          answered.promptObservedAt = lateByHook.capturedAt;
+          reportSessionIdCaptureOutcome(answered.id, lateByHook, 'running');
+          await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+          expect(reportHandledError.mock.calls[0][1]).toMatchObject({ after_prompt_s: '<1', startup_screen: 'hooks_review' });
+        });
+
+        // The prompt had gone through by the read, so the screen did not hold the id: not our trust failing.
+        it('counts a late id that landed with its first prompt when the prompt was through before that screen was read', async () => {
+          vi.mocked(trackEvent).mockClear();
+          const throughAlready = session({ resuming: false, ...codexSession, openingPrompt: 'command_line', hookTrust: 'not_confirmed', promptObservedAt: lateByHook.capturedAt });
+          noteSessionIdCaptureWindowPassed(throughAlready, null, null, null, { readOutput: async () => hooksReviewScreen });
+          reportSessionIdCaptureOutcome(throughAlready.id, lateByHook, 'running');
+          await vi.waitFor(() => expect(trackEvent).toHaveBeenCalledWith('app_error', expect.objectContaining({ reason: 'id_with_first_prompt' })));
+          await flushReportChain();
+          expect(reportHandledError).not.toHaveBeenCalled();
         });
       });
 

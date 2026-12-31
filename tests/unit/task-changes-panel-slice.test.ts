@@ -15,11 +15,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // (session-store's create() runs before this slice's export is defined). The app
 // is unaffected (it enters via session-store, which defines all slices before
 // create()); mocking project-store here keeps the slice a leaf for the test.
+const openProject = vi.hoisted(() => ({ value: null as { id: string } | null }));
 vi.mock('../../src/renderer/stores/project-store', () => ({
-  useProjectStore: { getState: () => ({ currentProject: null }) },
+  useProjectStore: { getState: () => ({ currentProject: openProject.value }) },
 }));
-import { createTaskChangesPanelSlice, commandTerminalChangesEntityId } from '../../src/renderer/stores/session-store/task-changes-panel-slice';
+import { createTaskChangesPanelSlice, commandTerminalChangesEntityId, flushDetailViewSave } from '../../src/renderer/stores/session-store/task-changes-panel-slice';
 import type { TaskChangesPanelSlice } from '../../src/renderer/stores/session-store/task-changes-panel-slice';
+import type { BrowserOffscreenSurface } from '../../src/shared/types';
 
 // ---------------------------------------------------------------------------
 // Minimal store harness
@@ -208,7 +210,7 @@ describe('toggleBrowserOpen', () => {
   });
 
   // The renderer's "a browser guest is alive for this task" fact, published by
-  // the pane on register / unregister. The pill dot, the card globe, and the
+  // the pane on register / unregister. The pill's badge, the card globe, and the
   // kebab's Close all read it, and Close needs the id to retire the handle.
   describe('browser guest map', () => {
     it('starts empty and records a guest per task', () => {
@@ -289,6 +291,40 @@ describe('toggleBrowserOpen', () => {
       expect(getState().changesOpenTasks).toBe(afterClose);
 
       setTimeoutSpy.mockRestore();
+    });
+  });
+
+  // A close main pushes can name a task of a project the user has switched away from (#1518).
+  describe("setBrowserOpen's project for the saved view", () => {
+    const setDetailViewState = vi.fn(async () => undefined);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      setDetailViewState.mockClear();
+      openProject.value = { id: 'open-project' };
+      vi.stubGlobal('window', { electronAPI: { tasks: { setDetailViewState } } });
+    });
+
+    afterEach(() => {
+      openProject.value = null;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    it.each([
+      ['the project it is given', { projectId: 'other-project' }, 'other-project'],
+      ['the open project when given none', undefined, 'open-project'],
+    ])('saves under %s', async (_label, options, projectId) => {
+      const taskId = `task-save-${projectId}`;
+      const { actions } = createTestStore();
+      actions.setBrowserOpen(taskId, true);
+      await flushDetailViewSave(taskId);
+      setDetailViewState.mockClear();
+
+      actions.setBrowserOpen(taskId, false, options);
+      await flushDetailViewSave(taskId);
+
+      expect(setDetailViewState.mock.calls).toEqual([[taskId, expect.anything(), projectId]]);
     });
   });
 
@@ -410,6 +446,11 @@ describe('requestBrowserNavigate', () => {
   });
 });
 
+/** Main's push: every id holds an offscreen page, and an agent drives the ones in `drivenTaskIds`. */
+function offscreenPush(taskIds: string[], drivenTaskIds: string[] = []): BrowserOffscreenSurface[] {
+  return taskIds.map((taskId) => ({ taskId, driving: drivenTaskIds.includes(taskId) }));
+}
+
 describe('setBrowserOffscreenTasks', () => {
   it('starts with an empty offscreen set', () => {
     const { getState } = createTestStore();
@@ -420,7 +461,7 @@ describe('setBrowserOffscreenTasks', () => {
     const { actions, getState } = createTestStore();
     const before = getState().browserOffscreenTasks;
 
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
 
     expect(getState().browserOffscreenTasks).not.toBe(before);
     expect(getState().browserOffscreenTasks).toEqual(new Set(['task-1', 'task-2']));
@@ -434,10 +475,10 @@ describe('setBrowserOffscreenTasks', () => {
     // this assertion fail, because `afterFirstPush` would then be a distinct
     // object from the state read after the second, identical push.
     const { actions, getState } = createTestStore();
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
     const afterFirstPush = getState().browserOffscreenTasks;
 
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
 
     expect(getState().browserOffscreenTasks).toBe(afterFirstPush);
     expect(getState().browserOffscreenTasks).toEqual(new Set(['task-1', 'task-2']));
@@ -445,20 +486,20 @@ describe('setBrowserOffscreenTasks', () => {
 
   it('treats a reordered but membership-identical push as unchanged', () => {
     const { actions, getState } = createTestStore();
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
     const before = getState().browserOffscreenTasks;
 
-    actions.setBrowserOffscreenTasks(['task-2', 'task-1']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-2', 'task-1']));
 
     expect(getState().browserOffscreenTasks).toBe(before);
   });
 
   it('replaces the set on a genuine membership change even when the pushed length matches', () => {
     const { actions, getState } = createTestStore();
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
     const before = getState().browserOffscreenTasks;
 
-    actions.setBrowserOffscreenTasks(['task-1', 'task-3']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-3']));
 
     expect(getState().browserOffscreenTasks).not.toBe(before);
     expect(getState().browserOffscreenTasks).toEqual(new Set(['task-1', 'task-3']));
@@ -466,20 +507,46 @@ describe('setBrowserOffscreenTasks', () => {
 
   it('a duplicate entry can fool the size-based guard into an equal-membership match', () => {
     // Pinning the real behavior, not the intended one: the guard compares
-    // current.size to taskIds.length, so a push that drops one member but
+    // the held size to the pushed length, so a push that drops one member but
     // duplicates another to the same length reads as unchanged and is
     // silently skipped. Main always pushes the whole real set with no
     // duplicates (see the field comment), so this path is not expected to be
     // hit in production, but a future change to the guard's shape should be a
     // deliberate decision against this pinned case, not a silent regression.
     const { actions, getState } = createTestStore();
-    actions.setBrowserOffscreenTasks(['task-1', 'task-2']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
     const before = getState().browserOffscreenTasks;
 
-    actions.setBrowserOffscreenTasks(['task-1', 'task-1']);
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-1']));
 
     expect(getState().browserOffscreenTasks).toBe(before);
     expect(getState().browserOffscreenTasks.has('task-2')).toBe(true);
+  });
+
+  it('follows both edges of a drive without touching the set every card reads', () => {
+    // A push arrives on each edge of a tool call. A new `browserOffscreenTasks` on
+    // either would re-render the whole board for a badge only a task window draws.
+    const { actions, getState } = createTestStore();
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
+    const membership = getState().browserOffscreenTasks;
+    expect(getState().browserOffscreenDrivenTasks.size).toBe(0);
+
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2'], ['task-2']));
+    expect(getState().browserOffscreenDrivenTasks).toEqual(new Set(['task-2']));
+    expect(getState().browserOffscreenTasks).toBe(membership);
+
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1', 'task-2']));
+    expect(getState().browserOffscreenDrivenTasks.size).toBe(0);
+    expect(getState().browserOffscreenTasks).toBe(membership);
+  });
+
+  it('drops the drive with a page that closes in the middle of one', () => {
+    // The closing guest sends no end edge, so the set itself has to end it.
+    const { actions, getState } = createTestStore();
+    actions.setBrowserOffscreenTasks(offscreenPush(['task-1'], ['task-1']));
+    actions.setBrowserOffscreenTasks([]);
+    expect(getState().browserOffscreenTasks.size).toBe(0);
+    expect(getState().browserOffscreenDrivenTasks.size).toBe(0);
   });
 });
 
@@ -496,7 +563,7 @@ describe('loadBrowserOffscreenTasks', () => {
     vi.stubGlobal('window', {
       electronAPI: {
         browser: {
-          getOffscreenSurfaces: vi.fn().mockResolvedValue(['task-1', 'task-2']),
+          getOffscreenSurfaces: vi.fn().mockResolvedValue(offscreenPush(['task-1', 'task-2'])),
         },
       },
     });

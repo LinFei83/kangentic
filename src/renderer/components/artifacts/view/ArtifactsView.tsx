@@ -14,11 +14,13 @@ import { ipcFailureToastFields } from '../../../lib/ipc-error';
 import { formatBytes } from '../../../lib/format-bytes';
 import { ConfirmDialog } from '../../dialogs/ConfirmDialog';
 import { THEME_BASES, type ArtifactBoardSize, type ArtifactSendInput, type ArtifactSendResult, type LocalArtifact, type Task } from '../../../../shared/types';
-import { MOUSE_BACK_BUTTON, MOUSE_FORWARD_BUTTON, type ArtifactPickedElement, type ViewerFit, type ViewerInsets, type ViewerMark, type ViewerMarkPlaces, type ViewerPoint, type ViewerPressedTool, type ViewerRect, type ViewerTool, type ViewerToolKeys, type ViewerVersionRef, type ViewerViewState } from '../../../../shared/artifacts/artifact-viewer-protocol';
+import { MOUSE_BACK_BUTTON, MOUSE_FORWARD_BUTTON, type ArtifactPickedElement, type ViewerFit, type ViewerInsets, type ViewerMark, type ViewerMarkPlaces, type ViewerPoint, type ViewerPressedTool, type ViewerRect, type ViewerTool, type ViewerToolKeys, type ViewerVersionRef, type ViewerViewState, type ViewerZoomKey } from '../../../../shared/artifacts/artifact-viewer-protocol';
 import { ArtifactViewerFrame, type ArtifactViewerHandle } from './ArtifactViewerFrame';
 import { ArtifactsOverview } from './ArtifactsOverview';
 import { ArtifactSourceIcon } from './ArtifactCard';
 import { ArtifactAgentDrawer } from './ArtifactAgentDrawer';
+import { DesignerDots, DesignerEdge } from './DesignerSign';
+import { useDesignerState } from '../artifact-agent-state';
 import { ArtifactNotesPanel } from './ArtifactNotesPanel';
 import { ArtifactTimeline } from './ArtifactTimeline';
 import { useArtifactTimeline } from './use-artifact-timeline';
@@ -31,11 +33,11 @@ import { EMPTY_NOTES_DRAFT, MAX_VIEW_IMAGES, addImageNote, addNote, addStroke, c
 import { escapeOwnedElsewhere } from '../../../utils/escape-ownership';
 import { motionReduced } from '../../../utils/motion-reduced';
 import { isAnyOverlayOpen } from '../../../utils/overlay-gate';
+import { focusIsInTypingSurface } from '../../../utils/terminal-arrival-focus';
 import { ArtifactPublishButton, usePublishButtonState } from './ArtifactPublishButton';
 import { ArtifactNameMenu, ArtifactVersionMenu, type ArtifactDeleteRequest } from './ArtifactVersionMenu';
 import { LinkOpeningView } from './LinkOpeningView';
 import { ArtifactPill, FloatingRow, PillDivider } from './FloatingPill';
-import { PILL_CLASS } from './floating-pill-classes';
 import { artifactBytes, buildingVersionOf, linkName, shownVersion, versionsBytes } from './artifacts-view-model';
 import { latestVersion, neverCopied, shownPdf, versionRevision, versionsBefore } from '../../../../shared/artifacts/local-artifacts';
 import { openInDefaultBrowser } from './open-in-default-browser';
@@ -43,7 +45,7 @@ import { ArtifactsIntroCard } from './ArtifactsIntroCard';
 import { ZoomControl } from './ZoomControl';
 import { AgentBackButton } from './AgentBackButton';
 import { ArtifactToolbar } from './ArtifactToolbar';
-import { ARTIFACT_TOOL_KEYS, nextArtifactTool, readArtifactTool, storeArtifactTool } from './artifact-tool-choice';
+import { ARTIFACT_TOOL_KEYS, ARTIFACT_ZOOM_KEYS, nextArtifactTool, readArtifactTool, storeArtifactTool } from './artifact-tool-choice';
 import { effectiveCombo } from '../../../../shared/keybindings/keybindings';
 import { IS_MAC } from '../../../utils/keybindings';
 import { CANVAS_DOTS } from './canvas-dots';
@@ -59,6 +61,8 @@ interface ArtifactsViewProps {
   ownsKeys: boolean;
   /** Put the view away and show the task's agent: the title bar's Artifacts toggle, shared so the two cannot differ. */
   onShowAgent: () => void;
+  /** Close the task's own popped-out window, asking about unsaved edits first. Absent on the board, where Escape never closes the window. */
+  onCloseWindow?: () => void;
   /** A person's toggle slides the view in or away (#1489 F1); anything else shows it flat. */
   motion?: ArtifactsViewMotion | null;
   /** The slide ended, or its fallback timer did. */
@@ -113,7 +117,7 @@ function useBuildingEnd(projectId: string, taskId: string) {
  * every linked artifact, or one local artifact in the canvas viewer with its
  * version menu. It covers the task window's body.
  */
-export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent, motion = null, onMotionEnd }: ArtifactsViewProps) {
+export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent, onCloseWindow, motion = null, onMotionEnd }: ArtifactsViewProps) {
   const key = localArtifactsKey(projectId, task.id);
   const entry = useLocalArtifactsStore((state) => state.byKey[key]);
   const selectedId = useSessionStore((state) => state.artifactsSelected[task.id] ?? null);
@@ -182,6 +186,10 @@ export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent,
   }, [select, selectedId]);
 
   const agentButton = <AgentBackButton taskId={task.id} onShowAgent={onShowAgent} />;
+  const designerWorking = useDesignerState(projectId, task.id) === 'working';
+  // Mounted only on screen, so a window shown again has the sign at once, and a hidden one moves nothing.
+  const designerEdge = showing ? <DesignerEdge working={designerWorking} /> : null;
+  const designerDots = showing ? <DesignerDots working={designerWorking} /> : null;
 
   return (
     <div
@@ -216,6 +224,8 @@ export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent,
           copy={openingLink.copy}
           onBack={goBack}
           agentButton={agentButton}
+          designerDots={designerDots}
+          designerEdge={designerEdge}
         />
       ) : selected ? (
         <ArtifactDetail
@@ -227,15 +237,18 @@ export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent,
           ownsKeys={ownsKeys}
           themeName={themeName}
           building={building && building.artifactId === selected.id ? building : null}
-          initialView={savedPlace && savedPlace.artifactId === selected.id ? { x: savedPlace.x, y: savedPlace.y, zoom: savedPlace.zoom, ...(savedPlace.fit ? { fit: savedPlace.fit } : {}) } : null}
+          initialView={savedPlace && savedPlace.artifactId === selected.id ? { x: savedPlace.x, y: savedPlace.y, zoom: savedPlace.zoom, ...(savedPlace.fit ? { fit: savedPlace.fit } : {}), ...(savedPlace.fitBoard ? { fitBoard: savedPlace.fitBoard } : {}), ...(savedPlace.restBoard ? { restBoard: savedPlace.restBoard } : {}) } : null}
           onView={(view) => setPlace(task.id, { artifactId: selected.id, ...view })}
           onBack={goBack}
           agent={artifactAgent}
           agentButton={agentButton}
           onShowAgent={onShowAgent}
+          onCloseWindow={onCloseWindow}
+          designerWorking={designerWorking}
+          designerEdge={designerEdge}
         />
       ) : (
-        <>
+        <div className="relative flex min-h-0 flex-1 flex-col">
           <ArtifactsOverview
             task={task}
             projectId={projectId}
@@ -244,10 +257,12 @@ export function ArtifactsView({ task, projectId, showing, ownsKeys, onShowAgent,
             artifacts={artifacts}
             failed={entry?.failed ?? false}
             onOpen={select}
+            designerDots={designerDots}
           />
+          {designerEdge}
           {/* The overview has no pills of its own; the way back to the agent stays on screen. */}
           <FloatingRow left={null} right={agentButton} />
-        </>
+        </div>
       )}
       <ArtifactAgentDrawer
         projectId={projectId}
@@ -277,9 +292,14 @@ interface ArtifactDetailProps {
   agentButton: ReactNode;
   /** The same way back, for the shortcut the canvas passes on. */
   onShowAgent: () => void;
+  /** Close the popped-out window, for an Escape on the canvas with nothing left to undo. */
+  onCloseWindow?: () => void;
+  designerWorking: boolean;
+  /** The sign that the Designer works, around the canvas. */
+  designerEdge: ReactNode;
 }
 
-function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeName, building, initialView, onView, onBack, agent, agentButton, onShowAgent }: ArtifactDetailProps) {
+function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeName, building, initialView, onView, onBack, agent, agentButton, onShowAgent, onCloseWindow, designerWorking, designerEdge }: ArtifactDetailProps) {
   const { t } = useLingui();
   const [picked, setPicked] = useState<ViewerVersionRef | null>(null);
   // The task header's pop-out opens on this version too.
@@ -307,7 +327,10 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
   const hasAgent = agent.available;
   // Draw, Select or neither, kept as the person last left it.
   const [tool, setTool] = useState(readArtifactTool);
+  // The newest choice, for two presses the canvas passes on before one render.
+  const toolRef = useRef(tool);
   const chooseTool = useCallback((next: ViewerTool) => {
+    toolRef.current = next;
     setTool(next);
     storeArtifactTool(next);
   }, []);
@@ -350,16 +373,6 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
     if (!timelineOpen && latest !== null && (lastLatestRef.current === null || latest > lastLatestRef.current)) setPicked(null);
     lastLatestRef.current = latest;
   }, [latest, timelineOpen]);
-
-  // A turn that ended with no new version says so, in place of the version it promised, until one is saved.
-  // Adjusted while rendering, when the building state changes, rather than in an effect.
-  const [noVersionAfter, setNoVersionAfter] = useState<number | null>(null);
-  const [previousBuilding, setPreviousBuilding] = useState(building);
-  if (previousBuilding !== building) {
-    setPreviousBuilding(building);
-    if (building) setNoVersionAfter(null);
-    else if (previousBuilding && (latest ?? 0) <= (previousBuilding.latestAtSend ?? 0)) setNoVersionAfter(latest ?? 0);
-  }
 
   // Leaving a link's live site copies the Original again, until v1 freezes it (#1370 [41]). One
   // an agent captured is frozen from the start.
@@ -414,7 +427,13 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
   // The text at the waiting mark, the note its mark reopened, and the message: each its own field.
   // Kept as it is typed: a move closes the view whatever is being typed (#1458), and a quit does too.
   const [keptText] = useState(() => useSessionStore.getState().artifactsTyped[taskId]?.[artifactId]);
-  const [markText, setMarkText] = useState(keptText?.markText ?? '');
+  const [markText, setMarkTextState] = useState(keptText?.markText ?? '');
+  // The newest text at the waiting mark, as `toolRef` is the newest tool.
+  const markTextRef = useRef(markText);
+  const setMarkText = useCallback((next: string) => {
+    markTextRef.current = next;
+    setMarkTextState(next);
+  }, []);
   const [editing, setEditing] = useState(keptText?.editing ?? null);
   const [markCount, setMarkCount] = useState(0);
   const [message, setMessage] = useState(keptText?.message ?? '');
@@ -483,6 +502,15 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
     setMarkText('');
     setDraft(clearPending(currentDraft()));
     viewerRef.current?.focus();
+  };
+  // Turning a tool off, or swapping it for the other, drops a waiting mark with nothing typed at
+  // it, as a missed click does, so its empty field never stays asking for a note (#1508).
+  const switchTool = (next: ViewerTool) => {
+    if (next !== toolRef.current && currentDraft().pending && !editing && markTextRef.current.trim() === '') {
+      setMarkText('');
+      setDraft(clearPending(currentDraft()));
+    }
+    chooseTool(next);
   };
   const onMark = (number: number) => {
     const next = clearPending(keepTyped());
@@ -689,16 +717,73 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
   // Looking through versions, nothing is marked or sent.
   const takesNotes = hasAgent && !timelineOpen;
 
-  // 1, 2 and 3 work the toolbar while the canvas is up and nothing takes text (#1370 [82]). The
+  // 1 and 2 work the toolbar while the canvas is up and nothing takes text (#1370 [82]). The
   // canvas is a page of its own, so it passes on the combos it is sent, which follow a rebind.
-  const toolsUp = showing && ownsKeys && takesNotes && !pdfShowing;
-  const pressTool = (pressed: ViewerPressedTool) => chooseTool(nextArtifactTool(tool, pressed));
-  const toolKeyOptions = {
-    enabled: toolsUp,
-    when: (event: KeyboardEvent | PointerEvent) => event instanceof KeyboardEvent && !event.repeat && !escapeOwnedElsewhere(event) && !isAnyOverlayOpen(),
+  const toolsUsable = showing && takesNotes && !pdfShowing;
+  const toolsUp = toolsUsable && ownsKeys;
+  const pressTool = (pressed: ViewerPressedTool) => switchTool(nextArtifactTool(toolRef.current, pressed));
+  const canvasKeyFree = (event: KeyboardEvent | PointerEvent) =>
+    event instanceof KeyboardEvent && !event.repeat && !escapeOwnedElsewhere(event) && !isAnyOverlayOpen();
+  // Escape turns the lit tool off, as its hotkey does (#1539). A note typed at the waiting mark goes
+  // first, on a press of its own, and its mark and the tool stay. Answers whether it did either. It
+  // never asks `ownsKeys`: a click on the canvas does not focus its task window, and the app's own
+  // listener below is up only in the window that owns the keys.
+  const escapeTool = (): boolean => {
+    if (!toolsUsable || toolRef.current === 'none') return false;
+    if (currentDraft().pending && !editing && markTextRef.current.trim() !== '') {
+      setMarkText('');
+    } else {
+      switchTool('none');
+    }
+    return true;
   };
+  const undoOnCanvas = (): boolean => escapeTool() || (viewerRef.current?.leaveLive() ?? false);
+  // Escape pressed on the canvas, which the app's own listeners never hear. A live board's page can
+  // forge its own, so one never reaches past a field that has the keyboard and never closes the window.
+  const onCanvasEscape = (fromBoard: boolean) => {
+    if (fromBoard && focusIsInTypingSurface()) return;
+    if (isAnyOverlayOpen() || document.querySelector('[data-dismissable-layer]')) {
+      // A press on the canvas leaves an open menu up. Its own Escape closes it first.
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return;
+    }
+    if (!undoOnCanvas() && !fromBoard) onCloseWindow?.();
+  };
+  // Escape pressed in the app, after a click on the toolbar say. It is the in-gesture shape in
+  // keybindings-registry.md: capture phase, so the press that turns a tool off does not also close a
+  // popped-out window. With nothing to undo the key goes on.
+  const undoOnCanvasRef = useRef(undoOnCanvas);
+  useEffect(() => { undoOnCanvasRef.current = undoOnCanvas; });
+  const escapeUp = showing && ownsKeys && !timelineOpen;
+  useEffect(() => {
+    if (!escapeUp) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || escapeOwnedElsewhere(event) || isAnyOverlayOpen()) return;
+      // Held down, it is one press. It never runs on to the next thing.
+      if (!event.repeat && !undoOnCanvasRef.current()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [escapeUp]);
+  const toolKeyOptions = { enabled: toolsUp, when: canvasKeyFree };
   useKeybinding(ARTIFACT_TOOL_KEYS.draw, () => pressTool('draw'), toolKeyOptions);
   useKeybinding(ARTIFACT_TOOL_KEYS.select, () => pressTool('select'), toolKeyOptions);
+  // 3, 4 and 5 work the zoom control (#1523 F1) wherever it shows: the Timeline open, or no agent, too.
+  const zoomKeysUp = showing && ownsKeys && !pdfShowing;
+  // What a press on that part of the control does, which turns a lit fit off.
+  const pressZoom = (pressed: ViewerZoomKey) => {
+    if (pressed === 'reset' || fit === pressed) viewerRef.current?.reset();
+    else if (pressed === 'width') viewerRef.current?.fitWidth();
+    else viewerRef.current?.fitView();
+  };
+  const zoomKeyOptions = { enabled: zoomKeysUp, when: canvasKeyFree };
+  useKeybinding(ARTIFACT_ZOOM_KEYS.reset, () => pressZoom('reset'), zoomKeyOptions);
+  // Ctrl+0 too, as on the overview and inside the canvas page.
+  useKeybinding('browser.zoomReset', () => pressZoom('reset'), zoomKeyOptions);
+  useKeybinding(ARTIFACT_ZOOM_KEYS.width, () => pressZoom('width'), zoomKeyOptions);
+  useKeybinding(ARTIFACT_ZOOM_KEYS.view, () => pressZoom('view'), zoomKeyOptions);
   const hotkeyOverrides = useConfigStore((state) => state.globalConfig.hotkeyOverrides);
   // The view's own toggle works whenever the window has the keyboard, tools or not (#1489 E1).
   const toggleKeysUp = showing && ownsKeys;
@@ -707,13 +792,18 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
       draw: effectiveCombo(ARTIFACT_TOOL_KEYS.draw, hotkeyOverrides),
       select: effectiveCombo(ARTIFACT_TOOL_KEYS.select, hotkeyOverrides),
     } : {},
+    zoom: zoomKeysUp ? {
+      reset: effectiveCombo(ARTIFACT_ZOOM_KEYS.reset, hotkeyOverrides),
+      width: effectiveCombo(ARTIFACT_ZOOM_KEYS.width, hotkeyOverrides),
+      view: effectiveCombo(ARTIFACT_ZOOM_KEYS.view, hotkeyOverrides),
+    } : {},
     toggleView: toggleKeysUp ? effectiveCombo('taskDetail.toggleArtifacts', hotkeyOverrides) || undefined : undefined,
     isMac: IS_MAC,
-  }), [toolsUp, toggleKeysUp, hotkeyOverrides]);
+  }), [toolsUp, zoomKeysUp, toggleKeysUp, hotkeyOverrides]);
   // Play hands the page its input, so a lit tool goes off with it (#1489); lighting one again
   // marks the playing page where it is.
   const onLiveChange = (board: number | null) => {
-    if (board !== null && tool !== 'none') chooseTool('none');
+    if (board !== null && tool !== 'none') switchTool('none');
   };
   const insets = useMemo(() => {
     const closed = pdfShowing ? PDF_INSETS : VIEWER_INSETS;
@@ -722,40 +812,31 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
   const editingNumber = editing ? draft.notes.findIndex((note) => note.id === editing.noteId) + 1 : 0;
 
   const pill = (
-    <>
-      <ArtifactPill onBack={onBack}>
-        <ArtifactNameMenu
-          name={artifact.name}
-          icon={<ArtifactSourceIcon url={artifact.original?.url ?? null} />}
-          onOpenInBrowser={() => void openInDefaultBrowser(projectId, task.id, artifact, t`Couldn't open the artifact`, shown ?? undefined)}
-          onDelete={() => setPendingDelete({ kind: 'artifact' })}
-          confirming={pendingDelete?.kind === 'artifact'}
+    <ArtifactPill onBack={onBack}>
+      <ArtifactNameMenu
+        name={artifact.name}
+        icon={<ArtifactSourceIcon url={artifact.original?.url ?? null} />}
+        onOpenInBrowser={() => void openInDefaultBrowser(projectId, task.id, artifact, t`Couldn't open the artifact`, shown ?? undefined)}
+        onDelete={() => setPendingDelete({ kind: 'artifact' })}
+        confirming={pendingDelete?.kind === 'artifact'}
+      />
+      {(editButton || artifact.versions.length > 0 || buildingVersion !== null) && <PillDivider />}
+      {editButton}
+      {(artifact.versions.length > 0 || buildingVersion !== null) && (
+        <ArtifactVersionMenu
+          artifact={artifact}
+          shown={shown}
+          onPick={(version) => {
+            const stop = timeline.stops.findIndex((entry) => entry.version === version);
+            if (timelineOpen && stop !== -1) timeline.stepTo(stop);
+            else setPicked(version);
+          }}
+          onDelete={setPendingDelete}
+          confirming={pendingDelete !== null && pendingDelete.kind !== 'artifact'}
+          building={buildingVersion}
         />
-        {(editButton || artifact.versions.length > 0 || buildingVersion !== null) && <PillDivider />}
-        {editButton}
-        {(artifact.versions.length > 0 || buildingVersion !== null) && (
-          <ArtifactVersionMenu
-            artifact={artifact}
-            shown={shown}
-            onPick={(version) => {
-              const stop = timeline.stops.findIndex((entry) => entry.version === version);
-              if (timelineOpen && stop !== -1) timeline.stepTo(stop);
-              else setPicked(version);
-            }}
-            onDelete={setPendingDelete}
-            confirming={pendingDelete !== null && pendingDelete.kind !== 'artifact'}
-            building={buildingVersion}
-          />
-        )}
-      </ArtifactPill>
-      {noVersionAfter !== null && (latest ?? 0) <= noVersionAfter && !building && (
-        <div className={`${PILL_CLASS} mt-1.5 w-fit`}>
-          <span className="truncate px-1.5 py-0.5 text-xs text-danger" role="status" data-testid="artifacts-view-no-version">
-            <Trans>The agent's turn ended without saving a version.</Trans>
-          </span>
-        </div>
       )}
-    </>
+    </ArtifactPill>
   );
 
   const publishState = usePublishButtonState(projectId, task.id, artifact, shown);
@@ -787,6 +868,7 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
 
   return (
     <div ref={detailRef} className="@container relative flex min-h-0 flex-1 flex-col" data-artifact-detail>
+      {designerEdge}
       <FloatingRow
         left={pill}
         right={(
@@ -815,6 +897,7 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
           theme={THEME_BASES[themeName]}
           themeName={themeName}
           besideOriginal={besideOriginal}
+          designerWorking={designerWorking}
           insets={insets}
           // The place the canvas last came to rest at. The frame reads it once, as it mounts, so a
           // window shown again opens where the user left it and a later save of the place re-shows nothing.
@@ -847,6 +930,8 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
           onCopyBoard={onCopyBoard}
           onBox={onBox}
           onToolKey={pressTool}
+          onEscape={onCanvasEscape}
+          onZoomKey={pressZoom}
           toolKeys={toolKeys}
           onLiveChange={onLiveChange}
           onToggleView={onShowAgent}
@@ -903,7 +988,7 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
             timelineOpen ? '@[900px]:grid-cols-[1fr_minmax(0,632px)_1fr]' : '@[820px]:grid-cols-[1fr_minmax(0,560px)_1fr]'
           }`}
         >
-          {takesNotes && !pdfShowing ? <ArtifactToolbar tool={tool} onTool={chooseTool} /> : <span />}
+          {takesNotes && !pdfShowing ? <ArtifactToolbar tool={tool} onTool={switchTool} /> : <span />}
           {timelineOpen && <ArtifactTimeline projectId={projectId} artifact={artifact} timeline={timeline} ownsKeys={showing && ownsKeys} short={short} />}
           {/* Kept while the Timeline stands in its place, with what is typed in it. */}
           <div className={timelineOpen ? 'hidden' : 'contents'}>
@@ -916,6 +1001,7 @@ function ArtifactDetail({ task, projectId, artifact, showing, ownsKeys, themeNam
                 onText={setMessage}
                 onImages={(files) => void onImages(files)}
                 toDesignAgent={agent.designAgent !== null}
+                designerWorking={designerWorking}
                 sending={sending}
                 sendable={sendable}
                 onRemove={(noteId) => {

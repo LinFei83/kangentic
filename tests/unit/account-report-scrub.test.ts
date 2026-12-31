@@ -60,6 +60,17 @@ describe('reportAccountProblem', () => {
     expect(reportHandledError.mock.calls[0][4]).toBe(expectedLevel);
   });
 
+  // Every account signed out is the user's own state: the agent starts, on its own login's sign-in
+  // page. It must not share an issue with a spawn no account could be prepared for.
+  it('sends a spawn with every account signed out as a warning, in an issue apart from the error', () => {
+    reportAccountProblem('spawn-account-unresolved', 'test-agent', { reason: 'all-signed-out' });
+    reportAccountProblem('spawn-account-unresolved', 'test-agent', { status_replaced: 1 });
+    expect(reportHandledError.mock.calls.map((call) => [call[3], call[4]])).toEqual([
+      [['agent-accounts', 'spawn-account-unresolved', 'test-agent', 'all-signed-out', 'warning'], 'warning'],
+      [['agent-accounts', 'spawn-account-unresolved', 'test-agent'], 'error'],
+    ]);
+  });
+
   it('latches on the problem and agent, whatever the facts, and sends again after a reset', () => {
     reportAccountProblem('usage-read-unreadable', 'test-agent', { keys: 'a,b' });
     reportAccountProblem('usage-read-unreadable', 'test-agent', { keys: 'c' });
@@ -109,6 +120,21 @@ describe('reportAccountProblem', () => {
       agent: 'test-agent',
       run_failure: 'timeout',
       agent_cli_version: '2.1.319',
+    });
+  });
+
+  // The length buckets open with "<", which no free value may: only the fixed words pass.
+  it.each(['0', '<100', '<10k', '10k+'])('sends the output length bucket %s', (bucket) => {
+    reportAccountProblem('identity-read-failed', 'test-agent', { reason: 'unreadable' }, undefined, { output_length: bucket });
+    expect(reportHandledError.mock.calls[0][1]).toMatchObject({ output_length: bucket });
+  });
+
+  it('drops an output length that is no bucket, and a bucket under another name', () => {
+    reportAccountProblem('identity-read-failed', 'test-agent', { reason: 'unreadable' }, undefined, { output_length: '<101', output_shape: '<100' });
+    expect(reportHandledError.mock.calls[0][1]).toEqual({
+      subsystem: 'agent_accounts',
+      account_problem: 'identity-read-failed',
+      agent: 'test-agent',
     });
   });
 

@@ -29,6 +29,7 @@ import type { BrowserCrashKind } from '../../../shared/browser/browser-crash';
 import { DEFAULT_SPLIT_RATIO, clampSplitRatio } from '../../hooks/task-split-ratio';
 import { commandTerminalChangesEntityId } from '../../stores/session-store/task-changes-panel-slice';
 import { selectShellPaneOpen, shellPaneEntityId } from '../../stores/session-store/shell-pane-slice';
+import { sharedModuleState } from '../../stores/hmr-store-pin';
 
 /** The event `announceCommandTerminalBrowserSlot` fires on `window`. */
 export const COMMAND_TERMINAL_BROWSER_SLOT_EVENT = 'kangentic:command-terminal-browser-slot';
@@ -80,6 +81,19 @@ function toggleCommandTerminalSide(projectId: string, slot: string, side: 'brows
   else void state.showShell(projectId, shellOwner);
 }
 
+/**
+ * Drop the pane flags of a slot whose terminal never started. Main closes a
+ * slot's pane when its terminal ends, and a start that failed has no end to
+ * close on, so a pill pressed while it was starting would wait in the store for
+ * the next terminal in the slot. A slot another terminal holds keeps its flags,
+ * since they are that terminal's.
+ */
+export function dropBrowserOfFailedStart(projectId: string, slot: string): void {
+  const state = useSessionStore.getState();
+  if (findLiveCommandTerminalSession(state.sessions, projectId, slot)) return;
+  state.setBrowserOpen(commandTerminalBrowserOwner(projectId, slot), false);
+}
+
 /** The Globe pill, the kebab item and Mod+Shift+B: show or hide the slot's pane. */
 export function toggleCommandTerminalBrowser(projectId: string, slot: string): void {
   toggleCommandTerminalSide(projectId, slot, 'browser');
@@ -113,14 +127,10 @@ export function toggleCommandTerminalShell(projectId: string, slot: string): voi
 // renderer: a later read would undo what the user did since. Kept across a
 // Fast Refresh, so a re-read cannot reopen a pane whose close failed to save.
 // @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-const hydratedOwners: Set<string> = import.meta.hot?.data?.hydratedOwners ?? new Set<string>();
-// @ts-expect-error -- Vite handles import.meta.hot
-if (import.meta.hot) {
-  // @ts-expect-error -- Vite handles import.meta.hot
-  import.meta.hot.dispose((data: Record<string, unknown>) => {
-    data.hydratedOwners = hydratedOwners;
-  });
-}
+const hotData: Record<string, unknown> | undefined = import.meta.hot?.data;
+const { hydratedOwners } = sharedModuleState(hotData, 'commandTerminalBrowser', () => ({
+  hydratedOwners: new Set<string>(),
+}));
 
 /**
  * Bring a slot's saved layout into this renderer's store: the pane open after a
@@ -182,7 +192,7 @@ function subscribeCommandTerminalBrowserSaves(): () => void {
 /**
  * Whether a page is alive for a terminal: a mounted guest (showing or held),
  * the offscreen form main reports, or a Browser window of its own. What the
- * globe on its Running row and the alive dot on its Globe pill read, as a task
+ * globe on its Running row and the badge on its Globe pill read, as a task
  * card's globe reads `browserGuestTasks` and `browserOffscreenTasks`.
  */
 export function useCommandTerminalBrowserAlive(projectId: string | null, slot: string): boolean {
@@ -197,7 +207,7 @@ export function useCommandTerminalBrowserAlive(projectId: string | null, slot: s
 
 /**
  * Whether that page has stopped (out of memory, or a crash), and why: its Globe
- * pill's dot and its Running row's globe turn red, as a task's do (task #1226).
+ * pill's badge and its Running row's globe turn red, as a task's do (task #1226).
  */
 export function useCommandTerminalBrowserCrash(projectId: string | null, slot: string): BrowserCrashKind | undefined {
   const ownerKey = projectId ? commandTerminalBrowserOwner(projectId, slot) : null;

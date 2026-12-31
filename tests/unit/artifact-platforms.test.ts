@@ -12,7 +12,10 @@
  * fails; drop `trimLinkTail`'s bracket rule and the bracket test fails; skip
  * `withoutCode` or the `!` lookbehind and the code-and-image case fails; drop
  * the blank-line bound on code spans and the backtick case fails; find the next
- * blank line by walking the list and the linear-time case times out.
+ * blank line by walking the list and the linear-time case times out. Trim every
+ * trailing `_` and the Drive folder cases fail; never trim one and the emphasis
+ * cases fail; build the underscore reader per link and the 20,000-link case
+ * times out.
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
@@ -66,6 +69,7 @@ const SAMPLE_LINKS: Record<string, string> = {
   googleslides: 'https://docs.google.com/presentation/d/1xR4abc/edit',
   googlesheets: 'https://docs.google.com/spreadsheets/d/1xR4abc/edit',
   googleforms: 'https://docs.google.com/forms/d/1xR4abc/edit',
+  googledrawings: 'https://docs.google.com/drawings/d/1xR4abc/edit',
   googledrive: 'https://drive.google.com/file/d/1xR4abc/view',
   notion: `https://www.notion.so/Launch-plan-${NOTION_ID}`,
   confluence: 'https://acme.atlassian.net/wiki/spaces/ENG/pages/123456',
@@ -109,6 +113,18 @@ describe('artifactPlatformOf', () => {
     ['a Figma blog post', 'https://www.figma.com/blog/introducing'],
     ['a Figma community plugin', 'https://www.figma.com/community/plugin/123456/Name'],
     ['the Google Docs root', 'https://docs.google.com/'],
+    ['the Google Docs home page of one account', 'https://docs.google.com/document/u/0/'],
+    ['the Google Drive home page', 'https://drive.google.com/'],
+    ['the My Drive page of one account', 'https://drive.google.com/drive/u/0/my-drive'],
+    ['a Google Drive folder path with no folder id', 'https://drive.google.com/drive/folders/'],
+    ['a Google Drive open link with no file id', 'https://drive.google.com/open?usp=sharing'],
+    ['a Google Drive open link whose file id is empty', 'https://drive.google.com/open?id='],
+    ['a Google Drive open link with only a parameter that ends in id', 'https://drive.google.com/open?userid=1xR4abc'],
+    ['a Drive path that only starts like the open link', 'https://drive.google.com/openfolder?id=1xR4abc'],
+    ['a Google Forms link with an account number, a shape no source shows', 'https://docs.google.com/forms/u/1/d/1xR4abc/edit'],
+    ['a Google developer docs page', 'https://developers.google.com/workspace/drive/api/guides/folder'],
+    ['a Google Cloud console page', 'https://console.cloud.google.com/storage/browser?project=acme-web'],
+    ['a Google support page', 'https://support.google.com/drive/answer/2494822?id=2'],
     ['a YouTube channel handle', 'https://www.youtube.com/@acme'],
     ['a YouTube channel id', 'https://www.youtube.com/channel/UCabc123'],
     ['a YouTube custom channel', 'https://www.youtube.com/c/acme'],
@@ -171,6 +187,15 @@ describe('artifactPlatformOf', () => {
   });
 
   it.each([
+    ['googledocs', 'a document with an account number', 'https://docs.google.com/document/u/1/d/1xR4abc/edit'],
+    ['googleslides', 'a presentation with an account number', 'https://docs.google.com/presentation/u/0/d/1xR4abc/edit'],
+    ['googlesheets', 'a spreadsheet with an account number', 'https://docs.google.com/spreadsheets/u/12/d/1xR4abc/edit#gid=0'],
+    ['googledrawings', 'a drawing with an account number', 'https://docs.google.com/drawings/u/1/d/1xR4abc/edit'],
+    ['googledrive', 'a folder', 'https://drive.google.com/drive/folders/1xR4_ab-c'],
+    ['googledrive', 'a shared folder', 'https://drive.google.com/drive/folders/1xR4abc?usp=sharing'],
+    ['googledrive', 'a folder with an account number', 'https://drive.google.com/drive/u/0/folders/1xR4abc'],
+    ['googledrive', 'an open link', 'https://drive.google.com/open?id=1xR4abc'],
+    ['googledrive', 'an open link whose id is not the first parameter', 'https://drive.google.com/open?usp=drive_fs&id=1xR4abc'],
     ['youtube', 'a share link', 'https://youtu.be/dQw4w9WgXcQ'],
     ['youtube', 'a Short', 'https://www.youtube.com/shorts/tPEE9ZwTmy0'],
     ['youtube', 'a live stream', 'https://www.youtube.com/live/jfKfPfyJRdk'],
@@ -273,6 +298,13 @@ describe('findArtifactLinks', () => {
     expect(findArtifactLinks(text, { documents: true })).toEqual([SAMPLE_LINKS.youtube, SAMPLE_LINKS.substack]);
   });
 
+  it('keeps a Google Drive folder and a Google Drawings link for a description only', () => {
+    const folder = 'https://drive.google.com/drive/folders/1xR4abc';
+    const text = `${folder} ${SAMPLE_LINKS.googledrawings}`;
+    expect(findArtifactLinks(text, { documents: false })).toEqual([]);
+    expect(findArtifactLinks(text, { documents: true })).toEqual([folder, SAMPLE_LINKS.googledrawings]);
+  });
+
   it('reads a link out of markdown', () => {
     expect(findArtifactLinks(`The [mockup](${figma}) is ready`, { documents: false })).toEqual([figma]);
   });
@@ -290,6 +322,56 @@ describe('findArtifactLinks', () => {
   it('trims a run of 200,000 stray closing brackets and still finds the link', () => {
     const link = 'https://www.figma.com/design/AbC123xyz/F';
     expect(findArtifactLinks(link + ')'.repeat(200000), { documents: false })).toEqual([link]);
+  });
+});
+
+// A Drive folder's id ends its link, so a trailing `_` can be the id's last character.
+describe('a trailing underscore', () => {
+  const folder = 'https://drive.google.com/drive/folders/1xR4abc_';
+  const file = 'https://drive.google.com/drive/folders/1xR4abc';
+
+  it.each([
+    ['bare', folder],
+    ['before a full stop', `Assets are in ${folder}.`],
+    ['as a Markdown link', `[Assets](${folder})`],
+    ['inside asterisks', `*${folder}*`],
+    ['after a word that holds one', `Set my_var from ${folder}`],
+    ['after a path that holds one', `Copy src/_shared to ${folder}`],
+    ['after emphasis that already closed', `The _word_ then ${folder}`],
+    ['the address of a Markdown link in an italic sentence', `_see [Assets](${folder}) today_`],
+    ['the address of a Markdown link in angle brackets, in italics', `_see [Assets](<${folder}>) today_`],
+  ])('stays on a link that is %s', (_label, text) => {
+    expect(findArtifactLinks(text, { documents: true })).toEqual([folder]);
+    expect(findLinks(text)).toEqual([folder]);
+  });
+
+  it('stays on a named link, inline or by reference, which keeps its name', () => {
+    const named = [{ url: folder, name: 'Assets', nameFrom: 'link' }];
+    expect(findNamedArtifactLinks(`[Assets](${folder})`, { documents: true })).toEqual(named);
+    expect(findNamedArtifactLinks(`[Assets][1]\n\n[1]: ${folder}`, { documents: true })).toEqual(named);
+  });
+
+  it.each([
+    ['around a link', `_${file}_`, file],
+    ['doubled around a link', `__${file}__`, file],
+    ['closing a phrase that ends in a link', `_see ${file}_`, file],
+    ['closing emphasis after an id that ends in one', `_${folder}_`, folder],
+    ['closing emphasis past a full stop, after an id that ends in one', `_see ${folder}._`, folder],
+    ['opened in an earlier paragraph, which closes nothing', `_see this\n\n${folder}`, folder],
+  ])('is trimmed only as emphasis: %s', (_label, text, expected) => {
+    expect(findArtifactLinks(text, { documents: true })).toEqual([expected]);
+    expect(findLinks(text)).toEqual([expected]);
+  });
+
+  // Reading the text again for each link is quadratic here: the default test timeout is the signal.
+  it('reads many links that end in one, and a long run of them, in linear time', () => {
+    const links = Array.from({ length: 20_000 }, (_value, index) => `${file}${index}_`);
+    expect(findLinks(links.join(' '))).toHaveLength(links.length);
+    const named = links.map((link, index) => `[Assets ${index}](${link})`).join(' ');
+    expect(findNamedArtifactLinks(named, { documents: true })).toHaveLength(links.length);
+    const run = '_'.repeat(200_000);
+    expect(findLinks(file + run)).toEqual([file + run]);
+    expect(findLinks(`${run}see ${file}${run}`)).toEqual([file]);
   });
 });
 
@@ -336,6 +418,8 @@ describe('findNamedArtifactLinks', () => {
     for (const text of ['Google Slides', 'the Google Slides deck', 'Google Slide']) {
       expect(findNamedArtifactLinks(`See [${text}](${slides})`, { documents: true })).toEqual([{ url: slides }]);
     }
+    const folder = 'https://drive.google.com/drive/folders/1xR4abc';
+    expect(findNamedArtifactLinks(`See the [Google Drive folder](${folder})`, { documents: true })).toEqual([{ url: folder }]);
     // The platform's name inside a real name keeps it.
     expect(findNamedArtifactLinks(`See [Figma checkout flow](${figma})`, { documents: false })).toEqual([{ url: figma, name: 'Figma checkout flow', nameFrom: 'link' }]);
   });
@@ -507,6 +591,20 @@ describe('artifactNameFromUrl and artifactShortLink', () => {
     expect(artifactShortLink('https://docs.google.com/document/d/1xR4/edit?usp=sharing')).toBe('docs.google.com/document/d/1xR4/edit');
     expect(artifactShortLink('https://www.example.org/')).toBe('example.org');
     expect(artifactShortLink('not a link')).toBe('not a link');
+  });
+
+  it.each([
+    ['a Drive open link', 'https://drive.google.com/open?id=AAA', 'drive.google.com/open?id=AAA'],
+    ['a Drive open link whose id comes second', 'https://drive.google.com/open?usp=drive_fs&id=BBB', 'drive.google.com/open?id=BBB'],
+    ['a YouTube video', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s', 'youtube.com/watch?v=dQw4w9WgXcQ'],
+    ['a YouTube playlist', 'https://www.youtube.com/playlist?list=PLFgquLnL59a', 'youtube.com/playlist?list=PLFgquLnL59a'],
+    // Two videos of one playlist would read the same if the playlist won.
+    ['a YouTube video in a playlist', 'https://www.youtube.com/watch?list=PLFgquLnL59a&v=dQw4w9WgXcQ', 'youtube.com/watch?v=dQw4w9WgXcQ'],
+    ['a shared Drive folder', 'https://drive.google.com/drive/folders/1xR4abc?usp=sharing', 'drive.google.com/drive/folders/1xR4abc'],
+    // An agent reads this label, so an encoded newline is never decoded into it.
+    ['an id holding an encoded newline', 'https://drive.google.com/open?id=a%0Ab', 'drive.google.com/open?id=a'],
+  ])('keeps only what says which page %s opens', (_label, link, expected) => {
+    expect(artifactShortLink(link)).toBe(expected);
   });
 });
 

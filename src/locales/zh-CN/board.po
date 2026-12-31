@@ -283,6 +283,10 @@ msgid "If this task is resumed, the worktree will be recreated from the branch's
 msgstr "如果恢复此任务，将根据分支的最新提交重新创建工作树。"
 
 #: src/renderer/components/board/task-card-view.tsx
+msgid "Its folder on the host isn't this task's. Resume says what to do."
+msgstr ""
+
+#: src/renderer/components/board/task-card-view.tsx
 #, fuzzy
 msgid "Its launcher could not be read, so it could not start safely from this shell."
 msgstr "无法读取其启动器，因此无法从此 shell 安全启动。"
@@ -621,6 +625,10 @@ msgstr "已等待你 {duration}"
 #: src/renderer/components/board/task-card-view.tsx
 msgid "Worktree missing"
 msgstr "工作树缺失"
+
+#: src/renderer/components/board/task-card-view.tsx
+msgid "Worktree taken"
+msgstr ""
 
 #: src/renderer/components/board/SendToBacklogDialog.tsx
 msgid "You can move it back to the board later."

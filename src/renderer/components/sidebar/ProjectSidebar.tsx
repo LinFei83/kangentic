@@ -13,6 +13,8 @@ import { useProjectStore } from '../../stores/project-store';
 import { useConfigStore } from '../../stores/config-store';
 import { useSessionStore } from '../../stores/session-store';
 import { useToastStore } from '../../stores/toast-store';
+import { ipcFailureToastFields } from '../../lib/ipc-error';
+import { toastProjectFolderLeft } from '../../utils/project-folder-toast';
 import { useHmrGeneration } from '../../utils/hmr-generation';
 import { useAddProject } from '../../hooks/useAddProject';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
@@ -151,22 +153,29 @@ export function ProjectSidebar({ onToggleSidebar }: ProjectSidebarProps) {
 
   const handleConfirmDelete = async (_dontAskAgain: boolean) => {
     if (!projectToDelete) return;
-    const wasActive = currentProject?.id === projectToDelete.id;
-    const name = projectToDelete.name;
-    await deleteProject(projectToDelete.id);
+    const { id, name } = projectToDelete;
+    // Closed first: main can take 30 seconds while another program holds the project's folder.
     setProjectToDelete(null);
-    useToastStore.getState().addToast({
-      title: t`Project deleted`,
-      message: t`"${name}"`,
-      variant: 'info',
-    });
 
-    // Auto-select the first remaining project if the deleted one was active
-    if (wasActive) {
-      const remaining = useProjectStore.getState().projects;
-      if (remaining.length > 0) {
-        openProject(remaining[0].id);
+    try {
+      // The store opens the next project itself when this one was open.
+      const folderLeft = await deleteProject(id);
+      if (folderLeft) {
+        toastProjectFolderLeft(folderLeft);
+        return;
       }
+      useToastStore.getState().addToast({
+        title: t`Project deleted`,
+        message: t`"${name}"`,
+        variant: 'info',
+      });
+    } catch (error) {
+      // report-ok: main's IPC wrap reports the handler's rejection, and the toast shows its reason.
+      useToastStore.getState().addToast({
+        title: t`Couldn't delete project`,
+        ...ipcFailureToastFields(error),
+        variant: 'error',
+      });
     }
   };
 

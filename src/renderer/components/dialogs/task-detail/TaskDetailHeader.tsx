@@ -9,6 +9,7 @@ import { ShortcutGlyph, SwimlaneIcon, shortcutIcon } from '../../../utils/swimla
 import { ActivityMark } from '../../ActivityMark';
 import { HeaderActionButton } from '../../HeaderActionButton';
 import { ArtifactsHeaderButton } from './ArtifactsHeaderButton';
+import { useDesignerState } from '../../artifacts/artifact-agent-state';
 import { Tooltip } from '../../Tooltip';
 import { IconSlot } from '../../IconSlot';
 import { IsolatedBadge } from '../../IsolatedBadge';
@@ -31,6 +32,7 @@ import { IssueChip } from '../../issue-links/IssueChip';
 import { IssueKebabItems } from '../../issue-links/IssueKebabItems';
 import { requestIssueLinksFocus } from '../../issue-links/issue-links-focus';
 import { IconBadge } from '../../IconBadge';
+import { browserBadgeKind } from '../../browser/browser-badge-kind';
 import { changesBadgeKind, useChangesFacts } from '../git/git-badge';
 import { GitMenuItems } from '../git/GitMenuItems';
 import { useGitActions, type GitActions, type GitCheckout } from '../git/useGitActions';
@@ -45,6 +47,8 @@ import type { Task, AgentCommand, ShortcutConfig, Swimlane } from '../../../../s
  * running session; activity is encoded by the surrounding ring (the button
  * itself never changes its icon on hover). Branches in evaluation order:
  *   - toggling: a muted grey spinner (brief, sub-5s).
+ *   - quiet: a still, muted ring. The agent it pauses has ended its turn and the
+ *     task's Designer is busy, so nothing here needs the user yet (#1526).
  *   - active (thinking): a spinning active ring around the pause.
  *   - idle/permission:   a static attention ring around the pause.
  *   - queued: the clock.
@@ -59,18 +63,21 @@ export function PauseButtonIcon({
   isThinking,
   isIdle,
   isSessionActive,
+  isQuiet = false,
 }: {
   toggling: boolean;
   isQueued: boolean;
   isThinking: boolean;
   isIdle: boolean;
   isSessionActive: boolean;
+  /** Only the task's Designer is busy. */
+  isQuiet?: boolean;
 }): ReactNode {
   // One IconSlot wraps whatever the branching produces: these branches return different
   // element types, so a state change mid-press would otherwise destroy the node the press
   // landed on and Chromium would drop the click (see IconSlot). Clicking here also flips
   // `toggling`, so this button swaps its own icon by design.
-  return <IconSlot size={20}>{pauseGlyph({ toggling, isThinking, isQueued, isIdle, isSessionActive })}</IconSlot>;
+  return <IconSlot size={20}>{pauseGlyph({ toggling, isThinking, isQueued, isIdle, isSessionActive, isQuiet })}</IconSlot>;
 }
 
 function pauseGlyph({
@@ -79,12 +86,14 @@ function pauseGlyph({
   isQueued,
   isIdle,
   isSessionActive,
+  isQuiet,
 }: {
   toggling: boolean;
   isThinking: boolean;
   isQueued: boolean;
   isIdle: boolean;
   isSessionActive: boolean;
+  isQuiet: boolean;
 }): ReactNode {
   if (toggling) return <LoaderCircle size={18} className="animate-spin" />;
 
@@ -101,7 +110,7 @@ function pauseGlyph({
       <ActivityMark
         mark={isThinking ? 'control-pause-working' : 'control-pause-idle'}
         size={20}
-        className={isThinking ? 'text-active' : 'text-attention'}
+        className={isThinking ? 'text-active' : isQuiet ? 'text-fg-muted' : 'text-attention'}
       />
     );
   }
@@ -128,6 +137,8 @@ interface TaskDetailHeaderProps {
   isThinking: boolean;
   /** Running and the agent needs the user - attention envelope rest face. */
   isIdle: boolean;
+  /** Its own turn ended, rather than stopping to ask something. */
+  turnEnded: boolean;
   isArchived: boolean;
   isIsolated: boolean;
   toggling: boolean;
@@ -158,11 +169,13 @@ interface TaskDetailHeaderProps {
   /** The Artifacts view covers the window body (#1370). */
   artifactsOpen: boolean;
   onToggleArtifacts: () => void;
-  /** A Browser pane guest is alive for the task (showing, hidden, or parked). */
+  /** The project the task's artifacts and its Designer belong to, which a retained window keeps. */
+  artifactsProjectId: string | null;
+  /** A page is on for the task (showing, hidden, parked, or offscreen). */
   browserAlive: boolean;
-  /** That guest's page stopped, and why: the badge turns red and the tip says so. */
+  /** That page stopped, and why: the badge turns red and the tip says so. */
   browserCrash?: BrowserCrashKind;
-  /** An agent is driving that guest right now. */
+  /** An agent is driving that page: the run, held across the gaps between its calls. */
   browserDriving: boolean;
   /** The user's Close: discard the guest and free its memory (never the pill's hide). */
   onCloseBrowser: () => void;
@@ -193,6 +206,7 @@ export function TaskDetailHeader({
   isQueued,
   isThinking,
   isIdle,
+  turnEnded,
   isArchived,
   isIsolated,
   toggling,
@@ -218,6 +232,7 @@ export function TaskDetailHeader({
   onToggleBrowser,
   artifactsOpen,
   onToggleArtifacts,
+  artifactsProjectId,
   browserAlive,
   browserCrash,
   browserDriving,
@@ -303,12 +318,15 @@ export function TaskDetailHeader({
   const changesFacts = useChangesFacts(prFixes, prReady, git.state);
 
   // Artifacts view toggle (#1370): the task's local pages and canvases, and its
-  // linked artifacts, over the whole window body.
-  const artifactsButton = <ArtifactsHeaderButton open={artifactsOpen} onToggle={onToggleArtifacts} />;
+  // linked artifacts, over the whole window body. Its badge is the task's Designer.
+  const designerState = useDesignerState(artifactsProjectId, task.id);
+  const designerRuns = designerState !== null;
+  const artifactsButton = <ArtifactsHeaderButton open={artifactsOpen} onToggle={onToggleArtifacts} designerState={designerState} />;
   // Quick-access pills, highest priority collapses LAST. The title is reserved only
   // up to a ~50ch floor (useHeaderPillOverflow); these compete for whatever is left
   // above the floor. Among the built-in defaults the order is Conversation ->
-  // Browser -> Changes -> Folder (Conversation drops first). Custom header
+  // Browser -> Changes -> Folder (Conversation drops first), with Artifacts after
+  // Folder while a Designer runs and before Browser otherwise. Custom header
   // shortcuts rank LOWEST (priority 10), so they fold BEFORE any built-in default -
   // an unbounded number of shortcuts can never bury the defaults. A folded pill /
   // header shortcut that is not already a menu item folds into the kebab (Commands,
@@ -334,8 +352,10 @@ export function TaskDetailHeader({
     // and canvases show, where a person starts one, and where the task's links
     // are listed. It replaced the header's link menu. It folds after Conversation
     // and before Browser: on every task, a higher rank takes the room of a button
-    // the task already had.
-    specs.push({ id: 'artifacts-view', priority: 19 });
+    // the task already had. While a Designer runs it folds last, because with the
+    // view closed its badge is the task window's only sign of what the Designer is
+    // doing (#1509). With the view open too, so opening it never moves the header.
+    specs.push({ id: 'artifacts-view', priority: designerRuns ? 45 : 19 });
     if (terminalFind.available) specs.push({ id: 'find', priority: 22 });
     if (task.worktree_path || projectPath) specs.push({ id: 'folder', priority: 40 });
     // A workflow task's route and blockers, kept above Changes: it is the one
@@ -352,7 +372,7 @@ export function TaskDetailHeader({
       specs.push({ id: `shortcut:${action.id ?? action.label}`, priority: 10 });
     }
     return specs;
-  }, [terminalFind.available, task.worktree_path, projectPath, canShowWorkflow, onToggleWorkflow, canShowChanges, canShowShell, canShowBrowser, hasIssues, canOpenConversation, canSendPrompt, headerShortcuts]);
+  }, [designerRuns, terminalFind.available, task.worktree_path, projectPath, canShowWorkflow, onToggleWorkflow, canShowChanges, canShowShell, canShowBrowser, hasIssues, canOpenConversation, canSendPrompt, headerShortcuts]);
 
   const hiddenPillIds = useHeaderPillOverflow(headerRef, leadingRef, trailingRef, titleSpanRef, pillsRef, pillSpecs);
   const showPill = (id: string) => !hiddenPillIds.has(id);
@@ -390,6 +410,7 @@ export function TaskDetailHeader({
               isThinking={isThinking}
               isIdle={isIdle}
               isSessionActive={isSessionActive}
+              isQuiet={turnEnded && (designerState === 'working' || designerState === 'asking')}
             />
           </button>
         </Tooltip>
@@ -524,27 +545,27 @@ export function TaskDetailHeader({
                 tip={browserOpen ? t`Hide browser` : t`Show browser`}
                 keys="taskDetail.toggleBrowser"
                 // Hiding is not closing: the page stays loaded, which the name does not say.
-                // A stopped page says why, ahead of either (task #1226, browser decision 48).
+                // A stopped page says why, ahead of either (task #1226, browser decision 48). The badge is
+                // `aria-hidden`, so a drive is said here too.
                 detail={browserCrash === 'out-of-memory'
                   ? t`Page ran out of memory`
                   : browserCrash === 'crashed'
                     ? t`Page crashed`
-                    : browserOpen ? t`Kept alive until you close it` : browserAlive ? t`Page kept` : undefined}
+                    : browserDriving
+                      ? t`Agent is driving`
+                      : browserAlive ? t`Page kept` : undefined}
                 ariaLabel={t`Toggle browser`}
                 testId="browser-toggle"
               />
-              {/* A browser guest is alive for this task, in ANY state (showing, hidden,
-                  or parked). Green and pulsing because it is a process that is
-                  running and costing memory until Close browser ends it. Play is the
-                  inverse of that item's stop mark. Whether the agent is DRIVING the
-                  page is shown by the pane's accent border and "Agent typing here".
-                  Red and still while its page has stopped, which a hidden or parked
-                  pane's cover cannot show. */}
+              {/* A page is on for this task, in ANY state (showing, hidden, parked, or
+                  offscreen), costing memory until Close browser or the idle sweep ends
+                  it. A pulsing green Play while an agent drives it and a still green
+                  clock while none does, the Artifacts badge's own rule (#1518). Red and
+                  still while the page has stopped, which a hidden or parked pane's cover
+                  cannot show. */}
               {browserAlive && (
                 <IconBadge
-                  kind={browserCrash ? 'problems' : 'running'}
-                  pulse={!browserCrash}
-                  driving={!browserCrash && browserDriving}
+                  kind={browserBadgeKind(browserCrash, browserDriving)}
                   testId="browser-toggle-alive"
                 />
               )}
@@ -1104,7 +1125,7 @@ function TaskDetailKebabItems({
               {moveTargets.map((swimlane) => (
                 <button
                   key={swimlane.id}
-                  onClick={() => onMoveTo(swimlane.id)}
+                  onClick={() => { closeAll(); onMoveTo(swimlane.id); }}
                   className="w-full text-left px-3 py-1.5 text-xs text-fg-tertiary hover:bg-surface-hover hover:text-fg transition-colors flex items-center gap-2"
                 >
                   <span className="flex-shrink-0" style={{ color: swimlane.color }}>

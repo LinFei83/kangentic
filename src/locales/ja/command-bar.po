@@ -42,6 +42,11 @@ msgstr "この会話はターミナルで開かれています。"
 msgid "Add terminal"
 msgstr "ターミナルを追加"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "エージェントが操作中"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -233,11 +238,6 @@ msgstr "「以前」から消え、検索できなくなります。エージェ
 #, fuzzy
 msgid "Its process may still be running."
 msgstr "プロセスがまだ実行中の可能性があります。"
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "閉じるまで保持されます"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 #, fuzzy

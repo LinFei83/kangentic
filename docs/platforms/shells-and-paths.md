@@ -9,6 +9,7 @@ sources:
   - resource: src/shared/utils/shell-quote.ts
   - resource: src/shared/terminal/terminal-paste.ts
   - resource: src/main/pty/spawn/pty-spawn.ts
+  - resource: src/main/pty/spawn/fish-start-args.ts
   - resource: src/main/agent/shared/shim-launch.ts
   - resource: src/main/agent/shared/shim-family-key.ts
   - resource: src/main/agent/shared/npm-shim-target.ts
@@ -17,6 +18,7 @@ sources:
   - resource: src/main/pty/lifecycle/session-spawn-flow.ts
     title: the adaptCommandForShell call site
   - resource: src/main/pty/spawn/typed-launch.ts
+  - resource: src/main/pty/spawn/typed-launch-input.ts
   - resource: src/main/agent/shared/cli-target.ts
   - resource: src/main/agent/shared/wsl-distro.ts
   - resource: src/main/agent/shared/wsl-hook-transport.ts
@@ -60,10 +62,29 @@ Adaptations applied during the spawn flow (`src/main/pty/lifecycle/session-spawn
 | PowerShell (pwsh/powershell) | `-NoLogo` | `& ` prefix for command execution, on every platform (pwsh can be the macOS or Linux login shell) |
 | WSL (wsl -d ...) | Split into exe + args | Leading exe path converted to `/mnt/c/...` (runs the Windows binary via WSL interop) |
 | bash/zsh | `--login` | Standard execution |
-| fish | (none) | No login flag |
+| fish | `--features=no-query-term` | No login flag; its terminal query is off (see below) |
 | nushell (nu) | (none) | No login flag; a quoted command head gets a `^` prefix |
 | cmd | (none) | Standard execution |
 | Git Bash | `--login` | Leading exe path converted to `/c/...` |
+
+fish 4.1 and later asks the terminal what it supports as it starts, and runs nothing until an answer
+comes or 10 seconds pass. Only a terminal on screen answers in Kangentic, so an agent whose terminal
+was not open started 10 seconds late (Sentry DESKTOP-2J). `FISH_START_ARGS`
+(`src/main/pty/spawn/fish-start-args.ts`) turns the query off, here and on an SSH host. With nothing
+answering, `scripts/probe-fish-startup-query.py` measured a typed line at 10.1 s without the flag and
+0.04 s with it, on fish 4.6.0, 4.8.1 and 4.10.1. CI's Ubuntu 24.04 has fish 3.7.0, which has no such
+query, so CI shows only that an older fish accepts the flag.
+
+- **What it costs.** fish cannot read the background color, so `fish_terminal_color_theme` is
+  `unknown` and a theme no longer picks its light or dark variant. Nothing else changed on fish 4.8.1
+  with a headless xterm answering: Ctrl+L, history, and a ten-line suggestion on the screen's last row
+  were the same with the flag as without. fish's docs also name moving the cursor with a mouse click,
+  which never worked here, since fish turns on no mouse tracking in xterm. The user's own
+  `fish_features` stay on, and a fish started inside the shell does not get the flag.
+- **WSL needs no flag.** ConPTY answers the query itself. On Windows 11 build 26300, fish 4.10.1 in WSL
+  started without the flag and with nothing answering on our side, and ran a typed line in 0.4 s.
+- **The opt-out is temporary, by fish's own word.** A version that ignores the flag brings the wait
+  back, with no error. Run the probe again on a new fish.
 
 The leading-token conversion (`convertWindowsExePath` in `src/main/shared/paths.ts`) recognizes all
 three quote forms a command builder can emit: a bare path, a double-quoted path, and the
@@ -187,17 +208,27 @@ a batch file does not read a line the way a prompt does:
   starts the PowerShell the shim hands it to, with the shim's own flags, when the shim's text names
   one such start (below).
 
+  **A target with no extension** starts node when the shim's own line hands it to node, read the same
+  way (`interpreterLaunchOf`), with any plain flags the shim passes node, which the generator copies
+  from the script's first line. The file's name decides nothing: npm, pnpm and Yarn all take the
+  program from that line, and the sh script cmd-shim hands to `sh` keeps `target_extensionless`. The
+  DESKTOP-3Y recurrence on 0.75.0 was Kilo, whose npm bin is `bin/kilo`, a node script. Read from the published packages, Droid
+  (`bin/droid`), Grok (`bin/grok`) and OpenCode up to 1.15.0 (`bin/opencode`, an `.exe` from 1.15.1)
+  have the same shape and were refused the same way. The limits of a `.js` target hold, so a pnpm
+  shim that sets `NODE_PATH` still gives up.
+
   **A wrapper that quotes its target in full** (`absolute_path`: scoop's, or a hand-written
   `"C:\tools\claude\claude.exe" %*`) has no target under its own folder, so it is read from its
   program line instead (`absoluteWrapperOutcome`). The DESKTOP-3Y recurrence on 0.65.0 was a
   Claude wrapper of this shape, refused on every long prompt. The launch starts:
   - an `.exe` that is the line's program, with nothing else on the line;
   - a `.js`, `.mjs` or `.cjs` behind a bare `node`, or behind a `node.exe` the wrapper quotes in
-    full or beside the shim, which has to be on disk;
+    full or beside the shim, which has to be on disk, and a script with no extension on such a line;
   - a `.ps1` through the PowerShell the wrapper hands it to, by the rules below.
 
   It is read past only where the wrapper says exactly what it starts. A runner or a flag in front of
-  the program, anything after `%*`, two different starts and a `%NAME%` in the target each give up.
+  the program, a flag between node and its script, anything after `%*`, two different starts and a
+  `%NAME%` in the target each give up.
   A variable the wrapper sets, its own `PATHEXT` or `_prog` included, and one a shim before it sets
   other than the ones npm's and pnpm's shims set for themselves, is carried into the start when it
   can be (below), and gives up `own_setup` when it cannot. So does any other command beside its
@@ -208,8 +239,10 @@ a batch file does not read a line the way a prompt does:
   read command by command, so `@echo off & cd /d C:\work` counts as a `cd`. Unlike an npm shim, a
   wrapper gives up for a variable it cannot carry whatever it starts.
 
-  A shim it cannot read past is never run past the budget: one it cannot
+  A shim it cannot read past is not run past the budget, except for an agent's line past it only in
+  bytes (below). Such a shim is one it cannot
   read or parse, a target that is gone, a target that is not a program, a Node script or a `.ps1`,
+  a target with no extension that the shim's line does not plainly hand to node,
   a `.ps1` the shim does not hand to one PowerShell this can start, a chain past the bound, a
   Node script or `.ps1` whose chain sets `NODE_PATH`, or a wrapper refused above. An agent's start is refused before its PTY (`launchRefusal`, `AgentBatchShimUnresolvedError`) with the card reason a command too
   long for its shell gets, and the report names why the shim gave up (`batch_shim`, for one
@@ -330,10 +363,15 @@ a batch file does not read a line the way a prompt does:
   another `batch_shim_ps1` word is the next shape to support, not this one failing.
 
   **Known gap, by decision.** For an npm-shaped shim, a Node script or binary target behind a chain
-  that sets a variable that cannot be carried still starts without the chain's variables, as it
-  always did. Only a `.ps1` target, and a wrapper that quotes its target in full, gives up for one.
-  Refusing it too was weighed and declined: those launches start today, and a refusal would block
-  every long prompt on such an install to keep one variable it may not need.
+  that sets a variable that cannot be carried still starts without the chain's variables. Only a
+  `.ps1` target, and a wrapper that quotes its target in full, gives up for one. Refusing it too was
+  weighed and declined: a refusal would block every long prompt on such an install to keep one
+  variable it may not need. A script with no extension follows the same rule. npm's shim for a first
+  line that sets a variable writes its `@SET` after a `GOTO`, so it cannot be carried, and the
+  shim's own `endLocal` drops it before node starts. A refusal would block that shim for nothing.
+  Any other command an npm-shaped shim runs beside its start, such as a `cd`, is skipped too, for a
+  `.ps1` target as well. The generators' own shims jump, call a label and test for a file, so the
+  check a wrapper gets would refuse them all.
 - `call` parses its line twice and doubles each caret, so it cannot find a folder holding `^`.
   That one path is typed bare, which runs the same file in the same cmd.
 
@@ -361,8 +399,18 @@ So past `CMD_TYPED_LINE_BYTE_BUDGET` the spawn types what the shim would have st
 `directLaunchOfBatchShim`: node and a script, a binary, or the PowerShell a shim hands its `.ps1`
 to, with that shim's flags. Those shells can start it directly, so there is no launcher file. A shim
 it cannot read past gets the same refusal as under cmd, from the same budget: before the PTY for an
-agent, typed for a raw command. Its text is unknown, so a line of 7,000 to 8,000 bytes that might
-have run is refused rather than left to fail with no error.
+agent whose prompt cannot be typed in instead, typed for a raw command. Its text is unknown, so a line of 7,000 to 8,000 characters that
+might have run is refused rather than left to fail with no error.
+
+The budget is in bytes and cmd's limit in characters. Measured under both shells through an npm shim,
+a `.cmd` that starts a `.ps1`, and one whose `.ps1` runs an npm shim, the longest prompt to arrive
+was 8,013 to 8,046 characters in ASCII and in Swedish alike, and 8,003 characters of mostly Japanese
+text (20,003 bytes) arrived whole. So an agent's line past the budget only in bytes goes through a
+shim that cannot be read past, under cmd.exe as under these two
+(`TypedLaunch.throughUnreadShim`), unless cmd would act on what PowerShell or Git Bash hands it. Where the prompt can be typed in, it is, and the line never
+gets that far (`unreadShimStartOf`). A raw command keeps the refusal.
+`cmd-launcher-round-trip.test.ts` types 6,400 characters of Swedish and Japanese through such a shim
+at all three shells.
 
 **Such a shim also reads its arguments with cmd's own operators, at any length.** PowerShell
 removes its quotes and quotes a native argument again only when it holds whitespace, so an argument
@@ -386,8 +434,7 @@ bare: through the same shim, `Fix "a <b> & c" now` printed "& was unexpected at 
 nothing. So a `"` in any value makes every value count as bare. Text the reader cannot split counts
 as acted on. When cmd would act on something, the line starts
 what the shim would have started, as past the budget, so a `%NAME%` in a prompt is no longer
-expanded on this route either. A shim it cannot read past is refused before the PTY with its own
-card reason, `shim-unreadable` ("Its launcher could not be read, so it could not start safely from
+expanded on this route either. A shim it cannot read past, where the prompt cannot be typed in instead, is refused before the PTY with its own card reason, `shim-unreadable` ("Its launcher could not be read, so it could not start safely from
 this shell."), and the report says `batch_shim_refused_for: cmd_operator`. Any other line still goes
 through the shim, and so does a raw command under the budget, whose operators are the user's.
 `codex-hook-overrides.test.ts` types the real Codex command, built with an npm shim at its head, at
@@ -400,7 +447,7 @@ in a WSL distro too. `commandFitsShell` measures a built command against these, 
 refuses an agent's command that does not fit
 ([A prompt too long for its command line](../architecture/sessions/spawn-flow.md#a-prompt-too-long-for-its-command-line)).
 It asks `launchRefusal`, which also refuses a launch past the typed budget whose `.cmd` shim cannot
-be read past (`AgentBatchShimUnresolvedError`, with the `batch_shim` tag, `batch_shim_shape` for
+be read past, with the exception above for an agent's line past it only in bytes (`AgentBatchShimUnresolvedError`, with the `batch_shim` tag, `batch_shim_shape` for
 one that did not parse or a wrapper that quotes its target in full, `batch_shim_arguments`,
 `batch_shim_starts` and `batch_shim_lines` for one that never passes `%*` on, `batch_shim_ps1` for a
 `.ps1` target, `shim_target` and `shim_target_kind` for that wrapper, and `batch_shim_variable` and
@@ -669,7 +716,7 @@ Five keys are keeplisted, none an identity marker, so none can re-parent a sessi
 `CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT` and `CLAUDE_CODE_SCROLL_SPEED` are always kept. Three are kept
 only for a spawn that passes one, and a WSL shell lists them in `WSLENV`: `CLAUDE_CODE_NO_FLICKER` and
 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` (the renderer variables from `rendererEnvironment`, a user's
-own opt-out included), and `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` (`accountDialogEnvironment`, see
+own opt-out included; one in Claude's settings beats either), and `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` (`accountDialogEnvironment`, see
 [Claude's account prompt](../integrations/accounts.md#claudes-account-prompt)). An explicit value
 already present in the environment always wins for each, and non-Claude agents ignore them.
 

@@ -9,11 +9,12 @@ import type {
   SessionRecord,
   SessionStatus,
   StoredCliTarget,
+  ProgramStatusFacts,
   StreamOutputParser,
 } from '../../shared/types';
 import { isLiveSessionStatus } from '../../shared/sessions/session-liveness';
 import { EventType, IdleReason, PromptReason } from '../../shared/types';
-import type { LaunchStartPath, OpeningPromptDelivery, ResumeEvidenceSummary, SessionEvent, SessionIdCreationOutcome, ShellPaneOwner, SpawnFolderTrust, SpawnHookTrust, SpawnPluginMajor, StartBlockedReason, SuspendedBy } from '../../shared/types';
+import type { LaunchStartPath, OpeningPromptDelivery, RendererChoiceSource, ResumeEvidenceSummary, SessionEvent, SessionIdCreationOutcome, ShellPaneOwner, SpawnFolderTrust, SpawnHookTrust, SpawnPluginMajor, StartBlockedReason, SuspendedBy } from '../../shared/types';
 import type { LaunchOutputClass } from './launch-output-class';
 import type { HookNodeState } from '../agent/shared/hook-node';
 import type { AgentAccountKind } from '../../shared/agent/agent-accounts';
@@ -155,6 +156,16 @@ export interface ManagedSession {
   /** Set by `SessionManager.setStartStalled` (see `Session.startStalled`). */
   startStalled?: boolean;
   /**
+   * A Design agent was sent a message in this run, so its activity is a turn and not its boot. For
+   * one read by its hooks, a key is enough. `hasUserInput` cannot say it, since a resumed one starts
+   * with that set. Set by `SessionManager.markUserInput` and `noteDesignAgentMessage`.
+   */
+  designAgentMessaged?: boolean;
+  /** Set by `SessionManager.timeDesignAgentTurn` (see `Session.designAgentTurnStartedAt`). */
+  designAgentTurnStartedAt?: string | null;
+  /** Set by `SessionManager.timeDesignAgentTurn`, or at spawn for a resumed Design agent. */
+  designAgentLastTurnMs?: number | null;
+  /**
    * Kangentic typed a command into this session as keystrokes
    * (`TerminalSubmit.submitKeystrokes`: a column's auto_command, a typed opening, a recap), which
    * writes with the `system` origin and never sets `hasUserInput`. Set once by
@@ -202,6 +213,8 @@ export interface ManagedSession {
    * taken at spawn). Null for an agent that does not say.
    */
   pluginMajor?: SpawnPluginMajor | null;
+  /** Where the launch's renderer choice came from (`SpawnSessionInput.rendererFrom`). Null when nobody said. */
+  rendererFrom?: RendererChoiceSource | null;
   /**
    * Where a bare `node` came from for this session's hooks, stamped at spawn from the
    * hook-node lookup (`hookNodeStateNow`) so the quit's synchronous record has it.
@@ -251,7 +264,9 @@ export interface ManagedSession {
    * command or when the line sources a launcher file instead of carrying the
    * command. It holds the task's prompt, so it is main-side only, like
    * `launcherPath`: a launch report compares a term the shell could not run with
-   * it (`unrecognized_term`) and sends only that word, never the line.
+   * it (`unrecognized_term`) and sends only that word, never the line. Null on an SSH
+   * host too. A program a POSIX shell could not find (`missing_program`) is then compared
+   * with `agentCliPath` instead.
    */
   typedLine?: string | null;
   /** The typed line sourced a launcher file instead of carrying the command. */
@@ -313,7 +328,7 @@ export interface ManagedSession {
    * `SessionManager.checkPendingLaunchOutput`. On an SSH host it is also stamped
    * when an unclassified read shows the shell's prompt back after the typed line
    * (`isHostPromptBack`), the agent's exit at start. Until then, or until
-   * `AGENT_START_CEILING_MS`, the agent-absence sweep does not judge such a
+   * its start bound (`launchStartBoundMs`), the agent-absence sweep does not judge such a
    * launch: a shell still starting it looks the same as one whose agent left.
    */
   launchFailureIdentifiedAt?: number | null;
@@ -341,17 +356,20 @@ export interface ManagedSession {
   /**
    * Epoch ms of the first event of any kind on the session's event stream,
    * SessionEnd aside (a kill synthesizes one). Stand-ins count: the PTY
-   * tracker's first-frame Prompt and the engine's watchdog idles, which is
-   * right for `hasAgentRunEvidence` (a drawn frame is the agent running) and
-   * wrong for asking whether a hook fired (`agentHookLineAt`).
+   * tracker's first-frame Prompt and silence idle, and the engine's watchdog
+   * idles. That is right for `hasAgentRunEvidence`, which must never miss an
+   * agent that may have run. It is wrong for asking whether a hook fired
+   * (`agentHookLineAt`) and for proof the agent ran (`agentOwnEventAt`), since a
+   * shell's own output makes both of the tracker's.
    */
   agentHookObservedAt?: number | null;
   /**
    * Epoch ms of the first event on the session's event stream that Kangentic did
    * not make (`isSyntheticSessionEvent` false), SessionEnd aside. A hook's line and
    * a status line's event both count, which `agentHookLineAt` misses for the
-   * second. Read by `hasAgentOwnRunEvidence`: a stand-in for shell output that
-   * never ran the typed line is no sign the agent ran (Sentry DESKTOP-36 on 0.69.0).
+   * second. Read by `hasAgentOwnRunEvidence`, which the agent-absence sweep
+   * judges by: a stand-in for shell output that never ran the typed line is no
+   * sign the agent ran (Sentry DESKTOP-36 on 0.69.0, DESKTOP-4Z on 0.75.0).
    */
   agentOwnEventAt?: number | null;
   /**
@@ -395,6 +413,12 @@ export interface ManagedSession {
    * `hook` and `session_id` each come from the agent itself.
    */
   agentRanBy?: AgentRanSignal | null;
+  /**
+   * What the agent's own status records said so far, for an agent that writes them (the pty host's
+   * `programStatus`). Unset for any other agent and on an older SSH helper. Read by the launch and
+   * session-id reports, which tell an agent that never ran a turn from a missed id (Sentry DESKTOP-36).
+   */
+  programStatus?: ProgramStatusFacts;
   /** Epoch ms this session's PTY exited, however it ended. Unset while it runs, and for a row that never had one. */
   exitedAt?: number | null;
   /** A retry that worked has been reported, once. */
@@ -477,9 +501,9 @@ export interface ManagedSession {
    *  handling against an already-deleted session dir. Only set on the
    *  normal-spawn path; left undefined for placeholder/queued sessions. */
   ptyDisposables?: PtyDisposable[];
-  /** Set by a refused start's sibling drain on a sibling whose PTY is still alive on its SSH host: the
-   *  host's session is removed when that PTY's exit lands, not at the drain, so an older host program
-   *  keeps guarding the task while the PTY runs (Sentry DESKTOP-6M). Read by the PTY onExit handler. */
+  /** The PTY is still alive on its SSH host, so the host's session is removed when its exit lands, not now. Set
+   *  by a refused start's sibling drain and by `remove()`, so an older host program keeps guarding the task
+   *  while the PTY runs (Sentry DESKTOP-6M). Read by the PTY onExit handler. */
   removeFromHostAtExit?: boolean;
   /** Set by kill(sessionId, true) before a deliberate force-kill that does NOT
    *  go through suspend() (move-to-To-Do reset, task delete, backlog demote).
@@ -625,6 +649,8 @@ export function toSession(session: ManagedSession): Session {
     hasUserInput: session.hasUserInput || undefined,
     startStalled: session.startStalled || undefined,
     designAgentName: session.designAgentFor ? session.agentName ?? null : undefined,
+    designAgentTurnStartedAt: session.designAgentTurnStartedAt ?? undefined,
+    designAgentLastTurnMs: session.designAgentLastTurnMs ?? undefined,
     permissionMode: session.permissionMode ?? undefined,
     startBlockedReason: session.startBlockedReason ?? undefined,
     suspendedBy: session.suspendedBy ?? undefined,

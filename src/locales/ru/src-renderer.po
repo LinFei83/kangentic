@@ -264,6 +264,11 @@ msgstr "Сеанс {count} мин"
 msgid "{days}d"
 msgstr "{days} д"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "Не удаётся удалить {entryName} в этой папке."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, one {Не удалось остановить # п
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {Не удалось остановить # процесс из {taskCount, plural, one {# задачи} few {# задач} many {# задач} other {# задачи}}.} few {Не удалось остановить # процесса из {taskCount, plural, one {# задачи} few {# задач} many {# задач} other {# задачи}}.} many {Не удалось остановить # процессов из {taskCount, plural, one {# задачи} few {# задач} many {# задач} other {# задачи}}.} other {Не удалось остановить # процесса из {taskCount, plural, one {# задачи} few {# задач} many {# задач} other {# задачи}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} всё ещё на диске."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "Осторожно"
 msgid "Change not saved to disk"
 msgstr "Изменение не сохранено на диск"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Проверьте в терминале, пришло ли начальное сообщение."
@@ -821,7 +831,7 @@ msgstr "Не удалось изменить место ожидания зад�
 msgid "Couldn't check account"
 msgstr "Не удалось проверить аккаунт"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Не удалось переключиться на ветвь"
 
@@ -834,6 +844,11 @@ msgstr "Не удалось завершить задачу"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "Не удалось создать рабочий процесс"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "Не удалось удалить папку проекта"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "Не удалось удалить задачи"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "Не удалось удалить рабочий процесс"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "Не удалось удалить папку worktree"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "Не удалось возобновить агента рабочего
 msgid "Couldn't run again"
 msgstr "Не удалось запустить повторно"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "Не удалось выполнить промпт"
@@ -1819,7 +1839,7 @@ msgstr "Проект недоступен"
 msgid "Projects"
 msgstr "Проекты"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "Доставка промпта не подтверждена"
@@ -2098,6 +2118,11 @@ msgstr "Подготовка продолжается: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Ещё выполняются: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "Сначала остановите один терминал."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "Этот хост используется другой установк
 msgid "This project is no longer in Kangentic."
 msgstr "Этого проекта больше нет в Kangentic."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

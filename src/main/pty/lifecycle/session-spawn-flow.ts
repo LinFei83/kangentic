@@ -35,9 +35,9 @@ import {
   type LiveRefusalSettlement,
   type LiveSpawnRefusalSettler,
 } from '../../remote/live-spawn-refusal';
-import { batchShimEnvironmentOf, batchShimGiveUpDetailOf, directLaunchOfBatchShim } from '../../agent/shared/npm-shim-target';
-import { buildTypedLaunch, launcherFilePath, launchRefusal, TYPED_LINE_BYTE_BUDGET, type TypedLaunch, type TypedLaunchInput } from '../spawn/typed-launch';
-import { accountHomeEnvOf } from '../spawn/account-home-env';
+import { batchShimEnvironmentOf, batchShimGiveUpDetailOf } from '../../agent/shared/npm-shim-target';
+import { buildTypedLaunch, launcherFilePath, launchRefusal, TYPED_LINE_BYTE_BUDGET, type TypedLaunch } from '../spawn/typed-launch';
+import { typedLaunchInput } from '../spawn/typed-launch-input';
 import { sessionManagerReporter } from '../session-manager-report';
 import { noteSessionIdCaptureWindowOpened } from '../agent-launch-report';
 import { isShellPaneSession } from '../../../shared/sessions/session-owner';
@@ -311,27 +311,6 @@ function withoutUnsetNames(environment: Record<string, string>, shimUnset: reado
   if (shimUnset.length === 0) return environment;
   const unsetNames = new Set(shimUnset.map((name) => name.toUpperCase()));
   return Object.fromEntries(Object.entries(environment).filter(([name]) => !unsetNames.has(name.toUpperCase())));
-}
-
-/**
- * What `buildTypedLaunch` needs for this spawn. The session's folder comes from
- * its output paths; a session with neither (a raw `SESSION_SPAWN`) has none.
- */
-function typedLaunchInput(input: SpawnSessionInput, command: string, shell: string): TypedLaunchInput {
-  const outputPath = input.statusOutputPath || input.eventsOutputPath;
-  // Built only for a `.cmd` head, and once however often the launch asks.
-  let shimEnvironment: Record<string, string> | null = null;
-  return {
-    command,
-    shell,
-    platform: process.platform,
-    sessionDirectory: outputPath ? path.dirname(outputPath) : null,
-    batchShimLaunch: (shimPath) => directLaunchOfBatchShim(shimPath, { environment: (shimEnvironment ??= batchShimEnvironmentOf(input.env)) }),
-    // An account's home variable, set again after the shell's startup files (Sentry DESKTOP-4R).
-    reassertEnv: accountHomeEnvOf(input),
-    // Only an agent's line moves off a `.cmd` head for an operator cmd would act on (DESKTOP-4Z).
-    rawCommand: !input.agentParser,
-  };
 }
 
 /** Write the launcher file a typed line sources. False when it could not be written. */
@@ -761,7 +740,7 @@ export async function performSpawn(
         } else if (isLiveSpawnRefusal(retried.error)) {
           // What the settle last saw read clear, and the host refused anyway, so it no longer says which sessions are
           // alive there: drop it, and the drain keeps every sibling it cannot hear the exit of.
-          liveRefusal = { outcome: 'retry_refused', ranForMs: liveRefusal.ranForMs };
+          liveRefusal = { outcome: 'retry_refused', ranForMs: liveRefusal.ranForMs, ...(liveRefusal.oldKill ? { oldKill: liveRefusal.oldKill } : {}) };
         } else {
           liveRefusal = null;
         }
@@ -873,6 +852,7 @@ export async function performSpawn(
     commandTerminalLabel: promotedRow?.commandTerminalLabel,
     commandTerminalNamedByUser: promotedRow?.commandTerminalNamedByUser,
     hasUserInput: input.hasUserInput === true || undefined,
+    designAgentLastTurnMs: input.designAgentLastTurnMs ?? null,
     isolatedSwimlaneId: input.isolatedSwimlaneId,
     exitSequence: input.exitSequence ?? ['\x03'],
     // Asked for this platform's own console only: a WSL shell's close (ConPTY
@@ -892,6 +872,7 @@ export async function performSpawn(
     hookTrust: input.agentParser?.takeSpawnHookTrust?.(id) ?? null,
     folderTrust: input.agentParser?.takeSpawnFolderTrust?.(id) ?? null,
     pluginMajor: input.agentParser?.takeSpawnPluginMajor?.(id) ?? null,
+    rendererFrom: input.rendererFrom ?? null,
     nodeOnPathAtSpawn,
     agentParser: input.agentParser,
     agentName: input.agentName ?? 'agent',
@@ -1146,8 +1127,8 @@ export async function performSpawn(
     context.statusFileReader.flushPendingEvents(id);
     // The host sent the session's last hook files ahead of this exit; its watcher is done.
     releaseRemote();
-    // A refused start's drain left this session on its host while the PTY ran (Sentry DESKTOP-6M). Its exit has
-    // landed, so the host's ledger entry and ring go now, unless a later start took the id back.
+    // A refused start's drain or remove() left this session on its host while the PTY ran (Sentry DESKTOP-6M).
+    // Its exit has landed, so the host's ledger entry and ring go now, unless a later start took the id back.
     if (session.removeFromHostAtExit && !context.registry.get(id)) context.host.post({ type: 'removeSession', sessionId: id });
 
     // Release this session's hold on what its adapter wrote, so hooks don't

@@ -1,15 +1,17 @@
-## Features
-- Agents can rename a workflow over MCP, whether it has started or not ([#1302](https://github.com/Kangentic/kangentic/pull/1302))
-- A task's Design agent spend now counts in the task's cost: the summary strip, the completed task view's Agents card (Main, Isolated, Design), and a Design agents card on the Usage page ([#1303](https://github.com/Kangentic/kangentic/pull/1303))
-- The Design agent draws as many options as a decision really has: one when the answer is clear, two or three when there are real alternatives, up to five ([#1298](https://github.com/Kangentic/kangentic/pull/1298))
-- The web demo has a new scene that steps the Artifacts view's Timeline through a canvas's versions ([#1300](https://github.com/Kangentic/kangentic/pull/1300))
-
 ## Fixes
-- The Artifacts view keeps a canvas where you left it when a new version arrives, instead of throwing it back to the top ([#1299](https://github.com/Kangentic/kangentic/pull/1299))
-- The Artifacts view no longer says the agent's turn ended without saving a version while the agent is still working on your notes ([#1301](https://github.com/Kangentic/kangentic/pull/1301))
-- A note typed on a new mark keeps its text and no longer takes the keyboard from the message box when a version saves ([#1301](https://github.com/Kangentic/kangentic/pull/1301))
-- An artifact page that loaded again no longer shows a failure for answers meant for the page it replaced ([#1302](https://github.com/Kangentic/kangentic/pull/1302))
+- Resuming a paused task on an SSH host could fail, saying the task already had a terminal running there ([#1051](https://github.com/Kangentic/kangentic/issues/1051))
+- After an app update, an SSH host could stay Unreachable until Reconnect was pressed ([#1386](https://github.com/Kangentic/kangentic/pull/1386))
+- Removing a session on an SSH host while its agent was still closing could leave that agent running there ([#1386](https://github.com/Kangentic/kangentic/pull/1386))
+- A task whose worktree folder was gone could not start, and failed again at every launch ([#1378](https://github.com/Kangentic/kangentic/issues/1378))
+- The base branch list was empty with no reason shown when git could not run, for example on a Mac still waiting for the Xcode license to be accepted. The list now shows why ([#1378](https://github.com/Kangentic/kangentic/issues/1378))
+- A Kilo task did not start on Windows when its command held characters the command prompt would act on, saying the agent launcher could not be read ([#1380](https://github.com/Kangentic/kangentic/issues/1380))
+- A card could go idle while a command its agent started in the background was still running ([#1374](https://github.com/Kangentic/kangentic/pull/1374))
+- An agent's picture of an artifact could fail with "could not be drawn this time" on a busy computer. Kangentic now waits a moment and tries again ([#1379](https://github.com/Kangentic/kangentic/issues/1379))
+- An agent whose Browser page closed in the middle of a call is told the page is gone instead of getting an internal error ([#1379](https://github.com/Kangentic/kangentic/issues/1379))
 
 ## Other
-- The web demo's recorded artifact sends are steadier, with tests that pin each recording ([#1300](https://github.com/Kangentic/kangentic/pull/1300))
-- Docs and tests for the changes above, and release process notes from the v0.73.0 run ([a707c3a](https://github.com/Kangentic/kangentic/commit/a707c3a3a22bc5bcbad8e1c90a5bb0dd4b200bb1))
+- Error reports no longer count a background failure nobody saw as an error, and an empty answer from GitHub or Azure DevOps counts as a temporary failure ([#1381](https://github.com/Kangentic/kangentic/issues/1381))
+- Error reports about git say what kind of message git wrote, never its text. Settings > Privacy says so in every language ([#1378](https://github.com/Kangentic/kangentic/issues/1378))
+- Error reports about an SSH host say what was wrong with the program Kangentic installs there ([#1386](https://github.com/Kangentic/kangentic/pull/1386))
+- The docs cover the new SSH, git and launcher behavior, and two causes of test failures on a busy computer were fixed ([#1386](https://github.com/Kangentic/kangentic/pull/1386), [#1385](https://github.com/Kangentic/kangentic/pull/1385), [#1382](https://github.com/Kangentic/kangentic/pull/1382), [#1388](https://github.com/Kangentic/kangentic/pull/1388), [#1389](https://github.com/Kangentic/kangentic/pull/1389))
+- Release steps were updated from the 0.75.0 run ([8a47d01](https://github.com/Kangentic/kangentic/commit/8a47d01cab068ed1c0f22915a9cc3251731f3239), [a768695](https://github.com/Kangentic/kangentic/commit/a768695823ed0e4f4bea7afc0c14e0cdf4255986))

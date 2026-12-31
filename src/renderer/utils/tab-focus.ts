@@ -13,46 +13,52 @@
  * one a focus trap moves for it while handling the same key, and nothing after.
  */
 
-// hmr-safe: one flag that lives for a single task; a Fast Refresh at worst drops one Tab's tip.
-let tabKeyDownPending = false;
-// hmr-safe: whether the listeners are on; the dispose below takes them off and clears it.
-let installed = false;
+import { sharedModuleState } from '../stores/hmr-store-pin';
+
+// Shared by every evaluation of this module (HMR Pattern A). Each new one puts its own listeners in
+// place of the last, and they all set the one flag.
+// @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
+const hotData: Record<string, unknown> | undefined = import.meta.hot?.data;
+const tabFocusState = sharedModuleState(hotData, 'tabFocus', () => ({
+  tabKeyDownPending: false,
+  /** Takes the installed listeners off, or null while none are on. */
+  removeListeners: null as (() => void) | null,
+}));
 
 function handleKeyDown(event: KeyboardEvent): void {
   if (event.key !== 'Tab') {
-    tabKeyDownPending = false;
+    tabFocusState.tabKeyDownPending = false;
     return;
   }
-  tabKeyDownPending = true;
+  tabFocusState.tabKeyDownPending = true;
   window.setTimeout(() => {
-    tabKeyDownPending = false;
+    tabFocusState.tabKeyDownPending = false;
   }, 0);
 }
 
 function handlePointerDown(): void {
-  tabKeyDownPending = false;
+  tabFocusState.tabKeyDownPending = false;
 }
 
 /** Start watching for Tab. Idempotent; the first Tooltip to mount calls it. */
 export function installTabFocusTracker(): void {
-  if (installed || typeof window === 'undefined') return;
-  installed = true;
+  if (tabFocusState.removeListeners !== null || typeof window === 'undefined') return;
   window.addEventListener('keydown', handleKeyDown, true);
   window.addEventListener('pointerdown', handlePointerDown, true);
+  tabFocusState.removeListeners = () => {
+    window.removeEventListener('keydown', handleKeyDown, true);
+    window.removeEventListener('pointerdown', handlePointerDown, true);
+  };
 }
 
 /** True while handling the focus that a Tab or Shift+Tab press moved. */
 export function focusCameFromTab(): boolean {
-  return tabKeyDownPending;
+  return tabFocusState.tabKeyDownPending;
 }
 
-// @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-if (import.meta.hot) {
-  // @ts-expect-error -- Vite handles import.meta.hot
-  import.meta.hot.dispose(() => {
-    window.removeEventListener('keydown', handleKeyDown, true);
-    window.removeEventListener('pointerdown', handlePointerDown, true);
-    installed = false;
-    tabKeyDownPending = false;
-  });
+// Listeners an earlier evaluation left on make way for this one, so an edit to them takes effect.
+if (tabFocusState.removeListeners !== null) {
+  tabFocusState.removeListeners();
+  tabFocusState.removeListeners = null;
+  installTabFocusTracker();
 }

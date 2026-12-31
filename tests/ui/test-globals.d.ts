@@ -78,10 +78,10 @@ declare global {
       ) => void;
       /** Fire main's "these tasks hold their browser surface offscreen" push.
        *  Takes the WHOLE set, as main does. */
-      emitOffscreenSurfaces: (taskIds: string[]) => void;
+      emitOffscreenSurfaces: (surfaces: import('../../src/shared/types').BrowserOffscreenSurface[]) => void;
       /** Seed the set a renderer reads on mount, for a surface that already
        *  existed before this renderer did. */
-      seedOffscreenSurfaces: (taskIds: string[]) => void;
+      seedOffscreenSurfaces: (surfaces: import('../../src/shared/types').BrowserOffscreenSurface[]) => void;
       /** Fire main's "these owners' pages have stopped" push. Takes the WHOLE map, as main does. */
       emitCrashedSurfaces: (surfaces: Record<string, 'out-of-memory' | 'crashed'>) => void;
     };
@@ -143,6 +143,9 @@ declare global {
     /** Pushes `config:writeFailed`, which App.tsx toasts verbatim as the body under its title, at variant 'error', durationMs 12000. Installed once `config.onWriteFailed` has a subscriber, so wait for the app to mount. */
     __mockFireConfigWriteFailed?: (message: string) => void;
 
+    /** Pushes `worktree:folderLeft`, which App.tsx turns into the "Couldn't delete worktree folder" toast. Installed once `projects.onWorktreeFolderLeft` has a subscriber, so wait for the app to mount. */
+    __mockFireWorktreeFolderLeft?: (folderLeft: import('../../src/shared/types').ProjectFolderLeft) => void;
+
     /** Pushes `leftoverProcesses:report`, which App.tsx turns into the leftover-process toast. Installed once `leftoverProcesses.onReport` has a subscriber, so wait for the app to mount. */
     __mockFireLeftoverReport?: (report: import('../../src/shared/types').LeftoverProcessReport) => void;
     /** Pushes `leftoverProcesses:stopSettled`: the outcome of a Stop the host finished after main stopped waiting. Installed once `leftoverProcesses.onStopSettled` has a subscriber. */
@@ -178,8 +181,14 @@ declare global {
     /** Makes `boardConfig.applyPromptChange` REJECT with this message, the board file that could not be written. Read per call. */
     __mockPromptChangeRejects?: string;
 
-    /** Pre-seeds the Board Profiles the mock serves from `boardConfig.getBoardProfiles()`. Set in addInitScript. */
+    /** Pre-seeds the Board Profiles the mock serves from `boardConfig.getBoardProfiles()` for the open board. Set in addInitScript. */
     __mockBoardProfiles?: import('../../src/shared/types').BoardProfile[];
+    /** Pre-seeds Board Profiles by project id, for a spec with more than one board. Set in addInitScript. */
+    __mockBoardProfilesByProject?: Record<string, import('../../src/shared/types').BoardProfile[]>;
+    /** While true, every `boardConfig.getBoardProfiles()` waits for `__mockReleaseBoardProfileReads`. Read per call. */
+    __mockHoldBoardProfileReads?: boolean;
+    /** Answers every held profile read and ends the hold. Defined once a read is held. */
+    __mockReleaseBoardProfileReads?: () => void;
     /** Makes `boardConfig.setBoardProfiles()` reject with this message, leaving the seeded list intact so the store's reload still answers. Set in addInitScript or at runtime. */
     __mockBoardProfilesSaveError?: string;
 

@@ -157,8 +157,9 @@ msgid "Choose agent"
 msgstr "選擇代理"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgid "Click and type in this board"
-msgstr ""
+msgstr "在此看板中點選並輸入"
 
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
@@ -282,10 +283,20 @@ msgstr "要刪除 v{version} 嗎？"
 msgid "Delete v{versionNumber}"
 msgstr "刪除 v{versionNumber}"
 
+#: src/renderer/components/artifacts/design-guide-toast.ts
+#, fuzzy
+msgid "Design guide updated"
+msgstr "設計指南已更新"
+
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Designer"
 msgstr "設計師"
+
+#: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
+#, fuzzy
+msgid "Designer is working. Send a message"
+msgstr "設計師正在工作中。傳送訊息"
 
 #: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
 #, fuzzy
@@ -318,6 +329,11 @@ msgstr "編輯"
 msgid "Edit artifacts"
 msgstr "編輯產物"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "button that zooms to one board"
+msgid "Fit"
+msgstr ""
+
 #: src/renderer/components/artifacts/view/ZoomControl.tsx
 msgid "Fit view"
 msgstr "適合畫面"
@@ -335,11 +351,6 @@ msgstr "知道了"
 #: src/renderer/components/artifacts/view/ArtifactsView.tsx
 msgid "Held for the next agent"
 msgstr "留給下一個代理"
-
-#: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
-#, fuzzy
-msgid "Hotkey"
-msgstr "快速鍵"
 
 #: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
@@ -377,17 +388,25 @@ msgstr "它會填滿任務視窗，讓您的產物使用整個畫面。"
 msgid "Its task was deleted."
 msgstr "其任務已刪除。"
 
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "Last turn"
+msgstr "上一回合"
+
 #: src/renderer/components/artifacts/view/LinkOpeningView.tsx
 #, fuzzy
 msgid "Leave the live page"
 msgstr "離開即時頁面"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Leave this board"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
 msgid "Link to bring in"
 msgstr "要匯入的連結"
 
-#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #: src/renderer/components/artifacts/view/LiveLinkPage.tsx
 #, fuzzy
 msgid "Live"
@@ -445,9 +464,10 @@ msgid "Notes"
 msgstr "備註"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision not yet settled"
 msgid "Open"
-msgstr ""
+msgstr "未決定"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -598,9 +618,10 @@ msgid "Resize the agent drawer"
 msgstr "調整代理抽屜大小"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision settled"
 msgid "Resolved"
-msgstr ""
+msgstr "已決定"
 
 #: src/renderer/components/artifacts/publish-toasts.ts
 msgid "Retry"
@@ -638,8 +659,9 @@ msgid "Sending"
 msgstr "傳送中"
 
 #: src/renderer/components/artifacts/view/ArtifactTimeline.tsx
+#, fuzzy
 msgid "Sent by the task's agent"
-msgstr ""
+msgstr "由任務的代理傳送"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -690,11 +712,6 @@ msgstr "這不是連結。請貼上以 http 或 https 開頭的網址。"
 msgid "The agent's bar slides it up."
 msgstr "按一下代理列即可向上滑出。"
 
-#: src/renderer/components/artifacts/view/ArtifactsView.tsx
-#, fuzzy
-msgid "The agent's turn ended without saving a version."
-msgstr "代理的回合已結束，但未儲存版本。"
-
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
 msgid "The Artifacts view"
@@ -739,6 +756,11 @@ msgstr "此畫布的 canvas.json 無法由檢視讀取。"
 #, fuzzy
 msgid "This task's next agent gets your message first."
 msgstr "此任務的下一個代理會先收到您的訊息。"
+
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "This turn"
+msgstr "本回合"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #, fuzzy
@@ -811,3 +833,7 @@ msgstr "影像會留在訊息框中，直到有代理執行。"
 #, fuzzy
 msgid "Zoom and pan"
 msgstr "縮放與平移"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Zoom to this board"
+msgstr ""

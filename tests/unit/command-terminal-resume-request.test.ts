@@ -26,7 +26,7 @@ function makeSliceStore() {
     const partial = typeof updater === 'function' ? updater(state as unknown as SessionStore) : updater;
     state = { ...state, ...partial };
   };
-  const sliceCreator = createTransientSessionSlice(undefined);
+  const sliceCreator = createTransientSessionSlice();
   const slice = sliceCreator(set as unknown as Parameters<typeof sliceCreator>[0], get, {} as unknown as Parameters<typeof sliceCreator>[2]);
   state = { ...state, ...slice };
   return { slice, getState: () => state as unknown as SessionStore };
@@ -76,6 +76,52 @@ describe('Command Terminal resume requests', () => {
     const before = getState().pendingCommandTerminalResumes;
     getState().dropCommandTerminalResumesExcept('proj-1', new Set(['slot-1']));
     expect(getState().pendingCommandTerminalResumes).toBe(before);
+  });
+});
+
+/**
+ * The toolbar's Prompts menu hands a picked prompt to the panel's layer, which
+ * hands it to the new terminal's window. A picked prompt runs exactly once, and
+ * that rests on each hand-off being taken once, by whoever takes it first.
+ */
+describe('Command Terminal prompt requests', () => {
+  it('gives a waiting launch to one taker, and only for its own project', () => {
+    const { slice, getState } = makeSliceStore();
+    slice.requestCommandTerminalPromptLaunch('proj-1', 'prompt-a');
+    expect(getState().takeCommandTerminalPromptLaunch('proj-2')).toBeNull();
+    expect(getState().takeCommandTerminalPromptLaunch('proj-1')).toEqual({ projectId: 'proj-1', promptId: 'prompt-a' });
+    expect(getState().takeCommandTerminalPromptLaunch('proj-1')).toBeNull();
+    expect(getState().takeCommandTerminalPromptLaunch()).toBeNull();
+  });
+
+  it('gives a launch back with its project when no project is named', () => {
+    const { slice, getState } = makeSliceStore();
+    slice.requestCommandTerminalPromptLaunch('proj-1', 'prompt-a');
+    expect(getState().takeCommandTerminalPromptLaunch()).toEqual({ projectId: 'proj-1', promptId: 'prompt-a' });
+    expect(getState().commandTerminalPromptLaunches).toEqual([]);
+  });
+
+  it('queues a prompt picked while another waits, and gives them back in the order picked', () => {
+    const { slice, getState } = makeSliceStore();
+    slice.requestCommandTerminalPromptLaunch('proj-1', 'prompt-a');
+    slice.requestCommandTerminalPromptLaunch('proj-2', 'prompt-b');
+    slice.requestCommandTerminalPromptLaunch('proj-1', 'prompt-c');
+    expect(getState().takeCommandTerminalPromptLaunch('proj-1')?.promptId).toBe('prompt-a');
+    expect(getState().takeCommandTerminalPromptLaunch('proj-1')?.promptId).toBe('prompt-c');
+    expect(getState().takeCommandTerminalPromptLaunch('proj-1')).toBeNull();
+    expect(getState().takeCommandTerminalPromptLaunch()).toEqual({ projectId: 'proj-2', promptId: 'prompt-b' });
+  });
+
+  it('hands a slot its prompt once, and drops one whose slot has no window', () => {
+    const { slice, getState } = makeSliceStore();
+    slice.requestCommandTerminalPrompt('proj-1', 'slot-1', 'prompt-a');
+    getState().requestCommandTerminalPrompt('proj-1', 'slot-2', 'prompt-b');
+    getState().requestCommandTerminalPrompt('proj-2', 'slot-2', 'prompt-c');
+    getState().dropCommandTerminalPromptsExcept('proj-1', new Set(['slot-1']));
+    expect(getState().takeCommandTerminalPrompt('proj-1', 'slot-2')).toBeNull();
+    expect(getState().takeCommandTerminalPrompt('proj-2', 'slot-2')).toBe('prompt-c');
+    expect(getState().takeCommandTerminalPrompt('proj-1', 'slot-1')).toBe('prompt-a');
+    expect(getState().takeCommandTerminalPrompt('proj-1', 'slot-1')).toBeNull();
   });
 });
 

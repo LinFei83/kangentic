@@ -26,6 +26,7 @@ import { useLingui } from '@lingui/react/macro';
 import { BranchPicker } from '../dialogs/BranchPicker';
 import { LaunchOverlay } from '../LaunchOverlay';
 import { IconBadge } from '../IconBadge';
+import { browserBadgeKind } from '../browser/browser-badge-kind';
 import { changesBadgeKind, useChangesFacts } from '../dialogs/git/git-badge';
 import { useGitActions, type GitCheckout } from '../dialogs/git/useGitActions';
 import { HeaderActionButton } from '../HeaderActionButton';
@@ -70,9 +71,9 @@ import { startCommandTerminalSwapDrag } from './swap-drag';
 import { PanelErrorBoundary } from '../PanelErrorBoundary';
 import { ipcErrorClassName, ipcFailureToastFields } from '../../lib/ipc-error';
 import { reportRendererFailure } from '../../utils/renderer-failure';
+import { startBoardPromptInBackground, toastBoardPromptFailed, toastBoardPromptStartWarnings } from '../../utils/board-prompt-start';
 import { useTaskSplitResize } from '../../hooks/useTaskSplitResize';
 import { useAgentDriveVeil } from '../../hooks/useAgentDriveVeil';
-import { useIsAgentDrivingSession } from '../../stores/agent-drive-store';
 import { useKeybinding } from '../../hooks/useKeybinding';
 import { usePopOut } from '../../pop-out/usePopOut';
 import { closeBrowserForTask } from '../browser/close-browser';
@@ -80,6 +81,7 @@ import { commandTerminalBrowserOwner } from '../../../shared/browser/browser-own
 import {
   COMMAND_TERMINAL_BROWSER_SLOT_ATTRIBUTE,
   announceCommandTerminalBrowserSlot,
+  dropBrowserOfFailedStart,
   hydrateCommandTerminalBrowser,
   showCommandTerminalBrowser,
   toggleCommandTerminalBrowser,
@@ -248,10 +250,13 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
   const browserCrash = useCommandTerminalBrowserCrash(browserProjectId, slot);
   const browserPopOut = usePopOut('browser', { taskId: browserOwnerKey ?? '', projectId: browserProjectId ?? '' });
   const showBrowser = browserOpen && !browserPopOut.isOpen;
-  // Whether this terminal's agent is driving its page right now (the pill's
-  // dot), and the shaped envelope the pane's veil reads (the slot's accent edge).
-  const browserDriving = useIsAgentDrivingSession(sessionId);
-  const agentDrivingBrowser = useAgentDriveVeil(sessionId).visible && showBrowser;
+  // Whether this terminal's agent is driving its page: the run the pane's veil
+  // reads, held across the gaps between calls. The pill's badge shows it wherever
+  // the page is, an offscreen one included, and the slot's accent edge only
+  // beside a showing pane.
+  const offscreenDriving = useSessionStore((state) => browserOwnerKey !== null && state.browserOffscreenDrivenTasks.has(browserOwnerKey));
+  const browserDriving = useAgentDriveVeil(sessionId, offscreenDriving).visible;
+  const agentDrivingBrowser = browserDriving && showBrowser;
   // Browser and Changes share the terminal's side, as in a task window: the
   // toggles put the other away, and Changes never shows beside a showing pane.
   const showChanges = changesOpen && !showBrowser;
@@ -430,25 +435,77 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
       return;
     }
 
+    // A prompt picked in the toolbar's menu opened this window to run in. An Earlier
+    // row clicked since waits on the slot, and opens beside the prompt once it runs.
+    const boardPromptId = state.takeCommandTerminalPrompt(currentProjectId, slot) ?? undefined;
     // An Earlier row that opened this window asked it to resume a conversation.
-    const resumeAgentSessionId = state.takeCommandTerminalResume(currentProjectId, slot) ?? undefined;
-    state.spawnTransientSession(slot, undefined, undefined, resumeAgentSessionId)
+    const resumeAgentSessionId = boardPromptId
+      ? undefined
+      : state.takeCommandTerminalResume(currentProjectId, slot) ?? undefined;
+
+    // A prompt that has to be typed in (line breaks or quotes on Windows) answers
+    // this call only once it is delivered, long after its terminal is running. So
+    // the window takes the terminal as main announces it. Otherwise the cover would
+    // hide a working agent, and the terminal would fit late. It runs until the start
+    // settles, not until this window unmounts: a panel hidden meanwhile still pairs.
+    let earlyPairedSessionId: string | null = null;
+    type SessionState = ReturnType<typeof useSessionStore.getState>;
+    const pairWithStartedTerminal = (sessionState: SessionState, previousState: SessionState): void => {
+      if (earlyPairedSessionId !== null) return;
+      // Every store write lands here, a working agent's activity and usage included.
+      if (sessionState.sessions === previousState.sessions
+        && sessionState.transientSessions === previousState.transientSessions) return;
+      const started = findAdoptableTransientSession(sessionState.sessions, sessionState.transientSessions, currentProjectId, slot);
+      if (!started) return;
+      earlyPairedSessionId = started.id;
+      liveSessionIdRef.current = started.id;
+      sessionState.adoptTransientSession(currentProjectId, slot, started);
+      setSessionId(started.id);
+    };
+    // The terminal this window paired with is no longer the slot's: it ended (a Stop, its
+    // agent exiting), or a branch switch runs another one here. Every end drops or replaces
+    // the slot's entry, and a hidden panel leaves it alone.
+    const hasMovedOn = (): boolean => earlyPairedSessionId !== null
+      && useSessionStore.getState().transientSessions[transientKey(currentProjectId, slot)]?.sessionId !== earlyPairedSessionId;
+    const stopPairing = boardPromptId ? useSessionStore.subscribe(pairWithStartedTerminal) : null;
+
+    state.spawnTransientSession(slot, { resumeAgentSessionId, boardPromptId, hasMovedOn })
       .then((result) => {
+        if (hasMovedOn()) return;
         liveSessionIdRef.current = result.session.id;
         setSessionId(result.session.id);
         // The panel may have been hidden and reopened meanwhile, which closed this window.
         showLandedStart(currentProjectId, slot);
         // A row clicked while this terminal was still starting.
         takePendingResumeRef.current();
-        if (result.checkoutError) {
+        if (boardPromptId) {
+          toastBoardPromptStartWarnings(currentProjectId, result);
+        } else if (result.checkoutError) {
           useToastStore.getState().addToast({ title: i18n._(msg`Couldn't check out branch`), message: result.checkoutError, variant: 'warning' });
         }
       })
       .catch((error) => {
         // Another terminal took this slot first. The user asked for a terminal, not for a
         // slot, so the start moves to the next free one and there is nothing to report.
-        if (ipcErrorClassName(error) === COMMAND_TERMINAL_SLOT_TAKEN_ERROR_NAME
-          && startInNextSlot({ windowId, slot, resumeAgentSessionId })) return;
+        if (ipcErrorClassName(error) === COMMAND_TERMINAL_SLOT_TAKEN_ERROR_NAME) {
+          const outcome = startInNextSlot({ windowId, slot, resumeAgentSessionId, boardPromptId });
+          if (outcome === 'moved') return;
+          // A picked prompt runs even when the panel it was to show in is gone. The next
+          // open reconciles this window away.
+          if (outcome === 'panel-gone' && boardPromptId) {
+            void startBoardPromptInBackground(currentProjectId, boardPromptId);
+            return;
+          }
+        }
+        if (boardPromptId) {
+          reportRendererFailure('command_terminal', 'launch_board_prompt', error);
+          // Its terminal was on screen and has ended, which is no more news than any other
+          // terminal's end. The window closed with it, or runs another terminal now.
+          if (hasMovedOn()) return;
+          toastBoardPromptFailed(currentProjectId, error);
+          changeLayout(() => closeWindow(windowId));
+          return;
+        }
         // The window closes below and the user has no terminal. The reporter drops a refusal
         // main's wrap saw, so what it sends is a failure in this window's own start.
         reportRendererFailure('command_terminal', 'spawn', error);
@@ -459,10 +516,13 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
           ...ipcFailureToastFields(error, String(error)),
           variant: 'error',
         });
+        // A pill pressed while this was starting goes with the window.
+        dropBrowserOfFailedStart(currentProjectId, slot);
         // Drop just this window; the layer's count bridge hides the layer if it
         // was the last one. The count changes, so the panel moves to its place.
         changeLayout(() => closeWindow(windowId));
-      });
+      })
+      .finally(() => stopPairing?.());
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -488,7 +548,10 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
   const [startingResume, setStartingResume] = useState(() => {
     if (mountAttach?.session.resuming) return true;
     const projectId = useProjectStore.getState().currentProject?.id ?? null;
-    return projectId !== null && !!useSessionStore.getState().pendingCommandTerminalResumes[transientKey(projectId, slot)];
+    if (projectId === null) return false;
+    const { pendingCommandTerminalPrompts, pendingCommandTerminalResumes } = useSessionStore.getState();
+    const key = transientKey(projectId, slot);
+    return !pendingCommandTerminalPrompts[key] && !!pendingCommandTerminalResumes[key];
   });
   // The launch overlay's label, before the spawn returns and after it, so the
   // hand-off from the window's overlay to the pane's reads as one surface.
@@ -564,7 +627,7 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
     branch?: string,
     resumeAgentSessionId?: string,
   ) => {
-    const result = await useSessionStore.getState().spawnTransientSession(slot, branch, grid, resumeAgentSessionId);
+    const result = await useSessionStore.getState().spawnTransientSession(slot, { branch, grid, resumeAgentSessionId });
     liveSessionIdRef.current = result.session.id;
     setSessionId(result.session.id);
     // A row clicked while this terminal started opens beside it.
@@ -938,7 +1001,7 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
           )}
 
           {/* The task window's Browser pill: the same control, tip, shortcut and
-              running badge, for this terminal's own pane. */}
+              badge, for this terminal's own pane. */}
           {showPill('browser') && (
             <div data-pill-id="browser" className="relative flex-shrink-0">
               <HeaderActionButton
@@ -948,20 +1011,21 @@ export function CommandTerminalWindow({ managedWindow, isMaximized }: CommandTer
                 tip={browserOpen ? t`Hide browser` : t`Show browser`}
                 keys="commandTerminal.toggleBrowser"
                 // Hiding is not closing: the page stays loaded, which the name does not say.
-                // A stopped page says why, ahead of either (task #1226).
+                // A stopped page says why, ahead of either (task #1226). The badge is
+                // `aria-hidden`, so a drive is said here too.
                 detail={browserCrash === 'out-of-memory'
                   ? t`Page ran out of memory`
                   : browserCrash === 'crashed'
                     ? t`Page crashed`
-                    : browserOpen ? t`Kept alive until you close it` : browserAlive ? t`Page kept` : undefined}
+                    : browserDriving
+                      ? t`Agent is driving`
+                      : browserAlive ? t`Page kept` : undefined}
                 ariaLabel={t`Toggle browser`}
                 testId="command-bar-browser-toggle"
               />
               {browserAlive && (
                 <IconBadge
-                  kind={browserCrash ? 'problems' : 'running'}
-                  pulse={!browserCrash}
-                  driving={!browserCrash && browserDriving}
+                  kind={browserBadgeKind(browserCrash, browserDriving)}
                   testId="command-bar-browser-toggle-alive"
                 />
               )}

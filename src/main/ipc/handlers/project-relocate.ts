@@ -9,6 +9,7 @@ import { BacklogAttachmentRepository } from '../../db/repositories/backlog-attac
 import { WorktreeManager } from '../../git/worktree-manager';
 import { stopRemovedWorktreeDeletion } from '../../git/removed-worktrees';
 import { isGitRepo } from '../../git/git-checks';
+import { isXcodeLicenseRefusal } from '../../git/git-command-error';
 import { runGitWithTimeout } from '../../git/git-spawn';
 import { getProjectDb } from '../../db/database';
 import { isLiveSession } from '../../pty/session-registry';
@@ -21,6 +22,7 @@ import { replacePathPrefix } from '../../shared/paths';
 import { discardProjectSpares } from '../helpers/spare-worktrees';
 import { endDesignAgentsOfProject } from '../../artifacts/design-agent';
 import { handlerStepReporter } from '../helpers/handler-step-report';
+import { settleProjectDeletion } from '../helpers/project-folder-removal';
 import type { ProjectRelocateOptions, ProjectRelocateResult, ProjectRelocateWarning } from '../../../shared/types';
 import type { IpcContext } from '../ipc-context';
 import { RefusalError } from '../../../shared/error-reporting/refusal';
@@ -97,6 +99,8 @@ export async function relocateProject(
   const storedOldPath = project.path;
   const oldPath = path.resolve(storedOldPath);
   if (isSamePath(oldPath, resolved)) return { project, warnings };
+  // A delete of the project that was there would go on removing files under this one.
+  await settleProjectDeletion(resolved);
 
   // Mode-aware validation of the source and destination.
   if (mode === 'move') {
@@ -233,8 +237,12 @@ export async function relocateProject(
       await runGitWithTimeout(resolved, ['worktree', 'repair', ...existingWorktreePaths], { timeoutMs: 30_000 });
     } catch (err) {
       // Every task worktree's git still points at the old folder, so git fails in each
-      // one until it is repaired by hand.
-      handlerStepReporter.report(err, { tags: { area: 'relocate', step: 'worktree_repair' } });
+      // one until it is repaired by hand. Not reported on a Mac whose Xcode license is not
+      // accepted: git runs nothing there, which is the user's setup, and this runner's error
+      // carries no `gitCause` for the reporter to skip.
+      if (!isXcodeLicenseRefusal(err)) {
+        handlerStepReporter.report(err, { tags: { area: 'relocate', step: 'worktree_repair' } });
+      }
       console.warn('[PROJECT_RELOCATE] git worktree repair failed (non-fatal):', err);
     }
     // Spare worktrees are not repaired: a pnpm install's junctions hold the

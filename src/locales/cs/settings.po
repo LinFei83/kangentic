@@ -57,10 +57,20 @@ msgstr "{comboName} už používá váš OS nebo jiná aplikace. Zvolte jinou."
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, one {Zjištěn konflikt} few {Zjištěny konflikty} many {Zjištěny konflikty} other {Zjištěny konflikty}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, one {# změna} few {# změny} many {# změny} other {# změn}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, one {# soubor} few {# soubory} many {# souboru} other {# souborů}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, one {Odebere se vaše změna.} few {Odeberou se vaše # změny.} many {Odebere se # vaší změny.} other {Odebere se # vašich změn.}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
@@ -810,6 +820,7 @@ msgid "Change foreground"
 msgstr "Změnit popředí"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 #, fuzzy
 msgid "Changes"
@@ -943,7 +954,12 @@ msgstr "Zavře všechna otevřená okna úloh"
 msgid "Closes the focused task window"
 msgstr "Zavře aktivní okno úlohy"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "Zavře nepoužívané prohlížeče po 30 minutách."
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "Pokud okno teď zavřete, úpravy průvodce návrhem budou zahozeny."
@@ -1396,7 +1412,7 @@ msgid "Description"
 msgstr "Popis"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "Pokyny pro návrh"
@@ -1475,12 +1491,12 @@ msgstr "Diktování bylo zastaveno po opakovaných pádech. Zkuste to znovu po r
 msgid "Diff view"
 msgstr "Zobrazení rozdílů"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard"
 msgstr "Zahodit"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard unsaved changes?"
 msgstr "Zahodit neuložené změny?"
@@ -1723,18 +1739,38 @@ msgstr "Velikost písma"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "U pádu při zavírání aplikace, zda ji zavřel uživatel, aktualizace nebo systém"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "U složky odstraněného projektu, kterou nešlo odebrat, rozmezí doby, po kterou se o to aplikace pokoušela, zda v ní zůstal spuštěný proces a zda to, co ji drželo, patřilo aplikaci (nikdy který program)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "U návrháře, který se zasekl při spuštění, zda se jeho agent spustil a kde byl nastaven jeho režim obrazovky (nikdy hodnota nastavení)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "U neúspěšné automatizace její spouštěč a u vložené zprávy pevné kódy toho, co vložení zaznamenalo, a rozsah velikosti výstupu po něm (nikdy samotný výstup)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "U neúspěšného kroku gitu pevné kódy toho, který příkaz gitu selhal, co git odmítl, jaký důvod uvedl systém a jaký druh souboru gitu byl nalezen (nikdy samotný text gitu ani jeho cesta)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "U neúspěšného kroku gitu pevné kódy toho, který příkaz gitu selhal, jeho návratový kód, co git odmítl, jaký druh textu vypsal, jaký důvod uvedl systém, jaký druh souboru gitu byl nalezen a zda zůstala složka úkolu (nikdy samotný text gitu ani jeho cesta)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "U ošetřené chyby její typ, pevný kód selhání a u pádu rozhraní názvy komponent, ve kterých nastala (nikdy samotný text chyby)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "U snímku obrazovky stránky, u kterého vypršel časový limit, zda se stránka ještě načítala, zda aplikaci odpověděla a zda se mezitím znovu načetla (nikdy jaká stránka)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1748,6 +1784,11 @@ msgstr "U složky úkolu, kterou nešlo odebrat, zda v ní aplikace právě ukon
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "U účtu agenta, jehož přihlášení nešlo přečíst, pevný kód podoby odpovědi a rozsah velikosti (nikdy samotná odpověď)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "U agenta, jehož spuštění na hostiteli SSH selhalo, zda přerušené spojení ztratilo odpověď hostitele a zda hostitel požadavek obdržel (nikdy který hostitel)"
 
@@ -1755,6 +1796,11 @@ msgstr "U agenta, jehož spuštění na hostiteli SSH selhalo, zda přerušené 
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "U agenta, jehož spuštění selhalo, pevné kódy příkazu, který shell nedokázal spustit při vlastním startu, a toho, co shell zobrazil naposledy (nikdy samotný text)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "U agenta, jehož spuštění selhalo, pevné kódy pro jeho poslední stav a obrazovku, pro to, jak skončil jeho předchozí běh, a jak dopadl opakovaný pokus (nikdy samotný text)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1795,6 +1841,11 @@ msgstr "Přeposílá šifrovaný provoz a nikdy nedrží vaše klíče."
 #, fuzzy
 msgid "Full control"
 msgstr "Plná kontrola"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "Celý text"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2007,6 +2058,11 @@ msgstr "Jak se o jednotlivých událostech dozvíte."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
+msgid "Idle browsers"
+msgstr "Nečinné prohlížeče"
+
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Ignore whitespace"
 msgstr "Ignorovat bílé znaky"
 
@@ -2139,7 +2195,7 @@ msgstr "Ponechat"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "Po uvolnění ještě chvíli nahrávat, aby se neuřízlo poslední slovo."
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Keep editing"
 msgstr "Pokračovat v úpravách"
@@ -2507,6 +2563,11 @@ msgstr "Žádní agenti s účty"
 #, fuzzy
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "Nemáte fotoaparát? Zkopírujte odkaz a vložte ho do aplikace."
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "Žádné změny"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 #, fuzzy
@@ -3192,6 +3253,11 @@ msgstr "Změnit pořadí"
 msgid "Reorder {name}"
 msgstr "Změnit pořadí: {name}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset"
+msgstr "Obnovit"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 #, fuzzy
 msgid "Reset all"
@@ -3201,6 +3267,11 @@ msgstr "Obnovit vše"
 #, fuzzy
 msgid "Reset all hotkeys?"
 msgstr "Obnovit všechny klávesové zkratky?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "Obnovit pokyny pro návrh?"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -3306,8 +3377,8 @@ msgstr "Běží na tomto počítači, pokud nezvolíte zpřesnění v cloudu."
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "Spustí jeden krátký tah a ověří, zda {agentName} tento účet znovu přijme"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
 msgid "Save"
@@ -4182,6 +4253,11 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "Podtržení"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Undo"
+msgstr "Zpět"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
@@ -4205,8 +4281,8 @@ msgstr "Využití"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "Analytika používání se odesílá na vlastní server Kangentic, na kterém běží Umami, open-source analytická platforma. Žádné soubory cookie. Z vaší IP adresy se určí země, region a město; adresa se nikdy neukládá. S každou událostí se odesílá analytické ID, které není propojené s vaším jménem, e-mailem ani účtem."
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "Analytika používání se odesílá na vlastní server Kangentic, na kterém běží Umami, open-source analytická platforma. Žádné soubory cookie. Z vaší IP adresy se určí země a region; adresa se nikdy neukládá. S každou událostí se odesílá analytické ID, které není propojené s vaším jménem, e-mailem ani účtem."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4351,6 +4427,11 @@ msgstr "Co neshromažďujeme"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "Když se úklid zbylých složek úkolů sám zastaví, kolik složek a úkolů napočítal, a rozmezí stáří nejnovější složky (nikdy jejich názvy)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "Když zápis do databáze musel čekat, rozsah toho, jak dlouho databázi držel zápis na pozadí"
 
@@ -4411,8 +4492,18 @@ msgstr "Při přesunu do Hotovo"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "Když spuštění nemohl provést žádný účet agenta, kolik účtů mělo jednotlivé stavy přihlášení (nikdy které účty)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "Když aplikace drží mnoho popisovačů souborů, rozsahy toho, kolik jich držela, jakých druhů a jak dlouho běžela"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "Když chybí soubor vyhledávání aplikace, rozmezí toho, kolik balíčků aplikace chybí"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

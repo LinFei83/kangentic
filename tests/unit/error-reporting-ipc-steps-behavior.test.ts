@@ -671,11 +671,13 @@ describe('project delete', () => {
             if (target === WORKTREES_DIR) return harness.listWorktrees();
             throw missingFile();
           }),
-          rmSync: vi.fn((target: string) => {
-            harness.removeFolder(target);
-            harness.removedPaths.push(target);
-          }),
         },
+      }),
+      '../../src/main/git/remove-folder-within-budget': () => ({
+        removeFolderWithinBudget: vi.fn(async (target: string) => {
+          harness.removeFolder(target);
+          harness.removedPaths.push(target);
+        }),
       }),
       '../../src/main/git/removed-worktrees': async () => ({
         ...(await vi.importActual<typeof import('../../src/main/git/removed-worktrees')>('../../src/main/git/removed-worktrees')),
@@ -705,6 +707,7 @@ describe('project delete', () => {
           removeWorktree = async () => true;
         },
         prepareWorktreeForRemoval: vi.fn(async () => undefined),
+        holderTreeOf: vi.fn(() => 'none'),
       }),
       '../../src/main/git/git-checks': () => ({
         isGitRepo: vi.fn(() => false),
@@ -777,10 +780,13 @@ describe('project delete', () => {
       recoveredProjects: new Set<string>(),
       snapshottedProjects: new Set<string>(),
     };
-    return () => cleanupProject(context as never, PROJECT_ID, PROJECT_PATH);
+    return async () => {
+      const removeFolder = await cleanupProject(context as never, PROJECT_ID, PROJECT_PATH);
+      return removeFolder();
+    };
   }
 
-  it('leaves .kangentic on disk and reports when the worktree folders cannot be listed', async () => {
+  it('reports when the worktree folders cannot be listed, and still removes .kangentic', async () => {
     const harness = makeHarness();
     harness.existingPaths.add(WORKTREES_DIR);
     harness.listWorktrees = () => { throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); };
@@ -788,9 +794,9 @@ describe('project delete', () => {
 
     await cleanup();
 
-    // Before, the failed listing read as "no worktrees" and the recursive delete ran,
-    // following any link an unlisted worktree still held.
-    expect(harness.removedPaths).not.toContain(KANGENTIC_DIR);
+    // The walk that removes it takes a link out as a link, so one an unlisted worktree
+    // still holds is not followed.
+    expect(harness.removedPaths).toContain(KANGENTIC_DIR);
     expectOnlyStepReport('projects', 'delete_links_unreadable', 'Error');
   });
 
@@ -806,15 +812,15 @@ describe('project delete', () => {
     expect(reportHandledError).not.toHaveBeenCalled();
   });
 
-  it('leaves .kangentic on disk when a set-aside copy that may hold a link is still there', async () => {
+  it('removes .kangentic when a set-aside copy that may hold a link is still there', async () => {
     const harness = makeHarness();
     harness.removedCopyHoldsLink = true;
     const cleanup = await loadCleanupProject(harness);
 
     await cleanup();
 
-    expect(harness.removedPaths).not.toContain(KANGENTIC_DIR);
-    // The deleter reports its own failed delete: this site only keeps the folder.
+    expect(harness.removedPaths).toContain(KANGENTIC_DIR);
+    // The deleter reports its own failed delete.
     expect(stepReports()).toHaveLength(0);
   });
 
@@ -823,7 +829,7 @@ describe('project delete', () => {
     harness.listTasks = () => { throw defect(); };
     const cleanup = await loadCleanupProject(harness);
 
-    await expect(cleanup()).resolves.toBeUndefined();
+    await expect(cleanup()).resolves.toBeNull();
 
     expect(harness.removedPaths).toContain(KANGENTIC_DIR);
     expectOnlyStepReport('projects', 'delete_tasks_read');
@@ -834,7 +840,7 @@ describe('project delete', () => {
     harness.detachWorkflows = () => { throw defect(); };
     const cleanup = await loadCleanupProject(harness);
 
-    await expect(cleanup()).resolves.toBeUndefined();
+    await expect(cleanup()).resolves.toBeNull();
 
     expect(harness.removedPaths).toContain(KANGENTIC_DIR);
     expectOnlyStepReport('projects', 'workflow_detach');
@@ -845,7 +851,7 @@ describe('project delete', () => {
     harness.removeFolder = (target) => { if (target === KANGENTIC_DIR) throw defect(); };
     const cleanup = await loadCleanupProject(harness);
 
-    await expect(cleanup()).resolves.toBeUndefined();
+    await expect(cleanup()).resolves.toMatchObject({ path: KANGENTIC_DIR });
 
     expectOnlyStepReport('projects', 'delete_kangentic_folder');
   });

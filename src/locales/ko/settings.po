@@ -57,10 +57,20 @@ msgstr "{comboName}은(는) OS 또는 다른 앱에서 이미 사용 중입니�
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, other {충돌 감지됨}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, other {변경 사항 #개}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, other {파일 #개}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, other {변경 사항 #개가 제거됩니다.}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
@@ -810,6 +820,7 @@ msgid "Change foreground"
 msgstr "전경 변경"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 #, fuzzy
 msgid "Changes"
@@ -943,7 +954,12 @@ msgstr "열려 있는 모든 작업 창을 닫습니다"
 msgid "Closes the focused task window"
 msgstr "포커스된 작업 창을 닫습니다"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "사용하지 않는 브라우저를 30분 후에 닫습니다."
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "지금 닫으면 디자인 가이드의 편집 내용이 삭제됩니다."
@@ -1396,7 +1412,7 @@ msgid "Description"
 msgstr "설명"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "디자인 가이드"
@@ -1475,12 +1491,12 @@ msgstr "반복된 충돌로 받아쓰기가 중지되었습니다. 다시 시도
 msgid "Diff view"
 msgstr "Diff 보기"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard"
 msgstr "삭제"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard unsaved changes?"
 msgstr "저장되지 않은 변경 사항을 삭제할까요?"
@@ -1723,18 +1739,38 @@ msgstr "글꼴 크기"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "앱이 종료되는 동안 발생한 충돌의 경우 앱을 종료한 것이 사용자, 업데이트, 시스템 중 무엇인지"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "삭제한 프로젝트의 폴더를 제거하지 못한 경우 앱이 시도한 시간의 범위, 그 폴더에 실행 중인 프로세스가 남아 있었는지 여부와 폴더를 점유한 것이 앱 자체의 것인지 여부(어떤 프로그램인지는 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "시작 중에 멈춘 디자이너의 경우, 해당 에이전트가 시작되었는지 여부와 화면 모드가 설정된 위치(설정 값은 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "실패한 자동화의 트리거, 그리고 붙여 넣은 메시지의 경우 붙여 넣기에서 관찰된 내용을 나타내는 고정 코드와 이후 출력의 크기 범위(출력 내용은 포함하지 않음)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "실패한 Git 단계의 경우 실패한 Git 명령, Git이 거부한 항목, 시스템이 제시한 이유, 발견된 Git 파일의 종류를 나타내는 고정 코드(Git 자체 텍스트나 경로는 포함하지 않음)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "실패한 Git 단계의 경우 실패한 Git 명령, 종료 코드, Git이 거부한 항목, Git이 출력한 텍스트의 종류, 시스템이 제시한 이유, 발견된 Git 파일의 종류, 작업 폴더가 남았는지 여부를 나타내는 고정 코드(Git 자체 텍스트나 경로는 포함하지 않음)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "처리된 오류의 경우 오류 유형, 고정 실패 코드, 그리고 인터페이스 충돌이면 오류가 발생한 구성 요소 이름(오류 자체 텍스트는 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "시간 초과된 페이지 스크린샷의 경우 페이지가 아직 로드 중이었는지 여부, 앱에 응답했는지 여부, 그동안 다시 로드되었는지 여부(어떤 페이지인지는 포함하지 않음)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1748,6 +1784,11 @@ msgstr "제거하지 못한 작업 폴더의 경우 앱이 그 폴더에서 프�
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "로그인 상태를 읽을 수 없었던 에이전트 계정의 경우 응답 형태를 나타내는 고정 코드와 크기 범위(응답 내용은 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "SSH 호스트에서 시작에 실패한 에이전트의 경우 연결이 끊겨 호스트의 응답이 손실되었는지 여부와 호스트가 요청을 받았는지 여부(어떤 호스트인지는 포함하지 않음)"
 
@@ -1755,6 +1796,11 @@ msgstr "SSH 호스트에서 시작에 실패한 에이전트의 경우 연결이
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "시작에 실패한 에이전트의 경우 셸이 자체 시작 과정에서 실행하지 못한 명령과 셸이 마지막으로 표시한 내용의 형태를 나타내는 고정 코드(텍스트는 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "시작에 실패한 에이전트의 경우 마지막 상태와 화면, 이전 실행이 끝난 방식, 재시도 결과를 나타내는 고정 코드(텍스트는 포함하지 않음)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1795,6 +1841,11 @@ msgstr "암호화된 트래픽을 전달하며 키를 보관하지 않습니다.
 #, fuzzy
 msgid "Full control"
 msgstr "모든 권한"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "전체 텍스트"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2007,6 +2058,11 @@ msgstr "각 이벤트를 알리는 방식입니다."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
+msgid "Idle browsers"
+msgstr "유휴 브라우저"
+
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Ignore whitespace"
 msgstr "공백 무시"
 
@@ -2139,7 +2195,7 @@ msgstr "유지"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "키를 놓은 후에도 잠시 녹음을 계속해 마지막 단어가 잘리지 않게 합니다."
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Keep editing"
 msgstr "계속 편집"
@@ -2507,6 +2563,11 @@ msgstr "계정이 있는 에이전트 없음"
 #, fuzzy
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "카메라가 없나요? 링크를 복사하여 앱에 붙여 넣으세요."
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "변경 사항 없음"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 #, fuzzy
@@ -3192,6 +3253,11 @@ msgstr "순서 변경"
 msgid "Reorder {name}"
 msgstr "{name} 순서 변경"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset"
+msgstr "재설정"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 #, fuzzy
 msgid "Reset all"
@@ -3201,6 +3267,11 @@ msgstr "모두 재설정"
 #, fuzzy
 msgid "Reset all hotkeys?"
 msgstr "모든 단축키를 재설정할까요?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "디자인 가이드를 재설정할까요?"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -3306,8 +3377,8 @@ msgstr "클라우드 보정을 선택하지 않으면 이 컴퓨터에서 실행
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "짧은 턴을 한 번 실행하여 {agentName}이(가) 이 계정을 다시 받는지 확인합니다"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
 msgid "Save"
@@ -4182,6 +4253,11 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "밑줄"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Undo"
+msgstr "실행 취소"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
@@ -4205,8 +4281,8 @@ msgstr "사용량"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "사용 분석 데이터는 오픈 소스 분석 플랫폼인 Umami를 실행하는 Kangentic 자체 서버로 전송됩니다. 쿠키는 사용하지 않습니다. IP 주소로 국가, 지역, 도시를 파악하며 IP 주소는 저장되지 않습니다. 이름, 이메일 또는 계정과 연결되지 않은 분석 ID가 각 이벤트와 함께 전송됩니다."
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "사용 분석 데이터는 오픈 소스 분석 플랫폼인 Umami를 실행하는 Kangentic 자체 서버로 전송됩니다. 쿠키는 사용하지 않습니다. IP 주소로 국가와 지역을 파악하며 IP 주소는 저장되지 않습니다. 이름, 이메일 또는 계정과 연결되지 않은 분석 ID가 각 이벤트와 함께 전송됩니다."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4351,6 +4427,11 @@ msgstr "수집하지 않는 항목"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "남은 작업 폴더 정리가 스스로 중단된 경우 집계한 폴더와 작업의 수 및 가장 최근 폴더의 경과 시간 범위(이름은 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "데이터베이스 쓰기가 기다려야 했을 때, 백그라운드 쓰기가 데이터베이스를 붙잡고 있던 시간의 범위"
 
@@ -4411,8 +4492,18 @@ msgstr "완료로 이동 시"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "어떤 에이전트 계정으로도 시작을 실행할 수 없었던 경우 로그인 상태별 계정 수(어떤 계정인지는 포함하지 않음)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "앱이 파일 핸들을 많이 보유할 때, 보유하던 핸들 수와 종류의 범위 및 실행 시간"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "앱의 검색 파일이 없는 경우 없는 앱 패키지 수의 범위"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

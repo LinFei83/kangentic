@@ -368,7 +368,8 @@ card replaces, leaves the card in Done, and the workflow takes its pause back. A
 as yours. An agent still cannot move a card out of Done.
 
 Resume brings back every agent the Pause stopped, each in the column its task is in now, and starts
-one, with the column's message, for a task in an agent column that has none. An agent already
+one, with the column's message, for a task in an agent column that has none. A card waiting for you
+in a column that starts no agent keeps waiting, unless a pause stopped its agent. An agent already
 running is left running, and its last reply is judged, so a card you worked to the end of its
 column moves on. The workflow then carries on from the board as it is: a task you finished while it was
 paused lets what waits for it start. A paused agent you dragged to a new column comes back the way
@@ -379,6 +380,10 @@ the same conversation, with no message. In a column that starts no agent, the pa
 comes back as it was. An agent that comes back with no message has its last reply from the column
 it left, so the workflow does not judge it there: about five minutes later it tells the agent to
 carry on with the new column's step. The same holds for Resume on the card itself.
+
+With **Automatically switch accounts at the usage limit** on and other accounts in your list, an
+agent that reaches its account's usage limit continues on the next one with room. With none free it
+waits, and the workflow neither checks nor nudges it until an account has room.
 
 The idle timeout can pause an agent while its workflow runs, and the card then reads Paused. Opening
 the task brings it back, and so does Resume on its card. Pausing and resuming the whole workflow does

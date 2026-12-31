@@ -225,6 +225,11 @@ msgstr "{count} 分鐘工作階段"
 msgid "{days}d"
 msgstr "{days} 天"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "無法刪除此資料夾中的 {entryName}。"
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -245,6 +250,11 @@ msgstr "{failedCount, plural, other {無法停止 {taskCount, plural, other {# �
 #: src/renderer/lib/leftover-processes.ts
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, other {無法停止 {taskCount, plural, other {# 個任務}}的 # 個處理程序。}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} 仍在磁碟上。"
 
 #: src/renderer/utils/format-session.ts
 msgid "{hours}h"
@@ -543,7 +553,7 @@ msgstr "注意"
 msgid "Change not saved to disk"
 msgstr "變更未儲存至磁碟"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "請檢查終端機，確認開頭訊息是否已送達。"
@@ -703,7 +713,7 @@ msgstr "無法變更任務的等待位置"
 msgid "Couldn't check account"
 msgstr "無法檢查帳戶"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "無法簽出分支"
 
@@ -714,6 +724,11 @@ msgstr "無法完成任務"
 #: src/renderer/stores/workflow-store.ts
 msgid "Couldn't create the workflow"
 msgstr "無法建立工作流程"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "無法刪除專案資料夾"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -728,6 +743,11 @@ msgstr "無法刪除任務"
 #: src/renderer/stores/workflow-store.ts
 msgid "Couldn't delete the workflow"
 msgstr "無法刪除工作流程"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "無法刪除工作樹資料夾"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 msgid "Couldn't generate title"
@@ -871,7 +891,7 @@ msgstr "無法繼續工作流程代理"
 msgid "Couldn't run again"
 msgstr "無法再次執行"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "無法執行提示詞"
@@ -1538,7 +1558,7 @@ msgstr "專案無法使用"
 msgid "Projects"
 msgstr "專案"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "無法確定提示詞是否已送達"
@@ -1776,6 +1796,11 @@ msgstr "仍在準備中：{taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "仍在執行：{tasks}。"
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "請先停止一個終端機。"
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -1959,6 +1984,7 @@ msgstr "這台主機正在被另一份 Kangentic（{ownerName}）使用。"
 msgid "This project is no longer in Kangentic."
 msgstr "此專案已不在 Kangentic 中。"
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 msgid "This task is no longer available."
 msgstr "此任務已無法使用。"

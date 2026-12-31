@@ -44,7 +44,10 @@ The base is not part of the branch name; the task's worktree records it as `kang
 
 A task's base can be a branch, a tag or a commit. The base picker lists origin's branches, then
 the local branches origin does not have, marked local. It leaves out the branches Kangentic made
-for its own tasks, since every task leaves one. Type any other ref into the picker's search box:
+for its own tasks, since every task leaves one. When git cannot list the branches, such as on a Mac
+whose Xcode license is not accepted, the picker shows git's own message in place of the list. When
+git could not run at all, such as when it is not on PATH, the picker shows why. Type any other ref
+into the picker's search box:
 when it matches no listed branch, a Use row appears, and Enter or a click checks it with git. A
 ref that names nothing shows git's own error under the box. A tag that exists only on origin is
 fetched first; a commit that exists only on origin is not. An expression such as `HEAD~1` or
@@ -88,7 +91,9 @@ Windows. Kangentic can pause one for you on a timer, in Settings > Performance >
 by default). It counts idle waits only, not a permission prompt, and it waits while a background job
 the agent started is still open. It never pauses a Command Terminal: a pause would end the terminal,
 and its conversation with it. It also leaves alone an agent that cannot resume, such as Warp or
-Ollama, for the same reason.
+Ollama, for the same reason. With **Automatically switch accounts at the usage limit** on and
+another account in your list, an agent at its account's usage limit is not paused either. It waits,
+and continues by itself once an account has room.
 
 It never pauses an agent whose task is open, however long it waits on you. A task is open while its
 window is, on the board or in the Agent Monitor, or while a paired phone has its screen open. The

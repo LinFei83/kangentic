@@ -7,6 +7,13 @@
  * routes by that project's path or database; naming an unknown one, it never
  * opens or creates a database.
  *
+ * `boardConfig:setBoardProfiles` replaces a board's whole list, so an unknown
+ * project is refused, never sent to the open board.
+ *
+ * The last block covers the board writes and the automation read the Column
+ * Manager stamps with a project: a column write for a board that is no longer
+ * open is refused, and a column's automations go to the board they name.
+ *
  * Pattern: capture the functions registered via ipcMain.handle and invoke them
  * directly (as board-config-last-warnings-handler.test.ts and
  * config-handler-wiring.test.ts do). The modules both handler files import for
@@ -85,9 +92,11 @@ vi.mock('../../src/main/retrieval/retrieval-service', () => ({
 
 import { registerBoardHandlers } from '../../src/main/ipc/handlers/board';
 import { registerSystemHandlers } from '../../src/main/ipc/handlers/system';
+import { propagateBoardProfileChange } from '../../src/main/ipc/handlers/strategy-propagation';
 import { getProjectRepos } from '../../src/main/ipc/helpers';
 import { resolveRefForDisplay } from '../../src/main/git/base-ref';
 import { IPC } from '../../src/shared/ipc-channels';
+import { RefusalError } from '../../src/shared/error-reporting/refusal';
 
 const PROJECTS = [
   { id: 'current', name: 'kangentic', path: '/repo/current' },
@@ -110,6 +119,7 @@ function makeContext() {
     },
     boardConfigManager: {
       getBoardProfiles: vi.fn((projectPath?: string) => (projectPath === '/repo/other' ? [{ id: 'profile-phone', name: 'Phone' }] : [{ id: 'profile-heavy', name: 'Heavy' }])),
+      setBoardProfiles: vi.fn(),
       getDefaultBaseBranch: vi.fn(() => 'develop'),
       getDefaultBaseBranchForPath: vi.fn((projectPath: string) => (projectPath === '/repo/other' ? 'trunk' : undefined)),
       getStopScriptForPath: vi.fn((projectPath: string) => (projectPath === '/repo/other' ? 'npm run stop:other' : null)),
@@ -159,6 +169,24 @@ describe('the read channels a planned task on another board reads through', () =
     context.boardConfigManager.getBoardProfiles.mockClear();
     expect(invoke(IPC.BOARD_CONFIG_GET_BOARD_PROFILES, 'unregistered')).toEqual([]);
     expect(context.boardConfigManager.getBoardProfiles).not.toHaveBeenCalled();
+  });
+
+  it('boardConfig:setBoardProfiles writes the named board, and refuses an unknown one', () => {
+    const profiles = [{ id: 'profile-new', name: 'New', columns: {} }];
+
+    vi.mocked(propagateBoardProfileChange).mockClear();
+    invoke(IPC.BOARD_CONFIG_SET_BOARD_PROFILES, profiles, 'other');
+    expect(context.boardConfigManager.setBoardProfiles).toHaveBeenLastCalledWith(profiles, '/repo/other');
+    // Propagation can start or pause an agent, so a board that is not open is left alone.
+    expect(propagateBoardProfileChange).not.toHaveBeenCalled();
+
+    invoke(IPC.BOARD_CONFIG_SET_BOARD_PROFILES, profiles, 'current');
+    expect(context.boardConfigManager.setBoardProfiles.mock.lastCall?.[1]).toBeUndefined();
+    expect(propagateBoardProfileChange).toHaveBeenLastCalledWith(context, [{ id: 'profile-heavy', name: 'Heavy' }], profiles, 'current');
+
+    context.boardConfigManager.setBoardProfiles.mockClear();
+    expect(() => invoke(IPC.BOARD_CONFIG_SET_BOARD_PROFILES, profiles, 'unregistered')).toThrow('not found');
+    expect(context.boardConfigManager.setBoardProfiles).not.toHaveBeenCalled();
   });
 
   it('config:get overlays each board\'s own team-shared base branch and Stop script, and refuses an unknown project', () => {
@@ -233,5 +261,92 @@ describe('the read channels a planned task on another board reads through', () =
       ]);
       expect(harness.lockedPaths).toEqual(['/repo/other']);
     });
+  });
+});
+
+describe('the board writes and automation read stamped with a project', () => {
+  function makeRepos() {
+    return {
+      swimlanes: {
+        create: vi.fn(() => ({ id: 'lane-new' })),
+        update: vi.fn(() => ({ id: 'lane-open' })),
+        getById: vi.fn(() => undefined),
+        delete: vi.fn(),
+        reorder: vi.fn(),
+      },
+      automations: {
+        listAll: vi.fn(() => [{ id: 'automation-1' }]),
+        replaceForColumn: vi.fn(() => []),
+      },
+    };
+  }
+
+  function makeWriteContext() {
+    const base = makeContext();
+    return {
+      ...base,
+      boardConfigManager: { ...base.boardConfigManager, writeBack: vi.fn(), writeBackForProject: vi.fn(), removeLocalColumn: vi.fn() },
+      boardEvents: { emitBoardChanged: vi.fn() },
+    };
+  }
+
+  let context: ReturnType<typeof makeWriteContext>;
+  let repos: ReturnType<typeof makeRepos>;
+
+  beforeEach(() => {
+    harness.handlers.clear();
+    repos = makeRepos();
+    vi.mocked(getProjectRepos).mockReset();
+    vi.mocked(getProjectRepos).mockImplementation((() => repos) as unknown as typeof getProjectRepos);
+    context = makeWriteContext();
+    registerBoardHandlers(context as never);
+  });
+
+  it.each([
+    ['swimlane:create', IPC.SWIMLANE_CREATE, { name: 'Review' }],
+    ['swimlane:update', IPC.SWIMLANE_UPDATE, { id: 'lane-open', name: 'Review' }],
+    ['swimlane:delete', IPC.SWIMLANE_DELETE, 'lane-open'],
+    ['swimlane:reorder', IPC.SWIMLANE_REORDER, ['lane-open']],
+  ])('%s is refused, before any read or write, for a board that is no longer open', (_label, channel, payload) => {
+    const attempt = () => invoke(channel, payload, 'other');
+
+    expect(attempt).toThrow(RefusalError);
+    expect(attempt).toThrow('Another project was opened before this column change was saved');
+    expect(getProjectRepos).not.toHaveBeenCalled();
+    expect(context.boardConfigManager.writeBack).not.toHaveBeenCalled();
+    expect(context.boardEvents.emitBoardChanged).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the open project', 'current'],
+    ['no project', undefined],
+  ])('swimlane:reorder goes through when it names %s', (_label, projectId) => {
+    invoke(IPC.SWIMLANE_REORDER, ['lane-open'], projectId);
+
+    expect(repos.swimlanes.reorder).toHaveBeenCalledWith(['lane-open']);
+    expect(context.boardConfigManager.writeBack).toHaveBeenCalledTimes(1);
+  });
+
+  it('automation:list answers nothing for an unregistered project and opens no database for it', () => {
+    expect(invoke(IPC.AUTOMATION_LIST, 'unregistered')).toEqual([]);
+    expect(getProjectRepos).not.toHaveBeenCalled();
+
+    expect(invoke(IPC.AUTOMATION_LIST, 'other')).toEqual([{ id: 'automation-1' }]);
+    expect(getProjectRepos).toHaveBeenLastCalledWith(context, 'other');
+  });
+
+  it('automation:replaceForColumn writes back the file of a named project that is not open', () => {
+    invoke(IPC.AUTOMATION_REPLACE_FOR_COLUMN, 'lane-other', [], 'other');
+
+    expect(getProjectRepos).toHaveBeenLastCalledWith(context, 'other');
+    expect(context.boardConfigManager.writeBackForProject).toHaveBeenCalledWith('other', '/repo/other');
+    expect(context.boardConfigManager.writeBack).not.toHaveBeenCalled();
+  });
+
+  it('automation:replaceForColumn uses the open project write-back when it names that project', () => {
+    invoke(IPC.AUTOMATION_REPLACE_FOR_COLUMN, 'lane-open', [], 'current');
+
+    expect(context.boardConfigManager.writeBack).toHaveBeenCalledTimes(1);
+    expect(context.boardConfigManager.writeBackForProject).not.toHaveBeenCalled();
   });
 });

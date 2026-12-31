@@ -5,7 +5,8 @@ import { slugify, computeAutoBranchName, hasAutoBranchShape } from '../../shared
 import type { GitBranchChoice, WorktreeSkipReason } from '../../shared/types';
 import { taskUsesWorktree, storedWorktreeChoice } from '../../shared/git/worktree-choice';
 import { describeWorktreePathLengthCause } from './windows-path-budget';
-import { GitUserStateError, StaleWorktreeDirectoryError, WorktreeSetupScriptError, isRepositoryStateRefusal } from './worktree-errors';
+import { GitUserStateError, StaleWorktreeDirectoryError, WorktreeSetupScriptError, isRepositoryStateRefusal, worktreeFailureCause } from './worktree-errors';
+import { isXcodeLicenseRefusal } from './git-command-error';
 import { worktreesRootFor, taskWorktreeFolderFor, taskWorktreePathFor } from './task-worktree-folder';
 import { abortWorktreeSetup, isWorktreeCreationInFlight, waitForWorktreeCreation } from './worktree-creation-registry';
 import { isGitRepo, isInsideWorktree } from './git-checks';
@@ -17,6 +18,7 @@ import { hasGlobMagic, isClaudePath, linkedFoldersOf, normalizeEntry } from './w
 import { copyEntries } from './worktree-copy/copy-entries';
 import { worktreeCopyClient } from './worktree-copy/worktree-copy-client';
 import { moveIntoRemovedWorktrees } from './removed-worktrees';
+import { removalBlockOf, type RemovalBlock } from './removal-block';
 import { fetchIfStale, type FetchIfStaleOutcome } from './fetch-throttle';
 import {
   removeWithRetry,
@@ -26,7 +28,10 @@ import {
 } from './rm-with-retry';
 import { runGitWithTimeout as runGitWithTimeoutShared } from './git-spawn';
 import { gitAt, type GitClient } from './git-client';
-import { remoteWorktreeBackendFor, type RemoteWorktreeBackend } from './remote-worktree';
+import { addWorktree, checkOutRef, longPathsCommandConfig, startCommitOf, switchToNewBranch } from './worktree-add';
+import { parseWorktreePorcelain } from './worktree-porcelain';
+import { remoteWorktreeBackendFor, WorktreeNotOursError, type RemoteWorktreeBackend, type WorktreeOwner } from './remote-worktree';
+import { isMarkedForAnotherTask } from './worktree-task-mark';
 import { runInitScript, INIT_SCRIPT_TIMEOUT_MS } from './run-init-script';
 import {
   reapProcessesForWorktree,
@@ -232,6 +237,12 @@ export type DoneRetryCaller = Extract<WorktreeRemovalCaller, `done_retry_${strin
 
 /** What every removal takes. */
 export interface WorktreeRemovalOptions {
+  /**
+   * The task whose worktree this is, or null when it is no task's (a spare). Required, so every caller says
+   * it: on an SSH host another installation's task can hold the same folder, and a removal there with no
+   * owner removes nothing (#1194). A worktree on this computer is not checked against it.
+   */
+  owner: WorktreeOwner | null;
   timeoutMs?: number;
   removalProfile?: WorktreeRemovalProfile;
   /**
@@ -282,6 +293,8 @@ interface GitRemovalAttempt {
   syscall?: string;
   /** Where in the worktree that last failure was (`removalPathClassOf`). */
   pathClass?: RemovalPathClass;
+  /** What kept that entry on disk (`removalBlockOf`). */
+  blockedBy?: RemovalBlock;
 }
 
 /** The syscalls a removal makes. Any other reads as `other`, so a tag never carries free text. */
@@ -322,12 +335,18 @@ const worktreeRemovalReporter = createChokepointReporter('worktree_removal');
 const NO_HOLDER_COUNTED_CALLERS: ReadonlySet<WorktreeRemovalCaller> = new Set<WorktreeRemovalCaller>(['done_fallback', 'done_retry_delayed', 'startup_retry']);
 
 /**
- * The callers that remove a folder in the background, after the board already
- * moved: the Done move's own removal, every scheduled retry and the cold open's
- * retry. Their failures report as `warning`. A user's own removal (a delete, a
+ * The callers whose failure reports as `warning`. Most remove a folder in the
+ * background, after the board already moved: the Done move's own removal, every
+ * scheduled retry and the cold open's retry. A user's own removal (a delete, a
  * move back that clears the folder) stays `error`.
+ *
+ * A project delete is in the list for another reason: its last step removes the
+ * whole `.kangentic` folder, this worktree with it, for another 30 seconds. What
+ * still stays is reported there as an `error`, with the toast, so one delete
+ * raises one. A project that is itself a worktree has no such step, and its
+ * user is shown nothing about this folder either.
  */
-const BACKGROUND_REMOVAL_CALLERS: ReadonlySet<WorktreeRemovalCaller> = new Set<WorktreeRemovalCaller>(['done_fallback', 'done_retry_delayed', 'done_retry_final', 'startup_retry']);
+const WARNING_REMOVAL_CALLERS: ReadonlySet<WorktreeRemovalCaller> = new Set<WorktreeRemovalCaller>(['done_fallback', 'done_retry_delayed', 'done_retry_final', 'startup_retry', 'project_delete']);
 
 /** Send a failed removal to usage analytics as a count, in place of a Sentry report. */
 function countWorktreeRemovalFailure(
@@ -459,12 +478,14 @@ function reportWorktreeRemovalFailure(input: {
     // the latch key.
     detailTags: {
       reaped: input.reapedAny ? 'some' : 'none',
+      ...(input.attempt.blockedBy ? { blocked_by: input.attempt.blockedBy } : {}),
       ...(input.caller === 'done_retry_final' && input.stayedForMs !== undefined
         ? { stayed_for: stayedForBucket(input.stayedForMs) }
         : {}),
     },
-    // report-warning: the board already moved, and the folder stays on disk for a later retry; no user sees it.
-    level: BACKGROUND_REMOVAL_CALLERS.has(input.caller) ? 'warning' : 'error',
+    // report-warning: the board already moved, and the folder stays on disk for a later retry, or a project
+    // delete's last step tries it again and reports what stays; no user sees this one.
+    level: WARNING_REMOVAL_CALLERS.has(input.caller) ? 'warning' : 'error',
   });
 }
 
@@ -476,7 +497,7 @@ function holderTreeLabel(holder: WorktreeHolder): Exclude<HolderTree, 'none'> {
   return holder.fromKangentic ? 'kangentic' : 'outside';
 }
 
-function holderTreeOf(holders: readonly WorktreeHolder[]): HolderTree {
+export function holderTreeOf(holders: readonly WorktreeHolder[]): HolderTree {
   if (holders.length === 0) return 'none';
   return holders.some((holder) => holderTreeLabel(holder) === 'kangentic') ? 'kangentic' : 'outside';
 }
@@ -582,18 +603,6 @@ export function worktreeSkipBeforeBase(
   if (!isGitRepo(projectPath)) return 'not-a-repo';
   if (isInsideWorktree(projectPath)) return 'nested-worktree';
   return null;
-}
-
-/**
- * The per-command `-c core.longpaths=true` a checkout passes on Windows, to
- * prevent "Filename too long" errors when the project contains deeply nested
- * files (e.g. .NET migrations). It does not modify the project's git config.
- * Windows-only (uses the \\?\ extended-length path prefix); macOS/Linux have
- * a 1024-4096 byte PATH_MAX and are unaffected. Read per call, not at module
- * load, so a test that stubs `process.platform` sees its own platform.
- */
-function longPathsCommandConfig(): string[] {
-  return process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : [];
 }
 
 /**
@@ -1330,6 +1339,12 @@ export class WorktreeManager {
     // killed PTY may still be held, and rmSync fails with EPERM.
     let reuseEmptyHusk = false;
     if (fs.existsSync(worktreePath)) {
+      // A first creation already stepped aside (`avoidFolderOfAnotherTask`). This is a task pinned to
+      // the folder, whose conversation is filed under its path, so it cannot take another.
+      if (await isMarkedForAnotherTask(worktreePath, task.id)) {
+        throw new WorktreeNotOursError(`Worktree folder ${path.basename(worktreePath)} is marked as another task's,`
+          + ' or its mark could not be read, so it was left alone and this task has no worktree.');
+      }
       const staleStartedAt = Date.now();
       // Internal, deliberately: this clears a stale husk so a fresh worktree
       // can be created at the SAME path. The worktree-removed listener means
@@ -1376,12 +1391,12 @@ export class WorktreeManager {
       // refuses to add it again ("missing but already registered worktree"),
       // and the branch stays checked out there. Pruned rather than `--force`d,
       // so a genuine conflict with another worktree still surfaces. A failed
-      // prune is left for the add to report.
+      // prune is left for the add, whose refusal prunes once more below.
       try {
         await this.git.raw(['worktree', 'prune']);
       } catch (error) {
-        // report-ok: a prune that fails leaves the registration, and the worktree add below
-        // then fails on it and throws to the caller.
+        // report-ok: a prune that fails leaves the registration, and git refuses the worktree add
+        // below. That refusal prunes and adds once more, and a second failure throws to the caller.
         console.warn(`[WORKTREE] prune before recreating ${worktreePath} failed: ${(error as Error).message}`);
       }
       options?.signal?.throwIfAborted();
@@ -1394,15 +1409,29 @@ export class WorktreeManager {
     // already checked out in another worktree" error.
     const forceFlag = reuseEmptyHusk ? ['--force'] : [];
     const commandConfig = [...longPathsConfig, ...await checkoutWorkersConfigPromise];
+    const addToBranch = (attach: boolean): Promise<void> => addWorktree(this.git, {
+      worktreePath,
+      args: [
+        ...commandConfig, 'worktree', 'add', ...forceFlag,
+        ...(attach ? [worktreePath, branchName] : ['-b', branchName, worktreePath, startPoint]),
+      ],
+      expected: { branch: branchName },
+      reusesEmptyFolder: reuseEmptyHusk,
+      signal: options?.signal,
+    });
     const addStartedAt = Date.now();
     try {
-      if (branchExists) {
-        await this.git.raw([...commandConfig, 'worktree', 'add', ...forceFlag, worktreePath, branchName]);
-        console.log(`[WORKTREE] Created worktree (existing branch): ${branchName}`);
-      } else {
-        await this.git.raw([...commandConfig, 'worktree', 'add', ...forceFlag, '-b', branchName, worktreePath, startPoint]);
-        console.log(`[WORKTREE] Created worktree (new branch): ${branchName} from ${startPoint}`);
+      try {
+        await addToBranch(branchExists);
+      } catch (error) {
+        if (!(await this.clearStaleRegistration(error, worktreePath, options?.signal))) throw error;
+        // `worktree add -b` makes the branch before it looks at the path, so the refused
+        // attempt left it behind and a second `-b` would fail on it.
+        await addToBranch(branchExists || await this.localBranchExists(branchName));
       }
+      console.log(branchExists
+        ? `[WORKTREE] Created worktree (existing branch): ${branchName}`
+        : `[WORKTREE] Created worktree (new branch): ${branchName} from ${startPoint}`);
     } catch (error) {
       throw withPathLengthCause(error, worktreePath);
     }
@@ -1413,7 +1442,8 @@ export class WorktreeManager {
     // `branchExists` took the no-start-point form of `worktree add` above, so
     // `baseBranch` describes a cut that never happened. Report nothing rather
     // than a guess (see `WorktreeCreateResult.baseBranch`), unless the branch is
-    // this task's own and still at the start point.
+    // this task's own and still at the start point. A branch the retry above
+    // attached to was cut here, by the attempt git refused.
     const cutHere = !branchExists || attachesAtStartPoint;
     return {
       worktreePath,
@@ -1424,6 +1454,34 @@ export class WorktreeManager {
       // commit it was cut at, whatever ref name the start point went by.
       forkPointSha: cutHere ? await this.branchTip(branchName) : null,
     };
+  }
+
+  /**
+   * Prune git's records after a `worktree add` it refused because the path is still registered
+   * to a folder that is gone. True when the caller should add again.
+   *
+   * `createWorktree` prunes ahead of the add only when the task's row names a path. A row that
+   * lost its path (a Done move clears it) can still meet a registration whose own prune failed,
+   * and then the task failed at every launch (Sentry DESKTOP-8M). Pruning before every first
+   * creation would cost each start a git process, so this one runs on the refusal.
+   *
+   * Never `--force`: git words a branch checked out elsewhere, and a worktree somebody locked,
+   * differently, and both still surface. The phrase is git's English, so a git that prints
+   * another language keeps the refusal.
+   */
+  private async clearStaleRegistration(addError: unknown, worktreePath: string, signal?: AbortSignal): Promise<boolean> {
+    if (worktreeFailureCause(addError) !== 'worktree_path_registered' || fs.existsSync(worktreePath)) return false;
+    signal?.throwIfAborted();
+    try {
+      await this.git.raw(['worktree', 'prune']);
+    } catch (error) {
+      // report-ok: the registration stays, and the caller throws the add's own refusal.
+      console.warn(`[WORKTREE] prune of the stale registration at ${worktreePath} failed: ${(error as Error).message}`);
+      return false;
+    }
+    signal?.throwIfAborted();
+    console.log(`[WORKTREE] Cleared a stale registration at ${worktreePath}; adding it again`);
+    return true;
   }
 
   /**
@@ -1554,10 +1612,17 @@ export class WorktreeManager {
     await fs.promises.mkdir(worktreesDir, { recursive: true });
     const checkoutWorkersConfigPromise = parallelCheckoutConfig(this.git);
     const startPoint = await this.resolveCreationStartPoint(baseBranch, options);
-    const commandConfig = [...longPathsCommandConfig(), ...await checkoutWorkersConfigPromise];
+    const [checkoutWorkersConfig, startCommit] = await Promise.all([checkoutWorkersConfigPromise, startCommitOf(this.git, startPoint)]);
+    const commandConfig = [...longPathsCommandConfig(), ...checkoutWorkersConfig];
     const addStartedAt = Date.now();
     try {
-      await this.git.raw([...commandConfig, 'worktree', 'add', '--detach', worktreePath, startPoint]);
+      await addWorktree(this.git, {
+        worktreePath,
+        args: [...commandConfig, 'worktree', 'add', '--detach', worktreePath, startPoint],
+        expected: { detachedAt: startCommit },
+        reusesEmptyFolder: false,
+        signal: options?.signal,
+      });
     } catch (error) {
       throw withPathLengthCause(error, worktreePath);
     }
@@ -1602,9 +1667,12 @@ export class WorktreeManager {
     baseBranch: string,
   ): Promise<string | null> {
     const spareGit = gitAt(sparePath);
-    const commandConfig = [...longPathsCommandConfig(), ...await parallelCheckoutConfig(spareGit)];
+    const [checkoutWorkersConfig, startCommit] = await Promise.all([parallelCheckoutConfig(spareGit), startCommitOf(spareGit, startPoint)]);
+    const commandConfig = [...longPathsCommandConfig(), ...checkoutWorkersConfig];
     const switchStartedAt = Date.now();
-    await spareGit.raw([...commandConfig, 'switch', '-c', branchName, startPoint]);
+    await switchToNewBranch(spareGit, {
+      worktreePath: sparePath, args: [...commandConfig, 'switch', '-c', branchName, startPoint], branchName, startCommit,
+    });
     logCreateStep('switch', switchStartedAt, ` (spare, ${branchName} at ${startPoint})`);
     try {
       await writeWorktreeBaseBranch(spareGit, baseBranch);
@@ -1895,7 +1963,7 @@ export class WorktreeManager {
    */
   async removeWorktree(
     worktreePath: string,
-    options?: WorktreeRemovalOptions,
+    options: WorktreeRemovalOptions,
   ): Promise<boolean> {
     if (this.remote) return this.removeRemoteWorktree(worktreePath, options);
     const { removed } = await this.removeWorktreeInternal(worktreePath, options);
@@ -1914,20 +1982,28 @@ export class WorktreeManager {
    * Remove a worktree on a host, with the same checks and notifications as a local removal: a path that is
    * not a direct child of the project's worktrees folder is refused, a creation still setting one up is
    * left alone, and the listener that clears an agent's per-directory state hears of it once it is gone.
+   *
+   * True also when the folder on the host is not this task's: it is left there, and the caller drops the
+   * task's path as it does after a removal, since a retry would get the same answer.
    */
   private async removeRemoteWorktree(
     worktreePath: string,
-    options?: WorktreeRemovalOptions,
+    options: Pick<WorktreeRemovalOptions, 'owner' | 'ownCreation'>,
   ): Promise<boolean> {
     assertRemovableWorktreePath(this.projectPath, worktreePath);
-    if (!options?.ownCreation && isWorktreeCreationInFlight(worktreePath)) {
+    if (!options.ownCreation && isWorktreeCreationInFlight(worktreePath)) {
       console.warn(`[WORKTREE] remove skipped: ${worktreePath} (a creation is still setting it up)`);
       return false;
     }
+    if (!options.owner) {
+      console.warn(`[WORKTREE] remove skipped: ${worktreePath} is on a host and no task was named as its owner`);
+      return false;
+    }
     await notifyWorktreeRemoving(worktreePath);
-    const removed = await this.remote!.removeWorktree(worktreePath, options);
-    if (removed) await notifyWorktreeRemoved(worktreePath);
-    return removed;
+    const removal = await this.remote!.removeWorktree(worktreePath, options.owner);
+    if (removal === 'failed') return false;
+    await notifyWorktreeRemoved(worktreePath);
+    return true;
   }
 
   /**
@@ -1955,7 +2031,7 @@ export class WorktreeManager {
    * with nothing changed: the caller then removes the worktree in place, as
    * before this existed.
    */
-  async moveWorktreeAside(worktreePath: string, options?: { timeoutMs?: number; ownCreation?: boolean }): Promise<boolean> {
+  async moveWorktreeAside(worktreePath: string, options: Pick<WorktreeRemovalOptions, 'owner' | 'timeoutMs' | 'ownCreation'>): Promise<boolean> {
     // A worktree on a host is removed there. Its files are not here to hand to the batched deleter, so the
     // caller schedules no deletion for it (it reads the true this returns as a copy awaiting the deleter,
     // which finds nothing in `removed-worktrees/` for a remote project and has nothing to do).
@@ -1996,7 +2072,7 @@ export class WorktreeManager {
 
   private async removeWorktreeInternal(
     worktreePath: string,
-    options?: WorktreeRemovalOptions,
+    options?: Omit<WorktreeRemovalOptions, 'owner'>,
   ): Promise<WorktreeRemovalOutcome> {
     assertRemovableWorktreePath(this.projectPath, worktreePath);
 
@@ -2154,9 +2230,6 @@ export class WorktreeManager {
     const manualStartedAt = Date.now();
     try {
       await removeWithRetry(worktreePath, removalOptionsFor(profile, deadline));
-      await runGitWithTimeout(this.projectPath, ['worktree', 'prune'], gitTimeoutWithin(timeoutMs, deadline));
-      console.log(`[WORKTREE] remove step=manual-rm done in ${Date.now() - manualStartedAt}ms`);
-      return { removed: true, timedOut: false };
     } catch (error) {
       // report-ok: the failure is returned as this attempt's outcome, and
       // removeWorktreeInternal reports it through reportWorktreeRemovalFailure.
@@ -2181,8 +2254,21 @@ export class WorktreeManager {
         errno: typeof diagnosticError.code === 'string' ? diagnosticError.code : undefined,
         syscall: removalSyscallOf(diagnosticError.syscall),
         pathClass: removalPathClassOf(worktreePath, diagnosticError.path),
+        blockedBy: await removalBlockOf(diagnosticError),
       };
     }
+    // The folder is gone, which is what a removal is. The prune only tidies git's records, so its
+    // failure is its own outcome: sharing the `try` above, it read as a folder that would not
+    // come out (Sentry DESKTOP-8R).
+    try {
+      await runGitWithTimeout(this.projectPath, ['worktree', 'prune'], gitTimeoutWithin(timeoutMs, deadline));
+    } catch (error) {
+      // report-ok: a registration left behind is cleared by the next prune, or by
+      // `clearStaleRegistration` when a task comes back to this path.
+      console.warn(`[WORKTREE] prune after removing ${worktreePath} failed: ${(error as Error).message}`);
+    }
+    console.log(`[WORKTREE] remove step=manual-rm done in ${Date.now() - manualStartedAt}ms`);
+    return { removed: true, timedOut: false };
   }
 
   async removeBranch(branchName: string): Promise<void> {
@@ -2190,12 +2276,35 @@ export class WorktreeManager {
       await runGitWithTimeout(this.projectPath, ['branch', '-D', branchName], GIT_REMOVAL_TIMEOUT_MS);
     } catch (error) {
       // Two refusals are answers and are not reported: the branch may not exist, or a
-      // worktree whose removal failed (and reported itself) still has it out. Anything else,
-      // a git that hung and was killed included, leaves a dead branch behind each task.
-      if (!messageMatches(error, BRANCH_REMOVE_ANSWERS)) {
+      // worktree whose removal failed (and reported itself) still has it out. Nor is a Mac
+      // whose Xcode license is not accepted, where git runs nothing: this runner's error
+      // carries no `gitCause`, so the reporter cannot skip it. Anything else, a git that hung
+      // and was killed included, leaves a dead branch behind each task.
+      if (!isXcodeLicenseRefusal(error) && !messageMatches(error, BRANCH_REMOVE_ANSWERS)) {
         gitWorktreeReporter.report(error, { tags: { stage: 'branch_remove' } });
       }
     }
+  }
+
+  /**
+   * Delete a branch only when every commit on it is also on another branch, a tag or a remote. False when it
+   * stays: it holds commits nothing else has, it does not exist, or git could not say.
+   */
+  async removeBranchIfNothingLost(branchName: string): Promise<boolean> {
+    try {
+      const { stdout } = await runGitWithTimeout(
+        this.projectPath,
+        ['rev-list', '--count', `refs/heads/${branchName}`, '--not', `--exclude=${branchName}`, '--branches', '--tags', '--remotes'],
+        GIT_REMOVAL_TIMEOUT_MS,
+      );
+      if (stdout.trim() !== '0') return false;
+    } catch {
+      // report-ok: git fails here for a branch that does not exist, which is the usual answer when the creation
+      // never reached it. Any other failure keeps the branch, and the next creation attaches to it.
+      return false;
+    }
+    await this.removeBranch(branchName);
+    return true;
   }
 
   /**
@@ -2289,7 +2398,7 @@ export class WorktreeManager {
 
     if (currentBranch === branchName) return;
 
-    await this.git.checkout(branchName);
+    await checkOutRef(this.git, { directory: this.projectPath, ref: branchName, mustBeClean: true });
   }
 
   async pruneWorktrees(): Promise<void> {
@@ -2322,14 +2431,7 @@ export class WorktreeManager {
   }
 
   async listWorktrees(): Promise<string[]> {
-    const result = await this.git.raw(['worktree', 'list', '--porcelain']);
-    const worktrees: string[] = [];
-    for (const line of result.split('\n')) {
-      if (line.startsWith('worktree ')) {
-        worktrees.push(line.replace('worktree ', ''));
-      }
-    }
-    return worktrees;
+    return parseWorktreePorcelain(await this.git.raw(['worktree', 'list', '--porcelain'])).map((worktree) => worktree.path);
   }
 
   /**
@@ -2354,48 +2456,15 @@ export class WorktreeManager {
 
 /**
  * Map each branch checked out in one of this repository's worktrees to the path
- * holding it, from `git worktree list --porcelain` output.
- *
- * Parsed as RECORDS, not lines, because three things bite a line-wise parse:
- *
- * 1. A record is `worktree <path>`, then optionally `HEAD <sha>`, then exactly
- *    ONE of `branch refs/heads/<name>` / `detached` / `bare`. Not every record
- *    names a branch, so a branch line must be paired with the path from its own
- *    record (records are separated by a blank line).
- * 2. The ref is stripped by PREFIX. Splitting on '/' would mangle a branch name
- *    that legitimately contains slashes, e.g. `feature/login`.
- * 3. `listWorktrees` above cannot be reused: it keeps only the `worktree` paths
- *    and drops the `branch` lines, which are exactly what this needs.
- *
- * The trailing-`\r` strip below is defensive only. git writes porcelain output
- * LF-terminated on every platform, Windows included, so it is belt-and-braces
- * against a future caller piping this through something that does not - the
- * same reason every other git-output parser in this file calls `.trim()`.
- *
- * Exported for direct unit testing; the three cases above are silent when wrong.
+ * holding it, from `git worktree list --porcelain` output. A detached or bare
+ * worktree has no entry. Exported for direct unit testing, since a branch paired
+ * with another record's path is silent when wrong.
  */
 export function parseWorktreeBranches(porcelain: string): Map<string, string> {
-  const REF_PREFIX = 'refs/heads/';
   const branchToWorktreePath = new Map<string, string>();
-  let currentWorktreePath: string | null = null;
-
-  for (const rawLine of porcelain.split('\n')) {
-    const line = rawLine.replace(/\r$/, '');
-    if (line === '') {
-      currentWorktreePath = null;
-      continue;
-    }
-    if (line.startsWith('worktree ')) {
-      currentWorktreePath = line.slice('worktree '.length);
-      continue;
-    }
-    if (line.startsWith('branch ') && currentWorktreePath) {
-      const ref = line.slice('branch '.length);
-      const branchName = ref.startsWith(REF_PREFIX) ? ref.slice(REF_PREFIX.length) : ref;
-      if (branchName) branchToWorktreePath.set(branchName, currentWorktreePath);
-    }
+  for (const worktree of parseWorktreePorcelain(porcelain)) {
+    if (worktree.branch) branchToWorktreePath.set(worktree.branch, worktree.path);
   }
-
   return branchToWorktreePath;
 }
 
@@ -2475,10 +2544,12 @@ async function clearLinksAndNodeModules(
  * its own creation). Its budget is NODE_MODULES_REMOVAL_BUDGET_MS, the
  * in-queue step's cap: a superseding move and a Done move's removal both wait
  * on the registry hold this runs inside. Reports the `creating-worktree` phase
- * before it starts. Returns whether it found a stale directory. Never throws.
+ * before it starts. Returns whether it found a stale directory. A folder marked as
+ * another task's is not stale: it stays whole, and `createWorktree` refuses it.
+ * Never throws.
  */
 export async function prepareStaleWorktreeForCreation(
-  task: { display_id: number; worktree_path: string | null; worktree_folder?: string | null; use_worktree?: number | null },
+  task: { id: string; display_id: number; worktree_path: string | null; worktree_folder?: string | null; use_worktree?: number | null },
   projectPath: string,
   gitConfig: { worktreesEnabled: boolean },
   onProgress?: (phase: string) => void,
@@ -2486,6 +2557,7 @@ export async function prepareStaleWorktreeForCreation(
   if (worktreeSkipBeforeBase(task, projectPath, gitConfig.worktreesEnabled)) return false;
   const worktreePath = taskWorktreePathFor(task, projectPath);
   if (!fs.existsSync(worktreePath)) return false;
+  if (await isMarkedForAnotherTask(worktreePath, task.id)) return false;
 
   onProgress?.('creating-worktree');
   const nodeModulesStartedAt = Date.now();

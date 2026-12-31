@@ -10,14 +10,14 @@ import { withoutSessionsForTasks } from '../session-store/session-index';
 import { useToastStore } from '../toast-store';
 import { useProjectStore } from '../project-store';
 import { invalidateProject } from '../project-cache';
+import { sharedModuleState } from '../hmr-store-pin';
 import { describeIpcError, asSentence, ipcErrorWasReported, ipcFailureToastFields } from '../../lib/ipc-error';
 import { reportRendererFailure } from '../../utils/renderer-failure';
 import { isWorkflowLockMessage } from '../../utils/board-workflow';
 import { boardWorkflowNow, refusedBoardMove, showWorkflowRefusal } from '../../utils/workflow-refusal';
 import { openTaskFromNotification } from '../../utils/open-task-from-notification';
-import { applyStructuralSharing } from './structural-sharing';
 import { applyTaskListPayload } from './lane-pins';
-import { fetchArchivedReconcile } from './archived-tasks-slice';
+import { applyArchivePayload, fetchArchivedReconcile, restoreArchive, snapshotArchive } from './archived-tasks-slice';
 import type { BoardStore } from './types';
 
 /** Outcome of a moveTask call. `ok: false` means the IPC genuinely failed
@@ -70,11 +70,15 @@ export interface TaskSlice {
  * Keyed per task, a cancelled confirmation only ever burns its own task's
  * generation, so the claim can stay where it is.
  *
- * Persisted across HMR via import.meta.hot.data (Pattern A) so the counters
- * don't reset to 0 under a new module instance and mis-apply a stale reload.
+ * One map for every evaluation of this module: the pinned board store keeps the
+ * actions an edit left unchanged, so an old action and a new one must claim from
+ * the same counters.
  */
 // @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-const moveGenerations: Map<string, number> = import.meta.hot?.data?.moveGenerations ?? new Map<string, number>();
+const hotData: Record<string, unknown> | undefined = import.meta.hot?.data;
+const { moveGenerations } = sharedModuleState(hotData, 'taskSlice', () => ({
+  moveGenerations: new Map<string, number>(),
+}));
 
 /** Claim the next generation for a task and return it. */
 function claimMoveGeneration(taskId: string): number {
@@ -86,14 +90,6 @@ function claimMoveGeneration(taskId: string): number {
 /** True when a newer move of this same task has started since `generation`. */
 function isSupersededMove(taskId: string, generation: number): boolean {
   return moveGenerations.get(taskId) !== generation;
-}
-
-// @ts-expect-error -- Vite handles import.meta.hot
-if (import.meta.hot) {
-  // @ts-expect-error -- Vite handles import.meta.hot
-  import.meta.hot.dispose((data: Record<string, unknown>) => {
-    data.moveGenerations = moveGenerations;
-  });
 }
 
 /** The position after a column's last card, where a move that names no position lands, as main takes it. */
@@ -239,8 +235,7 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
     // Snapshot both arrays for rollback. Active tasks normally live in
     // `tasks`, but we filter both defensively to match the prior behavior.
     const previousTasks = get().tasks;
-    const previousArchivedTasks = get().archivedTasks;
-    const previousArchivedTotalCount = get().archivedTotalCount;
+    const previousArchive = snapshotArchive(get());
 
     // Optimistic: remove the card from view immediately. Decrement the archived
     // count only when this id was actually an archived row.
@@ -267,7 +262,7 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
       // No loadBoard() reconcile (unlike unarchiveTask): backend withTaskLock
       // already serializes per-task ops, and same-task is the only meaningful
       // race surface for a hard delete. Matches deleteArchivedTask.
-      set({ tasks: previousTasks, archivedTasks: previousArchivedTasks, archivedTotalCount: previousArchivedTotalCount });
+      set((state) => ({ tasks: previousTasks, ...restoreArchive(state, previousArchive) }));
       useToastStore.getState().addToast({
         title: i18n._(msg`Couldn't delete task`),
         ...ipcFailureToastFields(err),
@@ -387,7 +382,7 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
         const checkPath = prevTask.worktree_path || useProjectStore.getState().currentProject?.path;
         if (checkPath) {
           try {
-            const result = await window.electronAPI.git.checkPendingChanges({ checkPath });
+            const result = await window.electronAPI.git.checkPendingChanges({ checkPath, taskId: input.taskId });
             if (result.hasPendingChanges) {
               // Enqueued, not assigned: a second move needing confirmation used
               // to overwrite this one, and THIS move has already returned ok
@@ -476,7 +471,7 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
       // side reconciles via the preview unless a viewer holds the full list.
       const [nextTasks, archivedReconcile] = await Promise.all([
         window.electronAPI.tasks.list(),
-        fetchArchivedReconcile(get().archivedFullyLoaded),
+        fetchArchivedReconcile(() => get().archivedFullyLoaded),
       ]);
       if (isSupersededMove(input.taskId, thisGen)) return { ok: true }; // Skip stale reload
       // A switch can also land during the list round-trip above.
@@ -490,8 +485,7 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
       // their memo and don't re-render on every drag drop.
       set((state) => ({
         ...applyTaskListPayload(state, nextTasks),
-        archivedTasks: applyStructuralSharing(state.archivedTasks, archivedReconcile.tasks),
-        archivedTotalCount: archivedReconcile.totalCount,
+        ...applyArchivePayload(state, archivedReconcile),
       }));
 
       // Detect if the moved task now has a new/different session

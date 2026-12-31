@@ -697,6 +697,25 @@ export interface ProjectRelocateOptions {
  */
 export type ProjectRelocateWarning = 'source-delete-failed';
 
+/** A folder Kangentic was deleting that is still on this computer: a deleted project's, or a Done task's worktree. */
+export interface ProjectFolderLeft {
+  path: string;
+  /** The entry inside `path` that would not go. Absent when that is not known, or is `path` itself. */
+  blockedPath?: string;
+  /** Main sent the failure to error reporting in this run. */
+  reported: boolean;
+}
+
+export interface ProjectDeleteResult {
+  /** Null when nothing of the project's own folder is left. */
+  folderLeft: ProjectFolderLeft | null;
+}
+
+export interface SshClearHostDataResult {
+  /** One entry per project whose folder is still on this computer. */
+  foldersLeft: ProjectFolderLeft[];
+}
+
 export interface ProjectRelocateResult {
   project: Project;
   warnings: ProjectRelocateWarning[];
@@ -1002,6 +1021,8 @@ export interface LocalArtifactVersion {
    * version saved before #1495 reads as the owner's.
    */
   promptFrom?: ArtifactNoteSender[];
+  /** The record's list of senders could not be read, so nobody can say who sent `prompt`. Shown as the owner's. */
+  promptFromUnknown?: true;
   /** The id of the column the task was in when this version was saved. Absent before #1495. */
   savedInLane?: string;
 }
@@ -1033,6 +1054,8 @@ export interface LocalArtifact {
   pendingPrompt?: string[];
   /** Who sent each `pendingPrompt` entry, in the same order. Absent when the owner sent every one. */
   pendingPromptFrom?: ArtifactNoteSender[];
+  /** As `promptFromUnknown`, for the waiting notes. */
+  pendingPromptFromUnknown?: true;
   /** Where the Design agent last published it, and which version that was. Absent until a publish. */
   published?: LocalArtifactPublished;
   createdAt: string;
@@ -1191,6 +1214,10 @@ export interface ArtifactsPlace {
   zoom: number;
   /** This fit was on, so the canvas reopens in it. */
   fit?: ViewerFit;
+  /** The file of the board whose own Fit was on, so the canvas reopens on that board. */
+  fitBoard?: string;
+  /** The file of the board last fitted, once that Fit is off, so a place past the canvas's edge reopens there. */
+  restBoard?: string;
 }
 
 /** A local artifact was saved or deleted. `version` is the one saved, or null for a change that saved none. */
@@ -2306,6 +2333,13 @@ export interface Session {
   designAgentFor?: string | null;
   /** The agent a Design agent's session runs, which Settings may have changed since. */
   designAgentName?: string | null;
+  /** When a Design agent's running turn began (UTC ISO). Absent between turns. Its bar counts up from it. */
+  designAgentTurnStartedAt?: string;
+  /**
+   * How long a Design agent's last turn took, finished, interrupted or failed. Absent while one runs,
+   * before the first ends, and after one the session's own end cut off.
+   */
+  designAgentLastTurnMs?: number;
   /**
    * For a transient session, the durable Command Terminal SLOT id (`slot-1`, ...)
    * main allocated at spawn (honoring the slot a desktop window asked for). Null
@@ -2352,7 +2386,9 @@ export interface Session {
   hasUserInput?: boolean;
   /**
    * A Design agent's start met a screen it waits on a person for, such as a sign-in or a folder
-   * trust prompt, so the Artifacts view shows its bar before any message reached it.
+   * trust prompt, so the Artifacts view shows its bar before any message reached it, and the
+   * Artifacts button says it waits. Cleared by the next send that finds its input box, or by the
+   * first prompt the agent reports taking.
    */
   startStalled?: boolean;
   /** The permission mode it spawned under. Absent for a Command Terminal. */
@@ -2400,6 +2436,8 @@ export type SuspendedBy = 'user' | 'system' | 'auto' | 'low_memory';
  *   - `never-started`: the shell ran, and the agent never reported that it started.
  *   - `folder-missing`: the folder the agent starts in is gone.
  *   - `worktree-missing`: the task's worktree is gone. Resume recreates it.
+ *   - `worktree-taken`: the task's worktree folder on its SSH host is not provably the task's, most often
+ *     because another Kangentic installation's task uses it (#1194). Resume is refused with what to do.
  *   - `spawn-failed`: the terminal itself could not start.
  *   - `prompt-too-long`: the command is too long for its shell, or for a `.cmd`
  *     shim the launch could not read past.
@@ -2409,7 +2447,7 @@ export type SuspendedBy = 'user' | 'system' | 'auto' | 'low_memory';
  *     task is still running there, and this app could neither wait it out nor
  *     end it, or could not ask the host (Sentry DESKTOP-6M).
  */
-export type StartBlockedReason = 'never-started' | 'folder-missing' | 'worktree-missing' | 'spawn-failed' | 'prompt-too-long' | 'shim-unreadable' | 'host-terminal-live';
+export type StartBlockedReason = 'never-started' | 'folder-missing' | 'worktree-missing' | 'worktree-taken' | 'spawn-failed' | 'prompt-too-long' | 'shim-unreadable' | 'host-terminal-live';
 
 export interface SessionRecord {
   id: string;
@@ -2450,9 +2488,10 @@ export interface SessionRecord {
   /**
    * When the fresh launch that minted this record's `agent_session_id` ended
    * with its CLI never run (UTC ISO): no typed line ran and no sign the agent
-   * started, or it was still queued, or its terminal never started. No
-   * conversation exists under that id, so a resume of it starts fresh with the
-   * lineage's prompt. Set only on the record that minted the id
+   * started, or it was still queued, or its terminal never started. Also set
+   * when the typed line ran, the agent never showed and no transcript of it was
+   * found. A resume of the id starts fresh with the lineage's prompt. Set only
+   * on the record that minted the id
    * (`SessionRepository.markAgentNeverRan`), never on a resume. Unlike
    * `launch_failed_at` it is no failure: a person moving a task on before its
    * agent booted sets it too, so it blocks no idle-pause lift.
@@ -3536,7 +3575,7 @@ export interface SessionEvent {
   noActivityHold?: boolean;
   /**
    * On a named `background_shell_start`: the holder ends by itself this many
-   * ms after it started, whatever its end notice says. The open-work ledger
+   * ms after Kangentic read the start, whatever its end notice says. The open-work ledger
    * closes it then, and the engine drains it, a minute's grace later
    * (`SessionTelemetry`), so a reworded end notice cannot keep a dead holder
    * open: one CLI release renamed Claude's Monitor timeout, and every expired
@@ -3575,6 +3614,15 @@ export interface SessionEvent {
    * subagent tools. Undefined means no report.
    */
   launchesSubagent?: boolean;
+  /**
+   * On a `background_shell_start`: `detail` is the command the launch runs, not
+   * the id of a shell. A command of one word (`make`) has the shape of an id, and
+   * was tracked as a shell of its own, which nothing ever ended (#1387).
+   *
+   * Source: the adapter's `markCommandDetail` directive. Undefined means no
+   * report, and the shape of `detail` decides (`namedShellIdOf`).
+   */
+  detailIsCommand?: boolean;
   /**
    * On an `idle` with `detail: IdleReason.Permission`, what the wait is for:
    * a question the agent asked or an approval it wants. Undefined means the
@@ -4345,6 +4393,11 @@ export interface GitPendingChangesInput {
   /** Path to check - worktree path or project path */
   checkPath: string;
   /**
+   * The task being moved. On an SSH host its folder can be another installation's task's, whose files are
+   * not at risk from the move.
+   */
+  taskId?: string;
+  /**
    * Whether commits on no remote count (the project's git autoCleanup). A Done
    * move keeps the branch, so with it off they do not ask. A move to To Do can
    * delete the branch, so it leaves this out. Defaults to true.
@@ -4993,13 +5046,36 @@ export interface ArtifactsConfig {
    */
   drawerHeight?: number | null;
   /**
-   * The design guide: how an agent lays out and draws what it saves to the Artifacts view.
-   * It rides the first notes or Edit message each agent session gets, the Design agent's or the
-   * task's own. Unset (or the default's own text) sends the default, so a later change to the
-   * default reaches everyone who never edited it (`designGuideText`,
-   * `src/shared/artifacts/design-guide.ts`).
+   * The owner's changes to the design guide: how an agent lays out and draws what it saves to the
+   * Artifacts view. Each goes on top of the default (`DEFAULT_DESIGN_GUIDE_RULES`), never in place
+   * of the whole of it, so a later default still reaches an owner who changed one rule. Read
+   * through `designGuideInEffect` and written only by `src/main/artifacts/design-guide-store.ts`.
    */
-  designGuide?: string | null;
+  designGuideChanges?: DesignGuideChange[];
+}
+
+/** One rule of the design guide the owner changed, by hand or through an agent acting on their note (#1510). */
+export interface DesignGuideChange {
+  /** The key of the default rule it changes, or an id of its own for a rule the owner added. */
+  id: string;
+  /** When it was made (UTC ISO 8601), or null for one read out of a guide saved before times were kept. */
+  at: string | null;
+  /** The rule as the owner has it, or null for a default rule they dropped. */
+  text: string | null;
+  /** The id of the rule ahead of it, which places an added rule. Null at the guide's start. */
+  after: string | null;
+}
+
+/** A save of the design guide from Settings: the changes it was opened with, and what the owner left them as. */
+export interface DesignGuideEdit {
+  opened: DesignGuideChange[];
+  changes: DesignGuideChange[];
+}
+
+/** An agent changed the design guide (`artifacts:designGuideChanged`). */
+export interface DesignGuideChangedEvent {
+  /** What it says, in the agent's few words. */
+  summary: string;
 }
 
 /** Settings > Artifacts > Design agent. Every field optional: an absent one is unset. */
@@ -6265,6 +6341,11 @@ export interface AppConfig {
    *  session does not count. A closed lid, the Sleep command and critical battery
    *  still sleep the computer. Settings > Performance. Default true. Global-only. */
   stayAwake: boolean;
+  /** Close a Browser page nobody can see (behind a terminal, in a closed task
+   *  window, or offscreen) once 30 minutes pass with no use. Its address is kept,
+   *  so Browser opens it again. A page on screen never closes. Off: no page closes
+   *  for being idle. Settings > Performance. Default true. Global-only. */
+  closeIdleBrowsers: boolean;
   /** Automatic updates. On: Kangentic restarts into a downloaded update by itself
    *  once no agent is working and the computer has had no input for 15 minutes,
    *  except where the install asks for a password (Linux, a Mac app folder the user
@@ -6715,6 +6796,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   autoFocusIdleSession: false,
   stopLeftoverProcesses: true,
   stayAwake: true,
+  closeIdleBrowsers: true,
   autoUpdate: true,
   windowLightDismiss: 'focused',
   linkClickTarget: 'default',
@@ -8499,7 +8581,7 @@ export interface WorkflowSupersession {
   colorSlot: number;
 }
 
-/** Pushed when a workflow or its tasks change, so an open Workflows view reloads it. */
+/** Pushed when a workflow or its tasks change, so every window that shows it reloads it. */
 export interface WorkflowChangedEvent {
   /** The workflow's home project. */
   projectId: string;
@@ -8568,14 +8650,28 @@ export interface TaskUnarchiveInput {
 }
 
 /**
- * Result of `tasks.listArchivedPreview(limit)`: the newest `limit` archived
- * tasks plus the authoritative total archived count. The board hydrates from
- * this small payload instead of the full archive (which can be many MB); the
- * full list loads lazily only when the Completed dialog opens.
+ * Some of the archived tasks, newest first, plus the authoritative total
+ * archived count: a page of the phone's Done column, and the base of the
+ * board's own preview below.
  */
 export interface ArchivedTasksPreview {
   totalCount: number;
   tasks: Task[];
+}
+
+/**
+ * Result of `tasks.listArchivedPreview(limit)`: the newest `limit` archived
+ * tasks. The board hydrates from this small payload instead of the full archive
+ * (which can be many MB); the full list loads lazily only when the Completed
+ * dialog opens.
+ */
+export interface BoardArchivedPreview extends ArchivedTasksPreview {
+  /**
+   * How many archived tasks NOT in `tasks` carry each label, so the board can
+   * list and count every label without loading those tasks. Pairs, not an
+   * object, because a label is free text and may be named `constructor`.
+   */
+  olderLabelCounts: Array<[label: string, count: number]>;
 }
 
 export interface TaskBulkDeleteFailure {
@@ -8823,12 +8919,39 @@ export type HistoryViewOpenResult =
  *
  *  - `bypass_warning`: Claude Code's "running in Bypass Permissions mode" warning.
  *  - `trust_prompt`: a folder trust prompt, Claude Code's "Is this a project you
- *    created or one you trust?" or Codex's "Trust this folder?".
+ *    created or one you trust?" ("Trust this folder?" by 2.1.358), Codex's "Trust this
+ *    folder?" or Antigravity's "Do you trust the contents of this project?".
+ *  - `mcp_approval`: Claude Code's "New MCP server found in this project".
  *  - `hooks_review`: Codex's "Hooks need review" for hooks new or changed since trusted.
  *  - `model_migration`: Codex's "Codex just got an upgrade. Introducing ...".
+ *  - `sign_in`: a sign-in screen, Antigravity's "Select login method:".
  */
-export const AGENT_STARTUP_SCREENS = ['bypass_warning', 'trust_prompt', 'hooks_review', 'model_migration'] as const;
+export const AGENT_STARTUP_SCREENS = ['bypass_warning', 'trust_prompt', 'mcp_approval', 'hooks_review', 'model_migration', 'sign_in'] as const;
 export type AgentStartupScreen = typeof AGENT_STARTUP_SCREENS[number];
+
+/** The states a CLI's program status record can name, beside `clear`, which only takes a record back. */
+export const PROGRAM_STATUS_STATES = ['idle', 'working', 'blocked', 'done', 'error'] as const;
+export type ProgramStatusState = typeof PROGRAM_STATUS_STATES[number];
+
+/**
+ * What a CLI's own status records said over a session's whole life
+ * (`StreamOutputParser.statusFacts`). Fixed words only: the launch and session-id
+ * reports send both as tags (`status_working`, `screen_before_exit`).
+ */
+export interface ProgramStatusFacts {
+  /**
+   * Whether a turn ever ran, by the session's own records: `yes` once one read `working`, `no`
+   * when some were read and none did, a startup dialog's included, and `no_records` when none was
+   * read, which proves nothing unless the CLI writes one for every turn (`streamOutput.recordsEveryTurn`).
+   */
+  readonly working: 'yes' | 'no' | 'no_records';
+  /**
+   * The newest screen a record named: a startup dialog (`startup_dialog` for one with no name
+   * here), or the session's own state. A `clear` changes nothing, since a CLI writes one as it
+   * exits. `unknown` when no record named one, or named it with a word not listed here.
+   */
+  readonly lastScreen: AgentStartupScreen | 'startup_dialog' | ProgramStatusState | 'unknown';
+}
 
 /** Minimal parsing interface for agent-specific runtime behavior. */
 export interface AgentParser {
@@ -9479,6 +9602,14 @@ export interface AdapterRuntimeStrategy {
      * tracker.
      */
     readonly suppressesPtyFallback?: boolean;
+
+    /**
+     * Whether the CLI at this version is known to write a `working` status record for every turn
+     * (`ProgramStatusFacts`), so a session that wrote none ran no turn. Answer true only for
+     * versions measured. Without it, a session with no records proves nothing. Read by the
+     * session-id report.
+     */
+    recordsEveryTurn?(cliVersion: string | null | undefined): boolean;
   };
 
   /**
@@ -9520,7 +9651,10 @@ export interface AdapterRuntimeStrategy {
      * end, because a shell that exits at once can be reported before the
      * caller first asks (#803). Every later call reads only the bytes
      * appended since the previous one (an internal per-transcript cursor),
-     * so repeated polling stays cheap. Must not throw: return [] when the
+     * so repeated polling stays cheap. The ids those reads found are kept,
+     * up to a bound, because a completion can be read before its shell is
+     * tracked. An ended id is therefore reported each time it is asked
+     * about. Must not throw: return [] when the
      * transcript is missing, unreadable, or nothing terminal appeared. Omit
      * entirely for agents whose transcript carries no such signal.
      */
@@ -9640,6 +9774,12 @@ export interface StreamOutputParser {
     usage?: SessionUsagePatch;
     events?: SessionEvent[];
   } | null;
+  /**
+   * What the CLI's own status records said so far, for a CLI that writes them. The same object
+   * until a fact changes, so the pty host compares it by identity after each chunk. It is kept
+   * here because the scrollback can be trimmed, and a `working` missing there proves nothing.
+   */
+  statusFacts?(): ProgramStatusFacts;
 }
 
 /**
@@ -10073,6 +10213,14 @@ export type SpawnHookTrust = 'confirmed' | 'not_confirmed' | 'read_failed' | 'un
 export type SpawnPluginMajor = '1' | '2' | 'none';
 
 /**
+ * Where a launch's choice of terminal renderer came from (`AgentAdapter.rendererChoiceSource`), for an
+ * agent with more than one: a variable in Kangentic's own `environment`, the CLI's `settings` files (any
+ * setting there that decides it, Claude's `tui` and `axScreenReader` included), or Kangentic's `default`. A start that stalled then says whether a choice Kangentic misread could explain
+ * it (Sentry DESKTOP-93).
+ */
+export type RendererChoiceSource = 'environment' | 'settings' | 'default';
+
+/**
  * What the session layer knew about a spawn when it asks whether a startup screen waits on the
  * user (`AgentAdapter.startupScreenWaitsOnUser`). `hookTrust` is the session's own
  * `SpawnHookTrust`, null for an agent that reads none.
@@ -10125,6 +10273,7 @@ export interface SessionIdHookLoadEvidenceOptions {
  *
  * - `goneCheck`: which step of the adapter's proof that the conversation is gone refused, for an
  *   adapter that says. Absent when no proof was asked for, or when it held.
+ * - `previousEnd`: how the session being resumed ended, off its record. Absent when no record says.
  *
  * The two `transcript*` facts are absent for a transcript that is not on disk or is on an SSH host, and for an
  * agent whose adapter reads neither. Sentry DESKTOP-7D was a resume refused with its transcript on
@@ -10139,7 +10288,19 @@ export interface ResumeEvidenceSummary {
   transcriptFolder?: ResumeTranscriptFacts['folder'];
   transcriptMessages?: ResumeTranscriptFacts['messages'];
   goneCheck?: ConversationGoneRefusal;
+  previousEnd?: ResumedSessionEnd;
 }
+
+/**
+ * How the session a resume continues had ended, as its record says (`status`, `suspended_by` and
+ * `exit_code`). `paused` is a pause that names nobody, as a move makes. `orphaned` was running when
+ * Kangentic stopped without a quit. Sentry DESKTOP-7D resumed a conversation nobody had spoken in, and
+ * nothing said how its session came to leave a record that resumes.
+ */
+export type ResumedSessionEnd =
+  | 'paused_user' | 'paused_system' | 'paused_auto' | 'paused_low_memory' | 'paused'
+  | 'exited_ok' | 'exited_error' | 'exited'
+  | 'orphaned' | 'running' | 'queued';
 
 /**
  * Which step of an adapter's proof that a conversation is gone found no proof
@@ -10234,6 +10395,8 @@ export interface SpawnSessionInput {
   shellFor?: ShellPaneOwner | null;
   /** Set for a Design agent: the task it designs for (transient, hidden, never a Command Terminal). */
   designAgentFor?: string | null;
+  /** For a resumed Design agent, how long its last turn took (`Session.designAgentLastTurnMs`). */
+  designAgentLastTurnMs?: number | null;
   /**
    * The `KANGENTIC_TASK_ID` the PTY is tagged with, when it is not `taskId`. A
    * task's shell pane is tagged with its task, so the Done reap finds what it
@@ -10347,11 +10510,16 @@ export interface SpawnSessionInput {
    * The agent draws its input box in the alternate screen, and any screen it
    * shows first (Claude's approval of a new project MCP server) outside it
    * (`AgentAdapter.firstPromptMayBeTyped` answered true for this launch). A
-   * background paste then waits for the alternate screen, or for the agent to
-   * take a prompt (`SessionManager.awaitInputReady`), so it never answers that
-   * screen.
+   * background paste then waits for the alternate screen, or for a sign the agent
+   * is past every such screen (`SessionManager.awaitInputReady`), so it never
+   * answers that screen.
    */
   inputInAlternateScreen?: boolean;
+  /**
+   * Where the launch's renderer choice came from (`AgentAdapter.rendererChoiceSource`),
+   * sent as a stalled start's `renderer_from` tag. Absent for an agent that does not say.
+   */
+  rendererFrom?: RendererChoiceSource | null;
 }
 
 /**
@@ -11055,7 +11223,11 @@ export interface ElectronAPI {
   projects: {
     list: () => Promise<Project[]>;
     create: (input: ProjectCreateInput) => Promise<Project>;
-    delete: (id: string) => Promise<void>;
+    /**
+     * Delete a project. Its row goes first and its folder last, so the answer can take 30 seconds
+     * while another program holds that folder.
+     */
+    delete: (id: string) => Promise<ProjectDeleteResult>;
     open: (id: string) => Promise<void>;
     getCurrent: () => Promise<Project | null>;
     openByPath: (path: string, overrides?: ProjectOpenByPathOverrides) => Promise<Project>;
@@ -11074,6 +11246,8 @@ export interface ElectronAPI {
     onMoveProgress: (callback: (progress: ProjectMoveProgress) => void) => () => void;
     onAutoOpened: (callback: (project: Project) => void) => () => void;
     onPathMissing: (callback: (project: Project) => void) => () => void;
+    /** A Done task's worktree folder is still on this computer, since access to something in it is refused. */
+    onWorktreeFolderLeft: (callback: (folderLeft: ProjectFolderLeft) => void) => () => void;
     /**
      * Main deleted or reconciled project rows the renderer's list did not
      * know about (a dev-only boot prune, or a global-DB recovery that
@@ -11111,11 +11285,12 @@ export interface ElectronAPI {
     move: (input: TaskMoveInput, projectId?: string | null) => Promise<void>;
     listArchived: () => Promise<Task[]>;
     /**
-     * The newest `limit` archived tasks plus the total archived count. Cheap
-     * hydration payload for the Done column's count + inline preview; the full
-     * archive loads lazily via `listArchived` when the Completed dialog opens.
+     * The newest `limit` archived tasks, the total archived count, and the
+     * label counts of the archived tasks left out. Cheap hydration payload for
+     * the Done column and the board's label lists. The full archive loads
+     * lazily via `listArchived` when the Completed dialog opens.
      */
-    listArchivedPreview: (limit: number) => Promise<ArchivedTasksPreview>;
+    listArchivedPreview: (limit: number) => Promise<BoardArchivedPreview>;
     unarchive: (input: TaskUnarchiveInput, projectId?: string | null) => Promise<Task>;
     bulkDelete: (ids: string[], projectId?: string | null) => Promise<TaskBulkDeleteResult>;
     bulkUnarchive: (ids: string[], targetSwimlaneId: string, projectId?: string | null) => Promise<void>;
@@ -11326,6 +11501,10 @@ export interface ElectronAPI {
     /** Opens Settings > Artifacts in the main window, for a popped-out view. */
     openSettings: () => Promise<void>;
     onSettingsRequested: (callback: () => void) => () => void;
+    /** Save the owner's changes to the design guide, keeping any an agent made since they were read. */
+    saveDesignGuide: (edit: DesignGuideEdit) => Promise<ConfigSetResult>;
+    /** An agent changed the design guide. */
+    onDesignGuideChanged: (callback: (event: DesignGuideChangedEvent) => void) => () => void;
   };
 
   // Attachments
@@ -11344,10 +11523,14 @@ export interface ElectronAPI {
      * workflow's planned task on it); omitted, the open project's.
      */
     list: (projectId?: string | null) => Promise<Swimlane[]>;
-    create: (input: SwimlaneCreateInput) => Promise<Swimlane>;
-    update: (input: SwimlaneUpdateInput) => Promise<Swimlane>;
-    delete: (id: string) => Promise<void>;
-    reorder: (ids: string[]) => Promise<void>;
+    /**
+     * The four column writes act on the open project. `projectId` names the board
+     * the edit was for, and main refuses the write once another board is open.
+     */
+    create: (input: SwimlaneCreateInput, projectId?: string | null) => Promise<Swimlane>;
+    update: (input: SwimlaneUpdateInput, projectId?: string | null) => Promise<Swimlane>;
+    delete: (id: string, projectId?: string | null) => Promise<void>;
+    reorder: (ids: string[], projectId?: string | null) => Promise<void>;
     onUpdatedByAgent: (callback: (swimlaneId: string, swimlaneName: string, projectId?: string) => void) => () => void;
   };
 
@@ -11829,8 +12012,9 @@ export interface ElectronAPI {
     /**
      * The repository's branches: origin's, then local-only ones (not a task's
      * own). `projectId` lists another project's; omitted, the open project's.
-     * Rejects with git's own refusal (a `RefusalError`) for a folder git will
-     * not read because another user owns it, which the base picker shows.
+     * When git fails it rejects with a `RefusalError` that holds git's own
+     * text, or why git never ran, which the base picker shows. A folder that
+     * holds no repository has no branches and resolves to an empty list.
      */
     listBranches: (projectId?: string | null) => Promise<GitBranchChoice[]>;
     /**
@@ -12230,7 +12414,10 @@ export interface ElectronAPI {
     start: (projectId: string, workflowId: string, resetTaskIds: string[]) => Promise<WorkflowStartReport>;
     /** Pause every agent of the workflow, held tasks' included. */
     pause: (projectId: string, workflowId: string) => Promise<WorkflowPauseReport>;
-    /** Bring back every paused agent and start one for each agent-column task that has none. */
+    /**
+     * Bring back every paused agent and start one for each agent-column task that has none. A task
+     * waiting in a column that starts no agent stays as it is, unless a pause stopped its agent.
+     */
     resume: (projectId: string, workflowId: string) => Promise<WorkflowResumeReport>;
     /** Add task: a planned task before Start, a task in To Do after. Returns its key. */
     addTask: (projectId: string, workflowId: string, input: WorkflowTaskInput) => Promise<string>;
@@ -12405,7 +12592,7 @@ export interface ElectronAPI {
     /** Remove a host: its projects are hidden and their agents suspended, and nothing is deleted. Adding the same address again brings them back. */
     removeHost: (hostId: string) => Promise<void>;
     /** Delete Kangentic's boards, tasks and history for a host's projects. Local only, so it works with the host down. The host stays, and nothing on it is touched. */
-    clearHostData: (hostId: string) => Promise<void>;
+    clearHostData: (hostId: string) => Promise<SshClearHostDataResult>;
     /**
      * Change a host's name, address or sign-in in place. Its projects keep their directories. A new address needs the
      * key the user was shown for it, and an address or sign-in change is refused while terminals run on the host.
@@ -12456,8 +12643,12 @@ export interface ElectronAPI {
      * open project's.
      */
     getBoardProfiles: (projectId?: string | null) => Promise<BoardProfile[]>;
-    /** Replace the board's Board Profiles. Team-scoped: `tasks.profile_id` is resolved on every machine that opens the board. */
-    setBoardProfiles: (profiles: BoardProfile[]) => Promise<void>;
+    /**
+     * Replace a board's Board Profiles. Team-scoped: `tasks.profile_id` is
+     * resolved on every machine that opens the board. `projectId` names the
+     * board the list was edited for; omitted, the open project's.
+     */
+    setBoardProfiles: (profiles: BoardProfile[], projectId?: string | null) => Promise<void>;
     /** An agent (MCP) rewrote this project's Board Profiles; re-read them. */
     onBoardProfilesChanged: (callback: (projectId: string) => void) => () => void;
     getShortcuts: () => Promise<(ShortcutConfig & { source: 'team' | 'local' })[]>;
@@ -12648,18 +12839,19 @@ export interface ElectronAPI {
      *  user's escape hatch when the agent that set it has finished. */
     clearViewportOverride: (webContentsId: number) => Promise<boolean>;
     /**
-     * Which tasks currently hold their one browser surface OFFSCREEN.
+     * Which tasks currently hold their one browser surface OFFSCREEN, and
+     * whether an agent is driving each.
      *
      * The whole set on every change, never a delta: a renderer that missed one
      * push would otherwise stay wrong for the rest of the session. The card
      * globe and the Browser pill light up from this exactly as they do from
      * `browserGuestTasks`, which only a real `<webview>` can write.
      */
-    onOffscreenSurfaces: (callback: (taskIds: string[]) => void) => () => void;
+    onOffscreenSurfaces: (callback: (surfaces: BrowserOffscreenSurface[]) => void) => () => void;
     /** The same set, asked for on mount and after an HMR update, since an
      *  offscreen surface can sit unchanged for a whole session and a
      *  push-only channel would leave a reloaded renderer blank. */
-    getOffscreenSurfaces: () => Promise<string[]>;
+    getOffscreenSurfaces: () => Promise<BrowserOffscreenSurface[]>;
     /**
      * Which browser owners' pages have stopped (out of memory, or a crash), keyed
      * by owner key (a task id, or a Command Terminal owner key) with why. The
@@ -13034,6 +13226,14 @@ export interface BrowserViewportOverride {
   deviceScaleFactor: number;
   /** ISO 8601 UTC. */
   appliedAt: string;
+}
+
+/** One owner's browser page running offscreen, as main reports it to every window. */
+export interface BrowserOffscreenSurface {
+  /** A task id, or a Command Terminal owner key. Never a Design agent's. */
+  taskId: string;
+  /** An agent is driving the page. No pane hosts it, so no pane can report the drive. */
+  driving: boolean;
 }
 
 /** A finished Browser-pane download, reported to the renderer so it can toast. */

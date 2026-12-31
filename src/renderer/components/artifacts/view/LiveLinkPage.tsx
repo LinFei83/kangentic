@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Ref } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { useLingui } from '@lingui/react/macro';
 import { CenteredSpinner } from '../../CenteredSpinner';
 import { Tooltip } from '../../Tooltip';
@@ -29,6 +29,8 @@ interface LiveLinkPageProps {
   onLeave: (moved: boolean) => void;
   /** The page went away, however it went. */
   onClosed: () => void;
+  /** The sign that the Designer works. This page covers the canvas and the edge on it, so it draws its own. */
+  designerEdge: ReactNode;
 }
 
 /**
@@ -42,7 +44,7 @@ interface LiveLinkPageProps {
  * Leaving live (Esc, the chip, a click outside, back from its first page) closes it, and its host
  * decides whether to copy the link again, since the person may have signed in or moved the page.
  */
-export function LiveLinkPage({ projectId, taskId, url, leaveTip, mayTakeFocus, onLeave, onClosed }: LiveLinkPageProps) {
+export function LiveLinkPage({ projectId, taskId, url, leaveTip, mayTakeFocus, onLeave, onClosed, designerEdge }: LiveLinkPageProps) {
   const { t } = useLingui();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<WebviewElement | null>(null);
@@ -236,6 +238,7 @@ export function LiveLinkPage({ projectId, taskId, url, leaveTip, mayTakeFocus, o
           />
         )}
         {!loaded && <CenteredSpinner testId="artifact-live-link-loading" className="absolute inset-0 bg-surface" />}
+        {designerEdge}
       </div>
     </div>
   );

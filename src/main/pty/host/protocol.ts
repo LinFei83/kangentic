@@ -23,7 +23,7 @@
  */
 
 import type { Profiler } from 'node:inspector';
-import type { ActivityState, ExitSequenceStep, HistoryViewOpenResult, SessionEvent, SessionUsagePatch } from '../../../shared/types';
+import type { ActivityState, ExitSequenceStep, HistoryViewOpenResult, ProgramStatusFacts, SessionEvent, SessionUsagePatch } from '../../../shared/types';
 import type { EventLoopLagReport, LagRecord } from '../../diagnostics/event-loop-lag';
 import type { HostRoundTripReading } from '../../diagnostics/pty-round-trip-probe';
 import type { StopProcessRequest, StopProcessResult, TaggedReapRequest, TaggedReapResult, TaskProbeRequest, TaskProbeResult } from '../process-tag/tagged-reap';
@@ -531,8 +531,11 @@ export type PtyHostEvent =
   | { type: 'exit'; ptyId: number; sessionId: string; exitCode: number; signal: number | null }
   /** The session's unsent prompt text changed (`PromptDraftLedger`, kept here
    *  because every write reaches the PTY here, in the order the PTY gets it).
-   *  Null once the prompt looks empty. Main mirrors it for `getPendingDraft`. */
-  | { type: 'promptDraft'; sessionId: string; draft: string | null }
+   *  Null once the prompt looks empty. Main mirrors it for `getPendingDraft`.
+   *  `sent` comes with a null draft: true when Enter emptied it, false for a
+   *  Ctrl+C, a backspace or the session's exit. An SSH host's older program
+   *  leaves it out. */
+  | { type: 'promptDraft'; sessionId: string; draft: string | null; sent?: boolean }
   /** A write that carried a key or text from a human (`origin` 'user',
    *  `writeCarriesUserContent`): the first one of a session, then at most once
    *  per `USER_INPUT_REPORT_INTERVAL_MS`. A renderer's keystrokes reach the host
@@ -563,6 +566,10 @@ export type PtyHostEvent =
   | { type: 'ptyData'; sessionId: string }
   | { type: 'agentSessionId'; sessionId: string; capturedId: string }
   | { type: 'streamTelemetry'; sessionId: string; usage?: SessionUsagePatch; events?: SessionEvent[] }
+  /** What the CLI's own status records said so far (`StreamOutputParser.statusFacts`), sent when the
+   *  parser starts and when a fact changes. Never part of `streamTelemetry`, which counts as activity.
+   *  An older SSH helper never sends it, and main then reads both facts as unknown. */
+  | { type: 'programStatus'; sessionId: string; facts: ProgramStatusFacts }
   /** A terminal lifecycle trace entry (dev builds only). */
   | { type: 'trace'; sessionId: string; event: string; detail?: Record<string, unknown>; ts: number }
   /** Output of a raw PTY, every chunk as it arrives. */

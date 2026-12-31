@@ -57,10 +57,20 @@ msgstr "{comboName} zaten işletim sisteminiz veya başka bir uygulama tarafınd
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, one {Çakışma algılandı} other {Çakışmalar algılandı}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, one {# değişiklik} other {# değişiklik}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, one {# dosya} other {# dosya}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, one {Yaptığınız değişiklik kaldırılır.} other {Yaptığınız # değişiklik kaldırılır.}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 #, fuzzy
@@ -810,6 +820,7 @@ msgid "Change foreground"
 msgstr "Ön planı değiştir"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 #, fuzzy
 msgid "Changes"
@@ -943,7 +954,12 @@ msgstr "Açık olan tüm görev pencerelerini kapatır"
 msgid "Closes the focused task window"
 msgstr "Odaktaki görev penceresini kapatır"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "Kullanılmayan tarayıcıları 30 dakika sonra kapatır."
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "Şimdi kapatırsanız tasarım kılavuzunda yaptığınız düzenlemeler kaybolur."
@@ -1396,7 +1412,7 @@ msgid "Description"
 msgstr "Açıklama"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "Tasarım kılavuzu"
@@ -1475,12 +1491,12 @@ msgstr "Dikte, tekrarlanan çökmelerden sonra durdu. Yeniden denemek için Kang
 msgid "Diff view"
 msgstr "Fark görünümü"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard"
 msgstr "At"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Discard unsaved changes?"
 msgstr "Kaydedilmemiş değişiklikler atılsın mı?"
@@ -1723,18 +1739,38 @@ msgstr "Yazı tipi boyutu"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "Uygulama kapanırken yaşanan bir çökmede uygulamayı sizin mi, bir güncellemenin mi yoksa sistemin mi kapattığı"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "Silinen bir projenin kaldırılamayan klasörü için uygulamanın ne kadar süre denediğinin aralığı, orada çalışan bir işlem kalıp kalmadığı ve klasörü tutanın uygulamanın kendisine ait olup olmadığı (hangi program olduğu asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "Başlangıçta takılan bir tasarımcı için, ajanının başlayıp başlamadığı ve ekran modunun nerede ayarlandığı (ayarın değeri asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "Başarısız bir otomasyon için tetikleyicisi ve yapıştırılan bir mesaj için yapıştırma işleminin gördüklerine dair sabit kodlar ile sonrasındaki çıktının boyut aralığı (çıktının kendisi asla)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "Başarısız bir git adımı için hangi git komutunun başarısız olduğuna, git'in neyi reddettiğine, sistemin verdiği nedene ve bulunan git dosyasının türüne dair sabit kodlar (git'in kendi metni veya yolu asla)"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "Başarısız bir git adımı için hangi git komutunun başarısız olduğuna, çıkış koduna, git'in neyi reddettiğine, ne tür bir metin yazdığına, sistemin verdiği nedene, bulunan git dosyasının türüne ve geride bir görev klasörü kalıp kalmadığına dair sabit kodlar (git'in kendi metni veya yolu asla)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "İşlenen bir hata için türü, sabit bir hata kodu ve arayüz çökmesinde içinde bulunduğu bileşenlerin adları (hatanın kendi metni asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "Zaman aşımına uğrayan bir sayfa ekran görüntüsü için sayfanın hâlâ yüklenip yüklenmediği, uygulamaya yanıt verip vermediği ve bu arada yeniden yüklenip yüklenmediği (hangi sayfa olduğu asla)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1748,6 +1784,11 @@ msgstr "Kaldırılamayan bir görev klasörü için uygulamanın orada az önce 
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "Oturum bilgisi okunamayan bir ajan hesabı için yanıtın biçimine dair sabit bir kod ve bir boyut aralığı (yanıtın kendisi asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "Bir SSH ana bilgisayarında başlatılamayan bir ajan için kopan bir bağlantının ana bilgisayarın yanıtını kaybettirip kaybettirmediği ve ana bilgisayarın isteği alıp almadığı (hangi ana bilgisayar olduğu asla)"
 
@@ -1755,6 +1796,11 @@ msgstr "Bir SSH ana bilgisayarında başlatılamayan bir ajan için kopan bir ba
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "Başlatılamayan bir ajan için kabuğun kendi başlangıcında çalıştıramadığı bir komuta ve kabuğun en son gösterdiği şeye dair sabit kodlar (metin asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "Başlatılamayan bir ajan için son durumuna ve ekranına, önceki çalışmasının nasıl bittiğine ve yeniden denemenin sonucuna dair sabit kodlar (metin asla)"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1795,6 +1841,11 @@ msgstr "Şifreli trafiği iletir ve anahtarlarınızı asla tutmaz."
 #, fuzzy
 msgid "Full control"
 msgstr "Tam denetim"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "Tam metin"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2007,6 +2058,11 @@ msgstr "Her olaydan nasıl haberdar olacağınız."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
+msgid "Idle browsers"
+msgstr "Boştaki tarayıcılar"
+
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
 msgid "Ignore whitespace"
 msgstr "Boşlukları yoksay"
 
@@ -2139,7 +2195,7 @@ msgstr "Sakla"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "Son kelimenin kesilmemesi için bıraktıktan sonra kısa bir süre kayda devam et."
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #, fuzzy
 msgid "Keep editing"
 msgstr "Düzenlemeye devam et"
@@ -2507,6 +2563,11 @@ msgstr "Hesabı olan ajan yok"
 #, fuzzy
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "Kamera yok mu? Bağlantıyı kopyalayıp uygulamaya yapıştırın."
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "Değişiklik yok"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 #, fuzzy
@@ -3192,6 +3253,11 @@ msgstr "Yeniden sırala"
 msgid "Reorder {name}"
 msgstr "Yeniden sırala: {name}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset"
+msgstr "Sıfırla"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 #, fuzzy
 msgid "Reset all"
@@ -3201,6 +3267,11 @@ msgstr "Tümünü sıfırla"
 #, fuzzy
 msgid "Reset all hotkeys?"
 msgstr "Tüm kısayollar sıfırlansın mı?"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "Tasarım kılavuzu sıfırlansın mı?"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -3306,8 +3377,8 @@ msgstr "Bulut iyileştirmesi seçmezseniz bu makinede çalışır."
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "{agentName} ajanının bu hesabı yeniden kabul edip etmediğini görmek için kısa bir tur çalıştırır"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
 msgid "Save"
@@ -4182,6 +4253,11 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "Alt çizgi"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Undo"
+msgstr "Geri al"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 #, fuzzy
@@ -4205,8 +4281,8 @@ msgstr "Kullanım"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "Kullanım analizi, açık kaynaklı bir analiz platformu olan Umami'yi çalıştıran Kangentic'in kendi sunucusuna gönderilir. Çerez yok. IP adresinizden ülke, bölge ve şehir belirlenir; IP adresiniz asla saklanmaz. Her olayla birlikte adınıza, e-postanıza veya hesabınıza bağlı olmayan bir analiz kimliği gönderilir."
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "Kullanım analizi, açık kaynaklı bir analiz platformu olan Umami'yi çalıştıran Kangentic'in kendi sunucusuna gönderilir. Çerez yok. IP adresinizden ülke ve bölge belirlenir; IP adresiniz asla saklanmaz. Her olayla birlikte adınıza, e-postanıza veya hesabınıza bağlı olmayan bir analiz kimliği gönderilir."
 
 #: src/renderer/components/settings/settings-registry.ts
 #, fuzzy
@@ -4351,6 +4427,11 @@ msgstr "Toplamadıklarımız"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "Kalan görev klasörlerinin temizliği kendini durdurduğunda, kaç klasör ve görev saydığı ve en yeni klasörün yaşı için bir aralık (adları asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "Bir veritabanı yazması beklemek zorunda kaldığında, bir arka plan yazmasının veritabanını ne kadar süre tuttuğuna dair bir aralık"
 
@@ -4411,8 +4492,18 @@ msgstr "Done sütununa taşındığında"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "Hiçbir ajan hesabı bir başlatmayı çalıştıramadığında, her oturum durumunda kaç hesap olduğu (hangi hesaplar olduğu asla)"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "Uygulama çok sayıda dosya tanıtıcısı tuttuğunda, kaç tane tuttuğuna, hangi türlerde olduklarına ve ne kadar süredir çalıştığına dair aralıklar"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "Uygulamanın arama dosyası eksik olduğunda, uygulamanın kaç paketinin eksik olduğuna dair bir aralık"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

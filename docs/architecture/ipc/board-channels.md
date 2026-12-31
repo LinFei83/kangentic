@@ -18,6 +18,8 @@ sources:
     title: Builds each project's paused cards from the session registry and its rows
   - resource: src/main/ipc/helpers/project-create.ts
     title: The create steps behind project:create and a folder opened for the first time
+  - resource: src/main/ipc/helpers/folder-left-delivery.ts
+    title: Sends worktree:folderLeft, or holds it until a main window has loaded
   - resource: src/main/ipc/helpers/project-list-changed.ts
     title: notifyProjectListChanged, which pushes project:listChanged
   - resource: src/main/ipc/handlers/local-artifacts.ts
@@ -27,12 +29,12 @@ sources:
 ---
 # Board IPC channels
 
-## Projects (22 channels)
+## Projects (23 channels)
 | Channel | Pattern | Purpose |
 |---------|---------|---------|
 | `project:list` | invoke | Fetch all projects (ordered by position) |
 | `project:create` | invoke | Create new project (inserted at position 0) |
-| `project:delete` | invoke | Delete project, close its task windows, reap its tasks' leftover processes, and clean up resources |
+| `project:delete` | invoke | Delete project, close its task windows, reap its tasks' leftover processes, and clean up resources. Answers `{ folderLeft }`: null, or `{ path, reported, blockedPath? }` for a folder that stayed on disk after 30 seconds of retries, where `reported` says the failure went to error reporting and `blockedPath` names the entry inside that would not go, when it is known. The folder is the project's `.kangentic`, or, for an SSH project, Kangentic's own shell folder on this computer. Nothing on the host is touched |
 | `project:open` | invoke | Open project (init DB, recover sessions) |
 | `project:getCurrent` | invoke | Get currently loaded project |
 | `project:openByPath` | invoke | Open project by filesystem path |
@@ -49,6 +51,7 @@ sources:
 | `project:moveProgress` | on | Event: progress during a one-step project move (`phase`: `moving`/`copying`, `copiedEntries`, `totalEntries`) |
 | `project:autoOpened` | on | Event: project auto-opened on launch |
 | `project:pathMissing` | on | Event: a registered project path no longer exists on disk |
+| `worktree:folderLeft` | on | Event, main window only: a Done task's worktree folder stays on disk because access to something in it is still refused 30 seconds after the first try. Carries the folder, the entry that would not go when it is known (`blockedPath`), and whether main reported it (`ProjectFolderLeft`). At most once per folder in an app run, raised by `setRemovedWorktreeLeftListener` and held until a main window has loaded (`folder-left-delivery.ts`) ([Worktree lifecycle](../worktrees/worktree-lifecycle.md)) |
 | `project:listChanged` | on | Event: the project list changed server-side (a stale project pruned, a recovered global DB, the projects of an SSH host hidden, deleted or shown again, or a project an agent registered with `kangentic_register_project`); tells the renderer to refetch `project:list` and `project:getCurrent` |
 | `project:pausedTasks` | invoke | Every project's paused cards (`PausedTasksByProject`) for the sidebar's paused count: each card whose latest session is suspended with no `startBlockedReason`, not archived, in board order |
 | `project:pausedTasksChanged` | on | Event: the whole paused-cards map again, pushed 250ms after a session event or a board write changed it, and only when it differs from the last one sent |
@@ -72,7 +75,7 @@ sources:
 | `task:delete` | invoke | Delete task and clean up session/worktree (`deleteTaskWithCleanup`, which a workflow delete also runs for its tasks that never started) |
 | `task:move` | invoke | Move task between swimlanes (triggers transitions) |
 | `task:list-archived` | invoke | Fetch archived tasks |
-| `task:list-archived-preview` | invoke | Fetch the newest N archived tasks plus the total archived count (cheap hydration payload; the full list loads lazily via `task:list-archived`) |
+| `task:list-archived-preview` | invoke | Fetch the newest N archived tasks, the total archived count, and the label counts of the archived tasks left out (`BoardArchivedPreview`; cheap hydration payload, the full list loads lazily via `task:list-archived`) |
 | `task:unarchive` | invoke | Restore archived task, last in the target column, or at an optional `position` inside it (the board passes the slot a card dragged out of Done opened) |
 | `task:bulk-delete` | invoke | Delete multiple archived tasks by ID array |
 | `task:bulk-delete-progress` | on | Event: progress payload during bulk task delete (completed/total/failures) |
@@ -117,7 +120,7 @@ sources:
 | `attachment:getDataUrl` | invoke | Get data URL for display |
 | `attachment:open` | invoke | Open attachment in the system default application. Resolves to `''` on success or an error string the renderer surfaces as a toast; races a timeout so the invoke is always answered, and reveals the file in the file manager when no default app handles it |
 
-## Local artifacts (26 channels)
+## Local artifacts (28 channels)
 A task's local artifacts (#1370), read from and deleted on the machine the project's files live on (the host for an SSH project). An invoke that reads or changes a task's artifacts names the project it was made in as its last argument. Handlers in `src/main/ipc/handlers/local-artifacts.ts`; see [Artifact tools](../../integrations/mcp-server/artifact-tools.md).
 
 | Channel | Pattern | Purpose |
@@ -133,7 +136,7 @@ A task's local artifacts (#1370), read from and deleted on the machine the proje
 | `artifacts:publishing` | invoke | The task's Publishes still running, `{ artifactId, version }[]`. Main holds them, so a window opened later or reloaded shows the spinner |
 | `artifacts:showPublishButtons` | invoke | A window reports the Publish buttons it shows, as `projectId:taskId:artifactId:version` keys (`publishButtonKey`), the whole set each time (`src/main/artifacts/local/publish-buttons-shown.ts`). Main reads it when a Publish ends. A reload, crash or close clears the window's set |
 | `artifacts:publishEnded` | on | Event: a Publish ended. `{ projectId, taskId, artifactId, version, artifactName, taskTitle, buttonShown, outcome, url?, failure? }`, with `taskTitle` null when the task is gone, `buttonShown` true when a visible, unminimized window shows that version's Publish button (a task popped out to its own window counts, so a page that lands there raises no toast), with `failure` one of `no-link` (the turn that read the request ended with no link), `agent-exited`, `timed-out` or `not-saved`. Sent to every window, and only the main window toasts it (`publish-toasts.ts`). On `published` the link is already in `artifact.json` as `published` and `artifacts:changed` follows |
-| `artifacts:buildEnded` | on | Event: the turn that read a send's notes or Edit ended, or its session ended first, `{ projectId, taskId, artifactId, sessionId }`, saved or not (`src/main/artifacts/local/artifact-answer-turns.ts`). Main reads it off the agent's own hook events, because Claude takes a paste with the running turn's next tool result, or runs it as the next turn when no tool call is left, so the first Stop after a send is not always its answer. The view ends its building state only when the session and artifact match, and shows "The agent's turn ended without saving a version." when no new version came. Sent to every window |
+| `artifacts:buildEnded` | on | Event: the turn that read a send's notes or Edit ended, or its session ended first, `{ projectId, taskId, artifactId, sessionId }`, saved or not (`src/main/artifacts/local/artifact-answer-turns.ts`). Main reads it off the agent's own hook events, because Claude takes a paste with the running turn's next tool result, or runs it as the next turn when no tool call is left, so the first Stop after a send is not always its answer. The view ends its building state only when the session and artifact match, and says nothing when no new version came, since a question is a send too. Sent to every window |
 | `artifacts:newCanvas` | invoke | Make an artifact with one blank board as its v1, for the overview's New canvas card, and return it |
 | `artifacts:still` | invoke | The picture an artifact's card shows, or one version's for the Timeline, as a JPEG data URL, or null for one with nothing to draw (a PDF, a sound, a plain file). Drawn once per save in a page nobody sees and kept in memory, never on disk |
 | `artifacts:copy-picture` | invoke | Copy image, from the right-click menu of a card, a Timeline card or a selection on the canvas, or a board's Copy button: one board of a version or of the Original, drawn out of sight at the board's own width (a page at 1280) and put on the clipboard as a PNG in main. An optional crop, a selection's box in board pixels, cuts the copy to that part with a 16px margin. Kept nowhere. Returns false when there is nothing to draw or the page did not finish |
@@ -144,6 +147,8 @@ A task's local artifacts (#1370), read from and deleted on the machine the proje
 | `artifacts:retakeOriginal` | invoke | Copy a link's Original again while the artifact has no version yet. The view asks on each overview open and each time a live link board is left; a frozen Original (v1 exists), one that is not a link, or one whose page can't be opened now comes back unchanged. A `provisional` copy (a page with a password field at its own address, a Figma link with no picture) never replaces one without that mark. A copy whose name nobody chose takes the link's name on the task, else the new page's title. A canvas link none of whose boards could be read is refused, and the copy it holds stays. Announces `artifacts:changed` only when it wrote |
 | `artifacts:liveLinkGuest` | invoke | Tell main which webview guest shows a link's live board, so an Escape typed into that site can leave live. Refused unless the id names a webview guest of the calling window. The guest is never added to the Browser pane registry, so no `kangentic_browser_*` tool can find it |
 | `artifacts:pickElement` | invoke | Name the element under a click on a board: `{ selector, text, rect }` in the board's own pixels, or null on empty space. With a width and height, the point is the corner of a Select drag's box and the answer names the outermost elements the box holds whole (90% of each), as one selector list with their texts joined and the box fitted around them, or null when it holds none. The board is a sandboxed frame the viewer cannot reach, so main finds it in the viewer guest by URL and runs `elementFromPoint` there. Refused unless the id names a webview guest of the calling window. Takes no project, since it reads a page and writes nothing |
+| `artifacts:saveDesignGuide` | invoke | Save the owner's changes to the design guide from Settings > Artifacts: `{ opened, changes }`, the changes the guide held when it was opened and the ones to keep. A rule an agent added in between stays. An edit of any other shape is refused. Returns `{ persisted }`, and sends `config:changed`. Takes no project, since the guide is global |
+| `artifacts:designGuideChanged` | on | Event: an agent changed the design guide with `kangentic_design_guide`. Payload `{ summary }`. Sent to the main window, which reads its config again and shows the summary in a toast |
 | `artifacts:openSettings` | invoke | A popped-out view's Choose agent: bring the main window forward and open Settings > Artifacts there |
 | `artifacts:settingsRequested` | on | Event: the main window opens Settings > Artifacts |
 | `artifacts:liveLinkEscape` | on | Event: Escape was typed into a live link guest. Payload is the guest's webContents id. Main swallows the key at the guest's `before-input-event` and sends this to the guest's host window |
@@ -160,8 +165,8 @@ A task's local artifacts (#1370), read from and deleted on the machine the proje
 | `backlog:bulk-delete` | invoke | Delete multiple backlog items by ID array |
 | `backlog:promote` | invoke | Promote backlog items to board tasks (move to a swimlane) |
 | `backlog:demote` | invoke | Demote a board task back to the backlog. Takes a trailing `projectId` (the task's project, which the Agent Monitor names for a task of a project the board is not on) |
-| `backlog:renameLabel` | invoke | Rename a label across all backlog items |
-| `backlog:deleteLabel` | invoke | Remove a label from all backlog items |
+| `backlog:renameLabel` | invoke | Rename a label on every backlog item and board card, Done cards included |
+| `backlog:deleteLabel` | invoke | Remove a label from every backlog item and board card, Done cards included |
 | `backlog:remapPriorities` | invoke | Remap priority values across backlog items, board tasks, each automation row's `filter` levels, and each column's first message `filter` levels |
 | `backlog:changedByAgent` | on | Event: backlog was modified by an agent via MCP tool call |
 | `backlog:labelColorsChanged` | on | Event: label color mappings changed by agent via MCP tool call |
@@ -262,7 +267,7 @@ The Workflows page and the board's workflow cards. Every call but `workflow:list
 | `workflow:delete` | invoke | Delete a workflow; once started, its unfinished tasks stay as ordinary tasks. With `{ deleteNeverStarted: true }`, the ones that never started are then deleted through the task delete (`deleteNeverStartedTasks`). Answers a `WorkflowDeleteReport` (`deleted`, `failed`); the renderer toasts the tasks it could not delete |
 | `workflow:start` | invoke | Create the planned tasks in To Do and their links. `resetTaskIds` names the started tasks the plan makes wait (`WorkflowDetail.startedWaiters`): Start resets each to To Do first, and a missing id refuses the start with nothing reset. Answers a `WorkflowStartReport` (`countedFinished`); the renderer toasts the take-ins already in Done that it counted as finished |
 | `workflow:pause` | invoke | Pause every task's agent, a held task's included. Answers a `WorkflowPauseReport` (`paused`, `notLive`, `failed`); the renderer toasts the tasks it could not pause |
-| `workflow:resume` | invoke | Resume every paused agent in its task's current column, and start one for an agent-column task with none (not a held task). Answers a `WorkflowResumeReport` (`resumed`, `started`, `alreadyRunning`, `failed`) |
+| `workflow:resume` | invoke | Resume every paused agent in its task's current column, and start one for an agent-column task with none (not a held task). A task waiting in a column that starts no agent stays as it is, unless a pause stopped its agent. Answers a `WorkflowResumeReport` (`resumed`, `started`, `alreadyRunning`, `failed`) |
 | `workflow:addTask` | invoke | Add task: a planned task before Start, a task in To Do after |
 | `workflow:updateTask` | invoke | Edit a planned task before Start |
 | `workflow:removeTask` | invoke | Remove a task from the workflow (a planned one is gone; a created one stays on its board) |
@@ -275,9 +280,12 @@ The Workflows page and the board's workflow cards. Every call but `workflow:list
 | `workflow:agentOpen` | invoke | The pane shows the workflow agent: an existing session as it is (a paused one stays paused), else a start that resumes its conversation by id, or continues from the saved plan when one is saved (`buildWorkflowAgentContinueMessage`), or sends the first message (`src/main/workflows/workflow-agent.ts`). A workflow with tasks and no agent ever recorded is checked first, before the setting. A start with the Workflow agent setting incomplete spawns nothing and answers `setupNeeded`, and the pane asks for the setting. A workflow with tasks and no agent ever recorded (another session created it over MCP) spawns nothing and answers `startsOnRequest`, and the pane offers Ask for changes |
 | `workflow:agentResume` | invoke | The pane's Resume: start the paused agent again on its own conversation, on the Workflow agent's current model and effort, for a conversation on the chosen agent (`setupNeeded` as for an open). Also the pane's Ask for changes, which starts the agent on a saved plan no agent has seen |
 | `workflow:agentPause` | invoke | The pane's Pause: suspend the agent, keeping its conversation (its spend is captured first) |
-| `workflow:changed` | on | A workflow or its tasks changed, whoever changed it, or a member task's session changed status or pauser, or went away (`workflow-session-refresh.ts`); an open view reloads it |
+| `workflow:changed` | on | A workflow or its tasks changed, whoever changed it, or a member task's session changed status or pauser, or went away (`workflow-session-refresh.ts`); an open view reloads it. Fanned to the main window and to each open Workflows, Agent Monitor and task window, so a task detail's workflow panel follows its task wherever it is open |
 
 ## Swimlanes (6 channels)
+
+The four column writes act on the open project. An optional `projectId` names the board the edit was made on, and the write is refused once another project is open.
+
 | Channel | Pattern | Purpose |
 |---------|---------|---------|
 | `swimlane:list` | invoke | Fetch all swimlanes. An optional `projectId` reads another registered project's board (a workflow's planned task on it) |
@@ -293,8 +301,8 @@ Replaced the `action:*` and `transition:*` channels, which had no renderer calle
 
 | Channel | Pattern | Purpose |
 |---------|---------|---------|
-| `automation:list` | invoke | Fetch every column's automations |
-| `automation:replaceForColumn` | invoke | Replace one column's whole list (the Column Manager's Save) |
+| `automation:list` | invoke | Fetch every column's automations. An optional `projectId` reads another registered project's board, and an unregistered one reads as empty |
+| `automation:replaceForColumn` | invoke | Replace one column's whole list (the Column Manager's Save). An optional `projectId` names the board, whose `kangentic.json` is written back |
 | `automation:runsForTask` | invoke | Run history for a task, newest first |
 | `automation:runAgain` | invoke | Re-run ONE automation against the task's current state, writing a fresh run row |
 | `automation:runFailed` | on | Push event when a run failed or was interrupted, rationed per automation |
@@ -310,7 +318,7 @@ Replaced the `action:*` and `transition:*` channels, which had no renderer calle
 | `boardConfig:warnings` | on | Event: the project-open reconcile's warnings for the board's warning banner, sent on every open (an empty list clears it) |
 | `boardConfig:getLastWarnings` | invoke | The warnings of a project's last apply. The renderer fetches them each time a project becomes current, for the push it drops when it lands first (a launch restore, an open by folder path) |
 | `boardConfig:getBoardProfiles` | invoke | Get the board's Board Profiles (see [Board config files](../../settings/board-config.md#board-profiles)). An optional `projectId` reads another registered project's board |
-| `boardConfig:setBoardProfiles` | invoke | Replace the board's Board Profiles (team-scoped) |
+| `boardConfig:setBoardProfiles` | invoke | Replace a board's whole list of Board Profiles (team-scoped). An optional `projectId` names the board the list was edited for, and an unknown one is refused; omitted, the open project's. A board that is not open gets the file write and a plan approval refresh, with no change to its live sessions. A failed write rejects |
 | `boardConfig:boardProfilesChanged` | on | Event: an agent (MCP) rewrote this project's Board Profiles |
 | `boardConfig:getShortcuts` | invoke | Get task detail dialog shortcuts |
 | `boardConfig:setShortcuts` | invoke | Update task detail dialog shortcuts |

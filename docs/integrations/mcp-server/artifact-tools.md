@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Artifact tools
-description: "MCP tools for local artifacts: kangentic_artifact_save writes an HTML page, any single file, or a canvas.json canvas as a version (one per agent turn) under the project's .kangentic/artifacts folder (on the host for an SSH project), kangentic_artifact_original saves the app's page from the agent's Browser pane as the Original a design starts from, kangentic_artifact_kit keeps that page's stylesheet and markup in the project's design kit for the agent to draw from, kangentic_artifact_list and kangentic_artifact_read name its versions and the folder they are in, kangentic_artifact_picture writes a PNG of a board or a part of one, kangentic_artifact_rename and kangentic_artifact_delete change or remove one, kangentic_artifact_open switches the task window's Artifacts view to it, and kangentic_artifact_notes relays the owner's pick or notes on a version to the task's Design agent."
+description: "MCP tools for local artifacts: kangentic_artifact_save writes an HTML page, any single file, or a canvas.json canvas as a version (one per agent turn) under the project's .kangentic/artifacts folder (on the host for an SSH project), kangentic_artifact_original saves the app's page from the agent's browser as the Original a design starts from, kangentic_artifact_kit keeps that page's stylesheet and markup in the project's design kit for the agent to draw from, kangentic_artifact_list and kangentic_artifact_read name its versions and the folder they are in, kangentic_artifact_picture writes a PNG of a board or a part of one, or runs steps to check a prototype's motion, kangentic_artifact_rename and kangentic_artifact_delete change or remove one, kangentic_artifact_open switches the task window's Artifacts view to it, kangentic_artifact_notes relays the owner's pick or notes on a version to the task's Design agent, and kangentic_design_guide keeps the owner's words about how designs are presented as a rule in the design guide."
 tags: [mcp, artifacts, canvas]
 sources:
   - resource: src/main/agent/mcp-http/artifact-tools.ts
@@ -14,6 +14,13 @@ sources:
   - resource: src/main/artifacts/local/drawn-boards.ts
   - resource: src/main/artifacts/local/board-frames.ts
   - resource: src/main/artifacts/local/shown-picture.ts
+  - resource: src/main/artifacts/local/image-png.ts
+  - resource: src/main/artifacts/local/picture/picture-thread-client.ts
+  - resource: src/main/artifacts/local/picture/picture-thread-entry.ts
+  - resource: src/main/artifacts/local/picture/picture-decode.ts
+  - resource: src/main/artifacts/local/artifact-fs.ts
+  - resource: src/shared/artifacts/local-artifacts.ts
+  - resource: src/main/artifacts/local/motion-steps.ts
   - resource: src/main/artifacts/local/flat-board.ts
   - resource: src/main/artifacts/local/stacked-page.ts
   - resource: src/main/agent/shared/artifact-publishing.ts
@@ -34,7 +41,14 @@ sources:
   - resource: src/main/artifacts/design-roles.ts
   - resource: src/main/artifacts/drawing-folder.ts
   - resource: src/shared/artifacts/design-guide.ts
+  - resource: src/shared/artifacts/design-guide-changes.ts
   - resource: src/main/artifacts/design-guide-block.ts
+  - resource: src/main/artifacts/design-guide-store.ts
+  - resource: src/main/artifacts/design-guide-source.ts
+  - resource: src/main/artifacts/design-note-id.ts
+  - resource: src/main/agent/commands/design-guide-commands.ts
+  - resource: src/main/config/legacy-design-guide.ts
+  - resource: src/main/config/shipped-design-guides.ts
   - resource: src/main/artifacts/local/artifact-delivery.ts
   - resource: src/main/artifacts/local/artifact-notes-relay.ts
   - resource: src/main/artifacts/local/artifact-messages.ts
@@ -46,6 +60,7 @@ sources:
   - resource: src/shared/artifacts/canvas-manifest.ts
   - resource: src/artifact-viewer/viewer.ts
   - resource: src/artifact-viewer/board-height-reporter.ts
+  - resource: src/artifact-viewer/board-reuse.ts
   - resource: src/artifact-viewer/view-math.ts
   - resource: src/artifact-viewer/mark-math.ts
   - resource: src/shared/artifacts/artifact-viewer-protocol.ts
@@ -61,7 +76,7 @@ sources:
 ---
 # Artifact tools
 
-Every agent gets these ten tools, so a page or a design canvas any of them draws lands in the
+Every agent gets these eleven tools, so a page or a design canvas any of them draws lands in the
 task's Artifacts view without a publish. They write to the project and put nothing on the web. A
 claude.ai artifact publish counts toward an account's daily cap of 200, and a design canvas
 republishes every round, which is why the Design column saves here instead.
@@ -208,7 +223,14 @@ together. It is read when the script measures the height, so a live board that c
 without changing size keeps the first one. A card's picture and Copy always draw on white.
 
 A board is a still the pointer pans across until Play or a double click makes it live; Esc, a click
-outside it, or its Live button puts it back. The canvas has an edge: a pan stops where the boards
+outside it, or a second press on its lit Play puts it back. With Draw or Select on, the first
+Esc turns the tool off and the board stays live. While one is on, a shield over
+the live board keeps drags for marks. The viewer hands a click to the board's own script
+(`board-height-reporter.ts`), which presses the button, link or field there and answers what it found.
+It answers before it presses, so a slow handler never turns a taken click into a pick. For a field the
+viewer focuses the board first, so text from an IME or the emoji panel reaches it. With nothing to
+press, or no answer in 1.25 seconds, Select picks and Draw does nothing. A script's press opens no
+native dropdown list and starts no sound, since Chromium does not count it as the user's. The canvas has an edge: a pan stops where the boards
 and their padding end (`clampPan` in `view-math.ts`), so no empty space opens past them. Along an
 axis where the boards fit, the view does not move at all: centered across, at the top, and centered
 when only the padding is cut off, so no pan shows padding alone. Every board starts at the canvas's
@@ -216,19 +238,101 @@ one left edge, whatever its width. Fit width zooms the widest board to the view,
 view zooms until every board shows, under the usual 10% floor when that takes it, and that zoom is
 then the lowest the canvas goes. A view the renderer restores is taken again as the boards grow, so
 it lands where the user left it once the boards are tall enough, unless the user moves the view
-first.
+first. Fit on a board's tab zooms to that board alone (`fitBoard` in `view-math.ts`), up to 400%. A board
+taller than it is wide that would come out under 50% fits the view's width from its top instead, up to
+100%. The fit is saved with the view by the board's file. It can place a board past the edge, so the pan limit
+reaches out to where the last fitted board was put. A pan or a zoom ends the fit, and the view keeps
+naming the board (`restBoard`), so a reopened canvas is not pulled back to the edge. Pressing the lit
+Fit again goes back to the place and the `restBoard` from before it.
 
 A canvas opens in a fit once, for its first version. After that only the user moves it. Every later
 show (a new version, a revision, the end of v1's build beside the Original) keeps x, y and zoom, and
 the renderer sends a view only with the first show and after a reload of the page. The viewer keeps
 the place the same way it keeps a restored one, so it waits for the new boards to grow into it. It
-holds on the board at the top of the view, by its file, so a board added, removed or resized above
-it does not move what the user was reading, and it keeps x and y when that board is gone. A fit that
+holds on the board that fills most of the view, by its file, so a board added, removed or resized above
+it does not move what the user was reading. When that board was settled and went to the end, or is gone,
+the next board takes its spot (`boardToHold`), and x and y are kept when none of the boards is left. A
+board's own Fit ends when its board moved that way. A fit that
 is on fits the new version again from the kept place, holding its top: Fit width keeps its spot,
 and Fit view still shows every board. Before a send's picture, `showMarks` moves the view so every
 mark shows whole, and `returnFromMarks` puts it back once the picture is taken, unless the user
 moved it in between. A version that shows while the picture is taken keeps the place from before
 the marks moved it. A resize under a fit still refits.
+
+A version change keeps the boards it did not change (#1527). Beside `canvas.json` the viewer reads
+the version's digest, a SHA-256 of every file in it (`/d/<token>/<version>`,
+[Artifact viewer security](../artifact-viewer-security.md)), and `boardsToKeep`
+(`src/artifact-viewer/board-reuse.ts`) keeps a mounted frame when the board's `canvas.json` entry is
+the same, its page hashes the same, and every file that is not a board page or `canvas.json` hashes
+the same in both versions. A changed stylesheet or image therefore reloads every board, since any
+board may link it. A board that was made live since it loaded reloads too, so a page the user
+played with still resets, and so does one whose page had not finished loading or never came. Beside
+the Original the boards are kept and only the Original's own frame loads again. Nothing is kept in a
+card's still, when the app's language changed the labels, or when a digest cannot be read. A show
+waits for the two digests only when a board on screen could be kept, and for 500 ms at most, so a
+first open waits for none. On a remote project the host hashes the version's files in one command
+(`ArtifactFs.hashTree`), and only the hashes cross the link. A kept board stays where the version
+before drew it, with that version's marks and header, until the new boards have drawn, so the screen
+shows one version whole and then the next. It then takes its new place, and `Element.moveBefore`
+puts the boards in `canvas.json` order without reloading a frame.
+
+### What a large canvas costs
+
+Measured with `scripts/probe-artifact-canvas.js` on a canvas of 17 versions, seven boards and about
+26,600 elements, in a 1400 by 900 view on a 144 Hz display, Electron 45. The window is off every
+display with native occlusion switched off, because a hidden or parked pane throttles frames and
+its timings mean nothing. Before is the viewer and reporter of the commit before these changes, shown
+by the same probe with `--keep=0` in the same session. Its picture figure is Chromium's encoder on
+main. The counts and timings in the text below the table that the probe does not print were read once
+while the work was done.
+
+| Measure | Before | After |
+|---------|--------|-------|
+| Open the newest version until it is drawn, mean of six | 1.04 s | 0.97 s |
+| Boards process CPU for an open, to 2.5 s after it is drawn, mean of three | 1.98 s | 1.45 s |
+| Step between two versions that differ in one board, mean of six | 0.79 s, 7 board loads | 0.17 s, 1 board load |
+| Board frames alive during that step | 14 | 8 |
+| Boards process CPU to draw that step | 0.9 to 1.4 s | 0.04 to 0.16 s |
+| Boards process memory, peak over eight steps | 669 MB | 213 MB |
+| Main held by one picture of a 2954 by 2089 board | 202 to 207 ms | 27 to 38 ms |
+
+Three changes made the difference, each chosen by what the numbers gave:
+
+- **Boards are kept across a version change**, as above. Across this canvas's 16 version steps, 42 of
+  the 90 board loads were of a page and linked files that had not changed.
+- **The height reporter measures once for the animations that start together.** A board with 29
+  looping animations measured itself 35 times as it loaded, 30 of them from `animationstart`, 656 ms
+  in one burst. It now measures once per burst, and not a second time at `load` when no animation
+  arrived. An open costs the boards about half a second less CPU, most of it after they are drawn,
+  so the time until they are drawn barely moves. Every board's height, place and fill color came out
+  the same on all 17 versions.
+- **A picture's PNG is encoded off main's thread** (`imagePng`,
+  `src/main/artifacts/local/image-png.ts`). `nativeImage` does not load in a worker thread, where
+  `require('electron')` is a path string, but `toBitmap()` takes 2.6 ms, so main hands the pixels to
+  the picture thread and awaits the PNG. The pixels come back the same as Chromium's own encoder
+  gives. The picture itself arrives about 50 ms later than it did, since each PNG starts a thread.
+  The thread loads the HEIC decoder only when it decodes one, which is 30 ms a thread it no longer
+  pays to encode.
+
+Measured and left alone, with the reason:
+
+- **Zoom is bound by the GPU.** 60 Ctrl+wheel steps from Fit width ran at 67 to 95 frames a second
+  of 144 across runs, with the GPU process busy redrawing every visible tile at each scale. A `will-change:
+  transform` hint on the layer changed nothing. Scaling the tiles already drawn would blur the
+  canvas while it zooms. Pan runs at the display's rate, and one `applyView` takes 0.05 ms for a
+  pan and 0.5 ms for a zoom.
+- **A spinner in a close-up restyles its board every frame.** An SVG that spins inside any box
+  with `zoom` other than 1, which is what `.kng-closeup-cut` is, falls off the compositor: 144 style
+  recalculations a second and about 30% of a core on a small board, and on the largest board 13 a
+  second with more than a core busy. The same SVG in a `transform: scale(2)` box, a `div` spinner in the same
+  `zoom` box, and the app's spinner anywhere else cost nothing. No style on the SVG changes this
+  (`will-change`, `contain`, the `rotate` property). Only a wrapper that spins a still SVG does, and
+  that is the app's own markup, which a drawing copies. A board out of view costs nothing either
+  way, since Chromium throttles it.
+- **The kit stylesheet's size costs little.** A version with a 647 KB kit sheet and one with a
+  202 KB sheet differ by 43 to 48 ms of style work per board and about 10 MB.
+- **Off-screen boards are not unloaded.** They take no frames while out of view, and a board that
+  is unloaded has to load again when it scrolls in.
 
 The Artifacts view hosts the viewer in a `<webview>` on its own in-memory partition,
 `ARTIFACT_VIEWER_PARTITION`. Main tells that guest from a Browser pane by its session, so two
@@ -322,18 +426,26 @@ failed note is reported and never fails the save.
 ## kangentic_artifact_original
 
 Save the app as it is now as a new artifact's Original, the page a design starts from. With
-`artifactId`, add the page in the Browser pane to an artifact the agent is already drawing.
+`artifactId`, add the page in the agent's browser to an artifact the agent is already drawing.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | No | Absolute path where the agent runs, of a screenshot of the app (`.png`, `.jpg`, `.jpeg`, `.webp` or `.gif`). Omit to save the page in the agent's Browser pane |
+| `path` | string | No | Absolute path where the agent runs, of a screenshot of the app (`.png`, `.jpg`, `.jpeg`, `.webp` or `.gif`). Omit to save the page in the agent's browser |
 | `name` | string | No | A short title for the card, as for `kangentic_artifact_save`. Omit to use the page's title, or the screenshot's file name, when that fits in 40 characters. A longer one is refused and asks for `name`. With `artifactId` it is the board's title |
-| `artifactId` | string | No | An artifact of this task. The pane's page is written into the task's drawing folder as one more board file, and no artifact is made. Takes no `path` |
+| `artifactId` | string | No | An artifact of this task. The page in the agent's browser is written into the task's drawing folder as one more board file, and no artifact is made. Takes no `path` |
 | `taskId` | string | No | Task id or `#number`. Defaults to the caller's own task |
 
-With no `path` it reads the page open in the caller's own Browser pane
+With no `path` it reads the page open in the caller's own browser
 (`src/main/artifacts/local/pane-original.ts`), through `withGuest` at the observe tier, so the page is
-not loaded again and the user keeps the pane. The saved page is a still: scripts are
+not loaded again and the user keeps the pane. For a task's agent that browser is the task's Browser
+pane. For a task's Design agent it is a hidden page of its own
+([A Design agent's hidden page](browser-panes.md#a-design-agents-hidden-page)), which is closed when
+every turn ends, so a read that finds none opens it first (`readOwnPage`): on the screen of
+the task's served build its last turn left, else on the served build, else on a page its last turn
+left on another site, else on the project's default URL. While the served build is still starting it
+opens nothing and says to call the tool again. A capture that opened the page says so in its answer,
+since it reads the page as soon as it loads: the agent checks that it did not catch a loading state. A task's agent with no pane open is never opened
+one: it is told to call `kangentic_browser_open_pane`. The saved page is a still: scripts are
 dropped, styles are inlined, images become data URLs, and a visible embedded frame becomes a box its
 size that says its content was not copied. It is the same script a link's Original runs
 ([What opening a link saves](../artifacts.md#what-opening-a-link-saves)). Its board is as wide as
@@ -359,7 +471,7 @@ can still both write. A `path` is refused: a screenshot is a file the agent can 
 
 ## kangentic_artifact_kit
 
-Capture the page in the caller's Browser pane into the project's design kit (#1488): the app's own
+Capture the page in the caller's browser into the project's design kit (#1488): the app's own
 stylesheet and markup, as files an agent searches, so a real drawing is built from the app's styles
 and never from styles typed by hand. A task's own agent, where the task has a Design agent, reads a
 lead that sends the drawing to it instead (`TASK_AGENT_KIT_LEAD`), and a session with no task of its
@@ -370,9 +482,11 @@ tool loaded from the start.
 |-----------|------|----------|-------------|
 | `fragments` | object | No | Parts of the page to keep as files, by name to CSS selector (`{"task-card": "[data-testid=task-card]"}`). Each takes the first element its selector matches. Names are lowercase letters, digits and dashes. At most 20 |
 | `taskId` | string | No | Task id or `#number`. Defaults to the caller's own task |
+| `project` | string | No | Project selector (name or UUID). Defaults to the URL-path project |
 
-It reads the pane the way `kangentic_artifact_original` does, at the observe tier
-(`kitFromPane`, `src/main/artifacts/local/pane-original.ts`), and runs the same page script with a
+It reads the page the way `kangentic_artifact_original` does, at the observe tier
+(`kitFromPane`, `src/main/artifacts/local/pane-original.ts`), opening a Design agent's hidden page
+first when it has none and saying so in its answer, and runs the same page script with a
 kit's additions (`serializeKitScript`): each selector is matched in the copy before anything is
 taken out of it, two picks of one element each get it, and a `data-*` or `aria-*` attribute that no
 stylesheet names is dropped, while one a sheet names stays (Tailwind and Radix style on `data-state`
@@ -419,7 +533,8 @@ device name (`con`, `nul`) is refused as a fragment name and gets `-page` after 
 For an SSH project the kits are on the host, and the host script accepts `.kangentic/design-kit` as a
 root.
 
-With no page open in the pane, the call copies a saved kit as it is instead of refusing
+With no page to capture (a task's agent with no pane open, or a Design agent whose page has no
+address to open), the call copies a saved kit as it is instead of refusing
 (`chooseKitToCopy`): the kit of the build Kangentic serves for the task now, else the newest kit of a
 commit that is the task's HEAD or an ancestor of it (`git merge-base` in the task's worktree), else
 the newest kit of any build and then of any origin, with a line that it is not from this task's
@@ -498,7 +613,32 @@ design.
 | `width` | number | No | With `file`: the width it is drawn at, 240 to 3840. Defaults to the width `canvas.json` gives the file, else 1280 |
 | `selector` | string | No | Cuts the picture to the first element this CSS selector finds on the board |
 | `crop` | object | No | `x`, `y`, `width` and `height` in the board's own pixels. Not with `selector` |
+| `steps` | array | No | A motion check: steps run in order on the board, each one of `{ "click": selector }`, `{ "wheel": { "deltaY", "deltaX"?, "selector"?, "shiftKey"? } }`, `{ "wait": ms }` and `{ "picture": label }`. `selector` or `crop` cuts every picture |
 | `taskId` | string | No | With `artifactId`. Defaults to the caller's own task |
+
+**A motion check (#1508).** A still cannot show a transition, so the design guide has the Design
+agent draw a motion decision as a live prototype, and `steps` is how it checks one without a
+Browser pane or a server of its own. The steps run in the same hidden still page a picture uses,
+one page per call, in the same one-at-a-time queue, and the page is destroyed after
+(`runSteps`, `artifact-still.ts`). The board's loops keep playing: `HOLD_LOOPS_SCRIPT` is skipped.
+A click is a pointer, mouse and click event at the element's center, and a wheel is a wheel event
+that scrolls the nearest box that scrolls unless a listener took it, both dispatched by a script in
+the board's own frame (`motion-steps.ts`). Each `picture` step waits for one drawn frame, finds the
+selector again and writes one PNG through the captures folder. The answer lists every label with
+its file, and shows one strip of all the pictures side by side, built from frames scaled to fit
+2000px (`motionStrip`), so six moments cost the agent one image. A step of the wrong shape is
+refused by its number before anything is drawn. A selector that is not CSS or finds nothing, or a
+board gone after an earlier click, stops the run at that step and names it.
+
+The limits keep one call to a few seconds of the queue a card's picture waits in: 24 steps, a wait
+of up to 3000 ms, 8000 ms of waits in all, and 6 pictures. A picture's label is up to 60
+characters, and a wheel turn up to 5000 px either way. Time is real time at the still page's own
+frame rate. CDP's virtual time (`Emulation.setVirtualTimePolicy`) was the alternative: it would make the
+same frame repeat exactly, but CDP marks it experimental, it needs a debugger attached to every
+hidden page, and a prototype the owner plays runs in real time anyway, so a picture of it at real
+time is what the owner sees. Input dispatched by a script was chosen over CDP's
+`Input.dispatchMouseEvent` for the same reason: no debugger. A prototype that checks
+`event.isTrusted` will not answer it.
 
 **A picture of what is not saved.** With `path`, main reads the files where the agent runs, as a
 save does (the host for an SSH project), and runs a save's checks on them. It serves them from
@@ -521,7 +661,11 @@ names them and says to put the frame's markup in the board itself. `data.failedF
 **The answer shows the picture.** An agent that draws gets the PNG's path and the picture itself
 (`shownPicture`, `src/main/artifacts/local/shown-picture.ts`), scaled down when it is large, so the
 agent does not spend a second call reading the file. A task's own agent whose Design agent draws gets
-the path alone, since it only passes the picture on.
+the path alone, since it only passes the picture on. Both PNGs, the file's and the scaled one's, are
+encoded on the picture thread (`imagePng`), so a picture holds main for the resize and the pixel
+copies only. Encodes wait in a line of their own, never behind an HEIC decode. If the thread fails or
+takes over 5 s, Chromium encodes the picture on main and the failure is reported
+(`artifact_picture_png`), so no picture is lost to the thread.
 
 **Taken as soon as the board is drawn.** The hidden page loads only the board it pictures. Main asks
 that board's own frame when its fonts, images and entrance animations are done (`boardDrawn`,
@@ -534,9 +678,17 @@ all their card pictures went from 38.7 s to about 11 s, and a plain board from a
 
 **One at a time.** Every picture, a card's and the Timeline's included, is drawn in one queue
 (`inCaptureOrder`), each in a hidden page of its own. Ten drawn at once made Chromium fail one
-with a bare compositor error. A capture Chromium fails is asked for a second time, and a second
-failure is answered with "The picture could not be drawn this time. Call
-kangentic_artifact_picture again for this board." and reported (`picture_capture`).
+with a bare compositor error. A picture that never ends holds the queue for 60 s from when it
+started (`CAPTURE_QUEUE_RELEASE_MS`), so a long line still draws one at a time. A capture Chromium
+fails is tried up to four more times, after 100, 200, 400 and 800 ms. The first retry always
+happens, and after it no new try starts later than 2 s after the first ask
+(`CAPTURE_RETRY_WAITS_MS`, `CAPTURE_RETRY_BOUND_MS`). It used to be asked for once more at once, and
+both asks could land in one short stall (Sentry DESKTOP-8E). The next picture waits behind the
+tries. A motion check's frame taken on a later try is late, so the answer says by how many ms
+(`lateMs` in `data.frames`) and that the frames after it are late too. When every try fails the
+answer is "The picture could not be drawn this time. Call kangentic_artifact_picture again for this
+board.", and the report (`picture_capture`) names Chromium's reason as a fixed word
+(`capture_cause`).
 
 The board is a sandboxed frame no page can read, so main asks the frame itself for the element's
 box and places it where the frame is drawn. The file goes to the caller's captures folder inside its
@@ -618,21 +770,67 @@ Timeline shows "Sent by the task's agent" under it and `promptFrom` in `artifact
 | `version` | number | No | The version the owner spoke about. Defaults to the newest |
 | `notes` | string | Yes | The owner's words as they wrote them, up to 4,000 characters |
 | `taskId` | string | No | Defaults to the caller's own task |
-| `forEvaluation` | boolean | No | For evaluation runs only: lets a session outside the task relay. Each use is logged |
+| `forEvaluation` | boolean | No | For evaluation runs only: lets a session outside the task, or another task's agent, relay. Each use is logged |
 
 Who may relay is decided in the design send's order: a Design agent is refused, a project with no
-Design agent is refused, a session outside the task is refused without `taskId` and then without
-`forEvaluation`, and an agent naming another task is refused. The relay itself refuses a task in To
+Design agent is refused, a session outside the task is refused without `taskId`, and then it and an
+agent naming another task are refused without `forEvaluation`. The relay itself refuses a task in To
 Do or Done. When the Design agent is running the answer says the notes arrived. When it has to start,
 the answer says so at once and the notes are delivered once it is at its input box, with a failure
 then reported (`artifact_notes_relay`). The tool's description names the Design agent only to a
 task's own agent and a session outside the task. A Design agent, and any agent where none is set,
 read one line saying the tool is not theirs, so the tools they draw with read as before.
 
+## kangentic_design_guide
+
+Keep what the owner said about how designs are presented as a rule in the design guide (#1510), so the
+next design follows it without being told again. An agent calls it without asking first. A rule is about
+presenting any design ("Put the recommended option first after Current"), never about one screen or the
+project ("The sidebar is 240px wide").
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `action` | `read` \| `add` \| `replace` \| `drop` | Yes | `read` prints the guide in effect, to any caller. A Command Terminal is never sent the guide, so it reads it here before it changes a rule |
+| `rule` | string | For `add` and `replace` | The whole rule, as one paragraph of at most 1,200 characters |
+| `target` | string | For `replace` and `drop` | The opening words of the rule to change. They have to match exactly one rule |
+| `summary` | string | For every change | What the change says, in at most 60 characters. The owner reads it in a notification |
+| `noteId` | string | From a task | The id of the owner's note the change comes from |
+
+Only the owner's words make a rule, and main checks it (`design-guide-commands.ts`):
+
+| Caller | What it needs |
+|--------|---------------|
+| A Design agent, or a task's agent where none is set | `noteId` of a note the owner sent on an artifact of that task |
+| A Command Terminal | A message the owner typed in the newest turn of its conversation |
+| A task's agent beside a Design agent | Refused: the owner sends the note in the Artifacts view |
+| A client with no session, a workflow agent | Refused |
+
+A note's id is the first 8 hex digits of a SHA-256 over the artifact's id and the note's text
+(`design-note-id.ts`), so nothing new is stored. The message that brings the owner's notes to an agent
+names each one's id, on a line of its own after the owner's words. Main looks the id up in the notes the
+task's artifacts keep, in `artifact.json` on the machine the project is on. A note the task's agent
+relayed (`promptFrom`) has no id in the message and is refused. So is one from a record whose sender list
+does not fit its notes, which is marked `promptFromUnknown` when it is read, since a rewrite of the record
+would otherwise drop the list and read as the owner.
+
+For a Command Terminal, `design-guide-source.ts` reads the newest turn in the retrieval worker
+(`transcript.latestTurnMessages`) and leaves out every text Kangentic typed there. The check proves the
+owner spoke in this turn, not that they asked for this rule. The notification and Undo cover the rest. A
+conversation that cannot be read is refused.
+
+The owner's changes hold at most 12,000 characters together, and the default's own length does not count.
+Past that a call that would add text is refused until rules are merged or dropped. A hand edit in Settings
+is not capped. A rule with a blank line in it, one that holds a `<design_guide>` tag, and a change the
+guide already says are refused too. Every refusal says how to correct the call.
+
+A change is saved at once. The main window shows "Design guide updated" over the summary, and a click on
+it opens Settings > Artifacts, where the change is listed with Undo.
+
 ## The design guide
 
-How an agent lays out a canvas is the design guide: Settings > Artifacts > Design guide, or the
-built-in `DEFAULT_DESIGN_GUIDE` (`src/shared/artifacts/design-guide.ts`). It reaches an agent
+How an agent lays out a canvas is the design guide: the built-in `DEFAULT_DESIGN_GUIDE_RULES`
+(`src/shared/artifacts/design-guide.ts`), one paragraph per rule, with the owner's changes on top. It
+reaches an agent
 inside a `<design_guide>` block that opens by saying it replaces any earlier guide
 (`designGuideBlock`, `src/main/artifacts/design-guide-block.ts`), three ways:
 
@@ -646,16 +844,30 @@ inside a `<design_guide>` block that opens by saying it replaces any earlier gui
 
 All three are counted in one record, the
 [`design_guide_deliveries` table](../../database/session-tables.md#design_guide_deliveries-table),
-so a conversation gets the guide once however it arrived.
+so a conversation gets the guide once however it arrived. An agent that has the guide keeps the one it has:
+a new rule, an edit in Settings and a new default reach new conversations, and an old one after a
+compaction or a `/clear`. Sending the whole guide again after each learned rule would cost an agent's
+context more than the rule is worth, and the agent that added the rule already knows it.
+
+The owner's changes are stored, never a copy of the guide (`artifacts.designGuideChanges`,
+`src/shared/artifacts/design-guide-changes.ts`, #1510). Each one names a default rule by its key, or is a
+rule the owner added, with the rule it follows. So every new default applies by itself with the changes
+back on top. Where both changed a rule the owner's wording wins, and a change the default has caught up
+with drops off the list. An edit of the guide as one text is read back into changes, one per paragraph
+that differs. Every write goes through `design-guide-store.ts`, so a rule an agent adds while the Settings
+dialog is open survives its Save. 0.73.0 and 0.73.1 stored a full copy, which kept later defaults from its
+owner. `legacy-design-guide.ts` turns one into changes once, read against the release it was edited from
+(`shipped-design-guides.ts`), and those changes carry no time.
 
 The default guide covers boards with no screen (an architecture diagram, a flow or a data model is
-drawn as labeled boxes and arrows, with no kit), apps with no web page (Current is a screenshot added
+drawn as labeled boxes and arrows, with no kit; options that differ in code are code samples, and
+behavior that depends on several conditions is one table), a board of every state for a screen with more
+than three that matter, apps with no web page (Current is a screenshot added
 with `kangentic_artifact_original` and `path`, the options wireframes beside it), a close-up row at
 2x for a change too small to see at fit size (the canvas sheet's `kng-closeups` classes), and settled
 decisions: once the owner picks, the next version keeps Current beside the pick, marks it
 `"picked": true` in `canvas.json`, and moves the board to the end of the canvas with its letter and
-codes unchanged. An owner who edited the guide keeps their own text, so none of these reach them until
-they reset it.
+codes unchanged.
 
 Every text Kangentic gives a task's
 session passes one point (`recordKangenticTypedInProject`), and a block found there is recorded
@@ -681,9 +893,18 @@ and stand-in icons cost about what a real one did and was worth less.
 It asks for a canvas built in passes. The first save is a sketch made after one look at the
 screen: every board's headings, wells and options as plain boxes. The long reading comes after it,
 then a save after each pass that changes what the owner sees. Each pass builds on the files the last one saved. Saves in one turn replace that turn's
-version, so the owner watches one version improve. It asks for one check of the render with
-`kangentic_artifact_picture`, on the last pass, with one picture per board. The first local canvas
-run (#1447) saved first after 19 minutes and took 26 pictures, which is what the paragraph answers.
+version, so the owner watches one version improve. The first local canvas run (#1447) saved first
+after 19 minutes and took 26 pictures, which is what the paragraph answers.
+
+Its review paragraph (#1508) asks for a check with `kangentic_artifact_picture` at the end of every
+version, v1 and each revision, where it used to ask for one on the last pass: each option's changed
+area at full size beside Current and its other states, one line naming the difference from Current,
+and on a revision, the asked-for change on every board it touches. A version that went to the owner
+with a change too small to see is what moved it from once to every version, and why the close-up
+row became required for such a change. Two motion paragraphs follow: a decision about motion or a
+change between states is drawn as a live prototype, and a prototype's options are a toggle group
+whose every button looks like one, picked or not, with `aria-pressed`. The agent checks one with
+`steps`, never in a Browser pane.
 
 The same brief, measured again on 2026-12-14 with the paragraph in place and the task's Design agent
 drawing (Opus 5.5, one run at each effort, times counted from the card entering the Design column):

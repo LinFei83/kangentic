@@ -4,9 +4,10 @@
  * Today every `currentProject` change in App.tsx fires a coordinated
  * 5-IPC fan-out (board, backlog, config, sessions x 2) and hard-resets
  * per-project UI state. This cache makes a round-trip (A -> B -> A
- * within the same process lifetime) a pointer swap: zero IPC traffic
- * and the dialog the user had open in A is still open when they
- * return.
+ * within the same process lifetime) a pointer swap. The board paints
+ * from memory, and the dialog the user had open in A is still open when
+ * they return. The profiles, automations and shortcuts are read again in
+ * the background.
  *
  * Lifecycle:
  *  - Switch away from project X: `snapshotProject(X)` captures the
@@ -24,12 +25,14 @@
  *  - PROJECT_DELETE on main calls `dropProject(id)` here via the
  *    delete handler echo so we don't leak entries.
  *
- * HMR preservation mirrors the `transientSessions` pattern in
- * session-store.ts: the cache map is stashed in `import.meta.hot.data`
- * during `dispose` and restored on module re-evaluation. Without this,
- * every renderer HMR cycle would blow the cache and force a refetch on
- * the next switch, breaking dogfooding when the user is iterating on
- * App.tsx itself.
+ * Across a hot update the three collections are ONE object in
+ * `import.meta.hot.data` (`sharedModuleState`), never a dispose stash. This
+ * module does not accept its own updates, so Vite calls no disposer for it,
+ * and two copies of it then run at once: the agent-push listener is an effect
+ * React does not re-run on a Fast Refresh, so it keeps the first copy, while
+ * the project switch reads the newest. With a collection each, a push marked
+ * a project dirty in one copy and the switch asked the other, and a board
+ * came back with the cards it had before the push.
  *
  * Not cached deliberately:
  *  - Cross-project `sessions` list, `sessionActivity`, and
@@ -42,7 +45,8 @@
  *    the existing reconcileCache merge in `syncSessions` handles them.
  */
 
-import type { Task, Swimlane, BacklogTask, AppConfig, ShortcutConfig, ColumnAutomation } from '../../shared/types';
+import type { Task, Swimlane, BacklogTask, BoardArchivedPreview, BoardProfile, AppConfig, ShortcutConfig, ColumnAutomation } from '../../shared/types';
+import { sharedModuleState } from './hmr-store-pin';
 
 interface ProjectSnapshot {
   board: {
@@ -51,6 +55,8 @@ interface ProjectSnapshot {
     archivedTasks: Task[];
     /** Total archived count (source of truth for badges); see archived-tasks-slice. */
     archivedTotalCount: number;
+    /** Label counts of the Done cards `archivedTasks` leaves out; the two are one fact. */
+    olderLabelCounts: BoardArchivedPreview['olderLabelCounts'];
     /** Whether archivedTasks holds the full archive vs the newest-N preview. */
     archivedFullyLoaded: boolean;
     /**
@@ -68,6 +74,15 @@ interface ProjectSnapshot {
      * project B's automation counts until the background load lands.
      */
     automations: ColumnAutomation[];
+    /**
+     * Per-project Board Profiles, from the project's kangentic.json. The Column
+     * Manager writes the whole list back on Save, so a warm restore without
+     * these lets a save replace this board's profiles with the previous board's.
+     * The warm path re-reads them too. They load in the background, so a quick
+     * switch away can snapshot the list before it arrived, and an agent can
+     * change a background project's.
+     */
+    boardProfiles: BoardProfile[];
   };
   backlog: BacklogTask[];
   config: AppConfig;
@@ -88,25 +103,13 @@ interface ProjectSnapshot {
 }
 
 // @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
-const preservedCache: Map<string, ProjectSnapshot> | undefined = import.meta.hot?.data?.projectCache;
-// @ts-expect-error -- Vite handles import.meta.hot
-const preservedSeen: Set<string> | undefined = import.meta.hot?.data?.seenProjects;
-// @ts-expect-error -- Vite handles import.meta.hot
-const preservedDirty: Set<string> | undefined = import.meta.hot?.data?.dirtyProjects;
+const hotData: Record<string, unknown> | undefined = import.meta.hot?.data;
 
-const cache: Map<string, ProjectSnapshot> = preservedCache ?? new Map();
-const seenProjects: Set<string> = preservedSeen ?? new Set();
-const dirtyProjects: Set<string> = preservedDirty ?? new Set();
-
-// @ts-expect-error -- Vite handles import.meta.hot
-if (import.meta.hot) {
-  // @ts-expect-error -- Vite handles import.meta.hot
-  import.meta.hot.dispose((data: Record<string, unknown>) => {
-    data.projectCache = cache;
-    data.seenProjects = seenProjects;
-    data.dirtyProjects = dirtyProjects;
-  });
-}
+const { cache, seenProjects, dirtyProjects } = sharedModuleState(hotData, 'projectCache', () => ({
+  cache: new Map<string, ProjectSnapshot>(),
+  seenProjects: new Set<string>(),
+  dirtyProjects: new Set<string>(),
+}));
 
 /**
  * Predicate the project-switch effect uses to decide whether to take

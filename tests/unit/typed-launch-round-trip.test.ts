@@ -27,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildSpawnClearPrelude, adaptCommandForShell, quoteArg } from '../../src/main/shared/paths';
 import { buildTypedLaunch, TYPED_LINE_BYTE_BUDGET } from '../../src/main/pty/spawn/typed-launch';
+import { FISH_START_ARGS } from '../../src/main/pty/spawn/fish-start-args';
 import { classifyLaunchOutput, otherFromOf, type LaunchOutputClass, type OtherFrom } from '../../src/main/pty/launch-output-class';
 import { finalLinesOf } from '../../src/main/agent/shared/user-setup-failure';
 
@@ -43,7 +44,10 @@ const RESUME_ID = '535cf65a-0000-4000-8000-000000000000';
 
 interface ProbeShell {
   program: string;
-  /** What `resolveShellArgs` starts it with. Copied rather than imported: that module reaches electron, whose binary the macOS job does not install. */
+  /**
+   * What `resolveShellArgs` starts it with. Copied, because `pty-spawn.ts` reaches electron, whose
+   * binary the macOS job does not install. fish's come from `fish-start-args.ts`, which does not.
+   */
   args: readonly string[];
   /** Write the startup file that holds the shell in its startup for `delayMs`. */
   writeStartup(root: string, delayMs: number): void;
@@ -70,7 +74,7 @@ const PROBE_SHELLS: readonly ProbeShell[] = [
   },
   {
     program: 'fish',
-    args: [],
+    args: FISH_START_ARGS,
     writeStartup: (root, delayMs) => {
       fs.mkdirSync(path.join(root, '.config', 'fish'), { recursive: true });
       fs.writeFileSync(path.join(root, '.config', 'fish', 'config.fish'), `sleep ${delayMs / 1000}\n`);

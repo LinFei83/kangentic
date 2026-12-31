@@ -5,7 +5,7 @@ import { codexNamesMissingConversation, codexNamesStartupScreen, codexStartupScr
 import type { UserSetupMatch } from '../../../../shared/error-reporting/user-configuration-error';
 import { CodexDetector } from './detector';
 import { CodexCommandBuilder } from './command-builder';
-import { removeHooks as removeCodexHooks } from './hook-manager';
+import { readCodexHookLoadEvidence, removeHooks as removeCodexHooks } from './hook-manager';
 import { CodexSessionHistoryParser } from './session-history-parser';
 import { codexLoginEvidence } from './accounts';
 import { createCodexCommandInjectionVerifier } from './command-injection-verifier';
@@ -25,7 +25,7 @@ import { codexPermissions } from './permissions';
 import { CodexModelCatalogCache, CATALOG_DISCOVERY_WAIT_MS, CATALOG_TTL_MS, FAILED_READ_RETRY_MS, catalogAcceptsEffort } from './model-catalog';
 import { codexEffortExecArgs } from './command-builder';
 import { codexModelCommand, takesModelCommandArguments } from './model-command';
-import { CodexProgramStatusParser } from './program-status-parser';
+import { CodexProgramStatusParser, codexRecordsEveryTurn } from './program-status-parser';
 import { CODEX_SUBAGENT_SPAWN_TOOL, parseCodexSubagentUsage, statCodexSubagentTranscripts } from './subagent-usage';
 import { codexTranscriptToolCounts, codexTranscriptToolResultTokens, codexTranscriptUsage } from './transcript-usage';
 import { runCliPrintSummarize, buildSummarizePrompt } from '../../shared/auto-name';
@@ -466,7 +466,11 @@ export class CodexAdapter implements AgentAdapter {
         }
       },
       fromOutput(data) {
-        const headerMatch = data.match(/session id:\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        // The banner's line, in the banner's own case. "Session ID: <uuid>" with capitals is what
+        // Codex prints as it leaves with no saved rollout to resume (`resumable_thread` in
+        // codex-rs/tui/src/app.rs at rust-v0.180.0). Taken as the id, the next Resume ran
+        // `codex resume` on it and died with "No saved session found".
+        const headerMatch = data.match(/session id:\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/);
         if (headerMatch) return headerMatch[1];
         // The exit summary. Since the id became a UUID the command sits on the
         // line under its lead-in ("To continue this session, run:", then
@@ -493,6 +497,13 @@ export class CodexAdapter implements AgentAdapter {
       // A signed-out Codex opens on its sign-in screen: a frame, and no
       // conversation to give an id for (Sentry DESKTOP-36's recurrence).
       loginEvidence: codexLoginEvidence,
+      // What its hooks left to read, for one whose hooks are trusted and wrote no line (DESKTOP-4C).
+      hookLoadEvidence: (options) => readCodexHookLoadEvidence({
+        cwd: options.cwd,
+        eventsOutputPath: options.eventsOutputPath,
+        cliTargetKind: options.cliTarget?.kind ?? null,
+        phase: options.phase ?? 'window',
+      }),
       // Codex writes its rollout, and so has an id, only once a prompt starts the first
       // turn: an untouched terminal wrote none on 0.171.0 (Windows). So an untouched Command
       // Terminal's `present` store is another Codex's rollout in the folder (DESKTOP-36), and
@@ -515,6 +526,7 @@ export class CodexAdapter implements AgentAdapter {
     streamOutput: {
       createParser: () => new CodexProgramStatusParser(),
       suppressesPtyFallback: false,
+      recordsEveryTurn: codexRecordsEveryTurn,
     },
   };
 

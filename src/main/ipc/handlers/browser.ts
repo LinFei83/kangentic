@@ -3,7 +3,11 @@ import path from 'node:path';
 import { app, ipcMain, session, webContents } from 'electron';
 import { IPC } from '../../../shared/ipc-channels';
 import { browserPartitionForOwner } from '../../../shared/browser/browser-partition';
-import { parseCommandTerminalBrowserOwner } from '../../../shared/browser/browser-owner';
+import {
+  isDesignAgentBrowserOwner,
+  parseCommandTerminalBrowserOwner,
+  parseDesignAgentBrowserOwner,
+} from '../../../shared/browser/browser-owner';
 import { isCommandTerminalSlotId } from '../../../shared/command-terminal/command-terminal-name';
 import { installCommandTerminalBrowserCleanup } from '../helpers/command-terminal-browser';
 import { isRestorableAfterHostLoss } from './command-terminal-restore';
@@ -25,9 +29,18 @@ import { browserPaneRegistry } from '../../browser/browser-pane-registry';
 import { noteAgentInputArmed } from '../../browser/agent-input-signal';
 import { onReported } from '../../analytics/ipc-handler-report';
 import { clearBrowserPaneReason } from '../../browser/browser-pane-reason';
+import { bindGuestOwner, forgetAgentControl } from '../../browser/passkey-guard';
 import { setBrowserPaneOpenerHost, offscreenSurfaceUrl } from '../../browser/browser-pane-opener';
+import { hasUnregisteredGuest } from '../../browser/unregistered-guest';
 import { installLaneHandoff } from '../../browser/browser-lane-handoff';
-import { destroyLane, laneTaskIds, setLaneChangeListener } from '../../browser/browser-lane-manager';
+import { servedBuildFor } from '../../design-serve/design-serve';
+import {
+  destroyLane,
+  offscreenSurfaces,
+  setLaneChangeListener,
+  setLaneClosedItselfListener,
+} from '../../browser/browser-lane-manager';
+import { forgetDesignBrowser } from '../../browser/design-browser';
 import { guestCrashReason, setGuestCrashChangeListener } from '../../browser/guest-crash-state';
 import { browserCrashKind, type BrowserCrashKind } from '../../../shared/browser/browser-crash';
 import { broadcast } from '../../pop-out/window-broadcast';
@@ -122,7 +135,12 @@ export function registerBrowserHandlers(context: IpcContext): void {
       }
     },
     commandTerminalLive: (projectId, slot) => isCommandTerminalSlotLive(context, projectId, slot),
-    taskAgentLive: (taskId) => context.sessionManager.hasLiveSessionForTask(taskId),
+    hasUnregisteredGuest: (projectId, ownerKey) => hasUnregisteredGuest(projectId, ownerKey),
+    designServedUrl: (taskId) => {
+      const build = servedBuildFor(taskId);
+      return build?.state === 'ready' ? build.url : null;
+    },
+    designServeIsStarting: (taskId) => servedBuildFor(taskId)?.state === 'starting',
     browserOverrides: (projectPath) => context.configManager.loadProjectOverrides(projectPath)?.browser ?? null,
     send: (channel, ...args) => {
       if (context.mainWindow.isDestroyed()) return false;
@@ -142,6 +160,16 @@ export function registerBrowserHandlers(context: IpcContext): void {
     forgetSavedUrl: (projectId, ownerKey) => {
       const { projectPath } = resolveProjectContext(context, projectId);
       if (projectPath) browserUrlStore.clear(projectPath, ownerKey);
+    },
+    savedUrl: (projectId, ownerKey) => {
+      const { projectPath } = resolveProjectContext(context, projectId);
+      return projectPath ? browserUrlStore.get(projectPath, ownerKey) : null;
+    },
+    saveUrl: (projectId, ownerKey, url) => {
+      const { projectPath } = resolveProjectContext(context, projectId);
+      // The store makes the folders it writes into, and a background close must not bring back a
+      // project folder the user moved or deleted.
+      if (projectPath && fs.existsSync(projectPath)) browserUrlStore.set(projectPath, ownerKey, url);
     },
   }));
 
@@ -197,7 +225,14 @@ export function registerBrowserHandlers(context: IpcContext): void {
   // pop-out only if its surface declares the channel, so the monitor surface
   // lists `BROWSER_OFFSCREEN_SURFACES` and seeds the set in its own bootstrap.
   setLaneChangeListener(() => {
-    broadcast(context.mainWindow, IPC.BROWSER_OFFSCREEN_SURFACES, laneTaskIds());
+    broadcast(context.mainWindow, IPC.BROWSER_OFFSCREEN_SURFACES, offscreenSurfaces());
+  });
+
+  // A Designer's page that closed itself is not opened again at that address,
+  // for decision 49's reason: loading it can rebuild a form the page sent.
+  setLaneClosedItselfListener((ownerKey) => {
+    const designedTaskId = parseDesignAgentBrowserOwner(ownerKey);
+    if (designedTaskId !== null) forgetDesignBrowser(designedTaskId);
   });
 
   // Which owners' pages have stopped, sent to every window on each change (task
@@ -508,6 +543,9 @@ export function registerBrowserHandlers(context: IpcContext): void {
       url: input.url ?? null,
       visibility: isPaneVisibility(input.visibility) ? input.visibility : undefined,
     });
+    // The registry entry's project is what a drive marks its control under, so the guest answers
+    // to the same one. Otherwise a page the agent controls would read as the person's.
+    if (resolvedProjectId) bindGuestOwner(guest, { projectId: resolvedProjectId, ownerKey: input.taskId });
 
     // Diagnostic (main-side, beside the lane's own line in
     // browser-lane-manager.ts): record the jar this pane bound. Derived from the pane's
@@ -541,9 +579,21 @@ export function registerBrowserHandlers(context: IpcContext): void {
   ipcMain.handle(IPC.BROWSER_PANE_USER_CLOSE, (_event, webContentsId: number) => {
     if (typeof webContentsId !== 'number' || !Number.isInteger(webContentsId) || webContentsId <= 0) return;
     // The agent's reason goes with the browser the user closed.
-    const ownerKey = browserPaneRegistry.ownerKeyForWebContents(webContentsId);
-    if (ownerKey) clearBrowserPaneReason(ownerKey);
+    const closedPane = browserPaneRegistry.getByWebContentsId(webContentsId);
+    const ownerKey = closedPane?.taskId ?? null;
+    if (ownerKey) {
+      clearBrowserPaneReason(ownerKey);
+      // Closing it is taking it back: the next pane this owner opens starts as the person's.
+      forgetAgentControl(closedPane?.projectId, ownerKey);
+    }
     browserPaneRegistry.unregisterByWebContentsId(webContentsId, 'user-closed');
+    // Two windows can hold flags for one Command Terminal's pane: the main window
+    // keeps its own while the panel is in a window of its own. A close in one left
+    // the other's, and the pane came back when that window closed.
+    const commandTerminal = ownerKey ? parseCommandTerminalBrowserOwner(ownerKey) : null;
+    if (commandTerminal) {
+      broadcast(context.mainWindow, IPC.BROWSER_PANE_CLOSE_REQUEST, commandTerminal.projectId, [ownerKey]);
+    }
   });
 
   // Where a registered pane is on the user's screen, for list_panes. Validated
@@ -604,7 +654,7 @@ export function registerBrowserHandlers(context: IpcContext): void {
   // initial read, because a surface can sit unchanged for a whole session and
   // a reloaded renderer would otherwise show no browser for a task that has
   // one.
-  ipcMain.handle(IPC.BROWSER_OFFSCREEN_SURFACES_GET, () => laneTaskIds());
+  ipcMain.handle(IPC.BROWSER_OFFSCREEN_SURFACES_GET, () => offscreenSurfaces());
 
   // The stopped-page map, asked for on mount and after an HMR update, since a
   // page can stay stopped across a reload of the window showing its badge.
@@ -658,7 +708,10 @@ export function registerBrowserHandlers(context: IpcContext): void {
       if (destroyLane(entry.sessionId)) closed = true;
     }
     // The user closed the surface the agent's reason described, so the reason goes too.
-    if (closed) clearBrowserPaneReason(taskId);
+    if (closed) {
+      clearBrowserPaneReason(taskId);
+      forgetAgentControl(resolvedProjectId, taskId);
+    }
     return closed;
   });
 
@@ -671,11 +724,13 @@ export function registerBrowserHandlers(context: IpcContext): void {
 /**
  * Which browser owners' pages have stopped, by owner key, with why (task #1226).
  * Read off the surfaces the registry holds, so a page is reported under the task
- * or Command Terminal it belongs to, whichever window or lane it runs in.
+ * or Command Terminal it belongs to, whichever window or lane it runs in. A
+ * Design agent's hidden page is left out: no window shows it, so no badge can.
  */
 export function crashedSurfaces(): Record<string, BrowserCrashKind> {
   const surfaces: Record<string, BrowserCrashKind> = {};
   for (const entry of browserPaneRegistry.list()) {
+    if (isDesignAgentBrowserOwner(entry.taskId)) continue;
     const reason = guestCrashReason(entry.webContentsId);
     if (reason !== null) surfaces[entry.taskId] = browserCrashKind(reason);
   }

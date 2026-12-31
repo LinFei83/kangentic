@@ -38,6 +38,7 @@ import { CLAUDE_ARTIFACT_PUBLISHING } from './artifact-publishing';
 import { removeHooks as removeClaudeHooks } from './hook-manager';
 import { mayApproveClaudePlanTool } from './plan-tool-approval';
 import { runWithSubscriptionFallback } from './subscription-fallback';
+import { noteClaudeCliVersion } from './safe-mode';
 import { runCliPrintSummarize, buildSummarizePrompt, SUMMARIZE_JSON_OUTPUT_BUDGET } from '../../shared/auto-name';
 import {
   runCliPrintAnswer,
@@ -60,7 +61,7 @@ import {
   identifyClaudeUserSetupFailure,
 } from './startup-failure';
 import type { UserSetupMatch } from '../../../../shared/error-reporting/user-configuration-error';
-import { proveClaudeConversationGone, proveClaudeConversationGoneOnHost } from './conversation-gone';
+import { claudeRunningHomeMayHold, proveClaudeConversationGone, proveClaudeConversationGoneOnHost } from './conversation-gone';
 import { describeClaudeResumeTranscript } from './resume-transcript';
 import { claudeBackgroundSessionOf, claudeConfirmsBackgroundMove, resolveClaudeResumableSessionId, stopClaudeBackgroundSession } from './background-sessions';
 import { configuredModelFromClaudeCommand, buildModelCapabilityFields, humanizeClaudeModelId, toClaudeModelArgument } from './model-display-name';
@@ -95,6 +96,7 @@ import type {
   ExitSequenceStep,
   StoredCliTarget,
   AgentStartupScreen,
+  RendererChoiceSource,
   ConversationGoneAnswer,
   ResumeTranscriptFacts,
 } from '../../../../shared/types';
@@ -351,6 +353,12 @@ export class ClaudeAdapter implements AgentAdapter {
   firstPromptMayBeTyped(options: SpawnCommandOptions): boolean {
     return this.commandBuilder.drawsInAlternateScreen(options);
   }
+
+  /** Where that renderer was chosen (`CommandBuilder.rendererDecision`). */
+  rendererChoiceSource(options: SpawnCommandOptions): RendererChoiceSource {
+    return this.commandBuilder.rendererDecision(options).source;
+  }
+
   // A Claude installed in a WSL distro, configured by its \\wsl.localhost path:
   // run in the distro's shell, its hooks through the WSL transport, its trust,
   // settings and transcripts in the distro's home (cli-target.ts).
@@ -452,7 +460,10 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   async detect(overridePath?: string | null, options?: DetectOptions): Promise<AgentInfo> {
-    return this.detector.detect(overridePath, options);
+    const info = await this.detector.detect(overridePath, options);
+    // A remembered answer is from an earlier launch, and an update may have replaced that CLI since.
+    if (info.found && info.path && !info.remembered) noteClaudeCliVersion(info.path, info.version);
+    return info;
   }
 
   invalidateDetectionCache(): void {
@@ -736,6 +747,10 @@ export class ClaudeAdapter implements AgentAdapter {
    */
   locateResumeHistoryFile(agentSessionId: string, cwd: string, place?: CliPlace | null): Promise<string | null> {
     return findClaudeResumeTranscriptFile({ agentSessionId, cwd, place });
+  }
+
+  runningHomeMayHoldConversation(agentSessionId: string, place?: CliPlace | null): Promise<boolean> {
+    return claudeRunningHomeMayHold(agentSessionId, place ?? null);
   }
 
   proveConversationGone(params: {

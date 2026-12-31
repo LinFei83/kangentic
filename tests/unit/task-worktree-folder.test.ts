@@ -19,6 +19,8 @@ import {
   worktreesRootFor,
   prepareWorktreeFolder,
   legacyAutoBranchNameFor,
+  numberTakenFolderFor,
+  isKangenticWorktreeFolder,
   candidateWorktreePathsFor,
 } from '../../src/main/git/task-worktree-folder';
 import type { TaskRepository } from '../../src/main/db/repositories/task-repository';
@@ -117,6 +119,25 @@ describe('legacyAutoBranchNameFor', () => {
   });
 });
 
+describe('isKangenticWorktreeFolder', () => {
+  it.each([
+    ['a task\'s number', String(makeTask().display_id)],
+    ['the name taken when the number is another board\'s', numberTakenFolderFor(makeTask())],
+    ['that name with an all-digit id', numberTakenFolderFor(makeTask({ id: '12345678-0000-0000-0000-000000000000' }))],
+    ['an older title slug', legacyAutoBranchNameFor(makeTask())],
+    ['an older slug of an unsluggable title', legacyAutoBranchNameFor(makeTask({ title: '!!!' }))],
+    ['an older custom branch, which kept its capitals', 'Feature-Login-aaaa1111'],
+  ])('knows %s', (_label, folderName) => {
+    expect(isKangenticWorktreeFolder(folderName)).toBe(true);
+  });
+
+  it.each([
+    'spike', 'fix-login', '1552-review', 'spike-20261230', 'fix_login-aaaa1111', 'fix.login-aaaa1111', 'aaaa1111', '-aaaa1111x',
+  ])('leaves %s to whoever made it', (folderName) => {
+    expect(isKangenticWorktreeFolder(folderName)).toBe(false);
+  });
+});
+
 describe('candidateWorktreePathsFor', () => {
   it('puts worktree_path first when present', () => {
     const task = makeTask({
@@ -145,6 +166,7 @@ describe('candidateWorktreePathsFor', () => {
 
     expect(candidates).toEqual([
       path.join(WORKTREES_ROOT, '460'),
+      path.join(WORKTREES_ROOT, '460-aaaa1111'),
       path.join(WORKTREES_ROOT, 'dns-setup-aaaa1111'),
     ]);
   });
@@ -179,6 +201,7 @@ describe('candidateWorktreePathsFor', () => {
       path.join(WORKTREES_ROOT, 'stored-path'),
       path.join(WORKTREES_ROOT, 'pinned-folder'),
       path.join(WORKTREES_ROOT, '460'),
+      path.join(WORKTREES_ROOT, '460-aaaa1111'),
       path.join(WORKTREES_ROOT, 'dns-setup-aaaa1111'),
     ]);
   });

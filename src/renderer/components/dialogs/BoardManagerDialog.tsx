@@ -966,9 +966,21 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
   // profile instead of the lane. That is why every field in this form works
   // under a profile without being individually rewired.
   const storeBoardProfiles = useBoardStore((state) => state.boardProfiles);
+  const boardProfilesLoaded = useBoardStore((state) => state.boardProfilesLoaded);
+  const loadBoardProfiles = useBoardStore((state) => state.loadBoardProfiles);
   const saveBoardProfiles = useBoardStore((state) => state.saveBoardProfiles);
-  // Snapshot the store's profiles once per open (lazy initializers run at the
-  // first render only, so live store changes never clobber in-progress edits).
+  // The project these edits belong to, fixed for the life of the dialog. Save
+  // awaits its writes one after another, long enough for a switch. Main refuses
+  // the column writes left after one, and the automations and the profiles still
+  // go to this project.
+  const [editedProjectId] = useState(currentProject?.id ?? null);
+  // Whether this dialog is still on screen when its Save ends. A switch closes
+  // it, and by then the user can have the next board's Column Manager open.
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   // Deep-cloned so edits stay local until Save, matching how column drafts
   // work. Hand-written profiles in kangentic.json load here like any other, so
   // they round-trip through an edit rather than being clobbered by it.
@@ -982,6 +994,24 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
   const [profileNameDialog, setProfileNameDialog] = useState<
     { mode: 'new' | 'duplicate' | 'rename'; value: string } | null
   >(null);
+  // Whole-object compare, matching how column dirtiness is tracked. Covers
+  // create, rename, duplicate, delete, and any per-column delta edit in one go.
+  const profilesDirty = useMemo(
+    () => JSON.stringify(profileDrafts) !== JSON.stringify(profileOriginals),
+    [profileDrafts, profileOriginals],
+  );
+  // The store refresh, during render like the column sync above. Save writes the
+  // whole list, so drafts taken before the profiles loaded have to follow the
+  // store. Edited drafts are left alone, so a refresh never clobbers an edit.
+  const [syncedBoardProfiles, setSyncedBoardProfiles] = useState(storeBoardProfiles);
+  if (storeBoardProfiles !== syncedBoardProfiles) {
+    setSyncedBoardProfiles(storeBoardProfiles);
+    if (!profilesDirty) {
+      setProfileDrafts(structuredClone(storeBoardProfiles) as BoardProfile[]);
+      setProfileOriginals(structuredClone(storeBoardProfiles) as BoardProfile[]);
+      if (!storeBoardProfiles.some((profile) => profile.id === activeProfileId)) setActiveProfileId(null);
+    }
+  }
 
   const activeProfile = activeProfileId
     ? profileDrafts.find((profile) => profile.id === activeProfileId) ?? null
@@ -1045,6 +1075,12 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
     void loadAutomations();
   }, [loadAutomations]);
 
+  // Also the retry after a read that failed, which leaves the profile controls
+  // disabled.
+  useEffect(() => {
+    void loadBoardProfiles();
+  }, [loadBoardProfiles]);
+
   const rowsForColumn = useCallback(
     (columnId: string): AutomationDraft[] => automationDrafts[columnId] ?? [],
     [automationDrafts],
@@ -1077,12 +1113,6 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
   const orderDirty = useMemo(
     () => isOrderChanged(laneOrder, originals, pendingDeleteIds),
     [laneOrder, originals, pendingDeleteIds],
-  );
-  // Whole-object compare, matching how column dirtiness is tracked. Covers
-  // create, rename, duplicate, delete, and any per-column delta edit in one go.
-  const profilesDirty = useMemo(
-    () => JSON.stringify(profileDrafts) !== JSON.stringify(profileOriginals),
-    [profileDrafts, profileOriginals],
   );
   // `automationsDirty` is load-bearing here, for the same reason
   // `profilesDirty` is: automation edits live in `automationDrafts`, never in
@@ -1482,7 +1512,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
       // 'column' fallback is data, not copy, and stays English.
       const deletedColumnName = originals[id]?.name ?? 'column';
       try {
-        await deleteSwimlane(id);
+        await deleteSwimlane(id, editedProjectId);
         setPendingDeleteIds((previous) => {
           if (!previous.has(id)) return previous;
           const next = new Set(previous);
@@ -1495,7 +1525,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
           return next;
         });
         // The main process prunes the ON-DISK profiles as part of the delete,
-        // but `profileDrafts` is a mount-time snapshot that gets written back
+        // but `profileDrafts` is the dialog's own copy and gets written back
         // WHOLE below. Without pruning it too, saving a delete together with any
         // profile edit re-writes the stale entry straight over that pruning and
         // the dangling reference survives. The local drives this save; the two
@@ -1533,7 +1563,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
       return [{ id, input: buildUpdateInput(draft, original) }];
     });
     const updateResults = await Promise.allSettled(
-      updateInputs.map((entry) => updateSwimlane(entry.input)),
+      updateInputs.map((entry) => updateSwimlane(entry.input, editedProjectId)),
     );
     updateInputs.forEach((entry, index) => {
       const result = updateResults[index];
@@ -1555,7 +1585,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
       const draftToCreate = drafts[tempId];
       if (!draftToCreate) continue;
       try {
-        const created = await createSwimlane(buildCreateInput(draftToCreate));
+        const created = await createSwimlane(buildCreateInput(draftToCreate), editedProjectId);
         idMap.set(tempId, created.id);
         // Migrate temp id -> real id atomically across drafts/originals/order/newDraftIds.
         setDrafts((previous) => {
@@ -1618,7 +1648,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
         const finalOrder = laneOrder
           .map((id) => idMap.get(id) ?? id)
           .filter((id) => !id.startsWith(NEW_DRAFT_PREFIX));
-        await reorderSwimlanes(finalOrder);
+        await reorderSwimlanes(finalOrder, editedProjectId);
       } catch (error) {
         // reorderSwimlanes toasts a rejected reorder itself and does not throw, so what lands
         // here is the renderer's own. The Save toast shows it, and the order is not saved.
@@ -1653,7 +1683,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
 
       for (const entry of planAutomationSave(automationOriginals, plannedDrafts)) {
         try {
-          await replaceAutomationsForColumn(entry.columnId, entry.automations);
+          await replaceAutomationsForColumn(entry.columnId, entry.automations, editedProjectId);
           savedAutomationColumns += 1;
           setAutomationOriginals((previous) => ({
             ...previous,
@@ -1693,7 +1723,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
     // dialog closed on the lie. The try/catch also covers the structuredClone.
     if (!firstError && profilesDirty) {
       try {
-        if (await saveBoardProfiles(profilesToSave)) {
+        if (await saveBoardProfiles(profilesToSave, editedProjectId)) {
           setProfileOriginals(structuredClone(profilesToSave) as BoardProfile[]);
         } else {
           firstError = new Error(t`Couldn't save profiles`);
@@ -1763,8 +1793,8 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
     // onClose() unmounts us. See requestSave below for what a stranded
     // `saving === true` costs, which is why the line is worth keeping.
     setSaving(false);
-    onClose();
-  }, [saving, laneOrder, drafts, originals, newDraftIds, pendingDeleteIds, orderDirty, profilesDirty, profileDrafts, saveBoardProfiles, updateSwimlane, createSwimlane, deleteSwimlane, reorderSwimlanes, onClose,
+    if (mountedRef.current) onClose();
+  }, [saving, laneOrder, drafts, originals, newDraftIds, pendingDeleteIds, orderDirty, profilesDirty, profileDrafts, saveBoardProfiles, editedProjectId, updateSwimlane, createSwimlane, deleteSwimlane, reorderSwimlanes, onClose,
     automationsDirty, automationOriginals, automationDrafts, replaceAutomationsForColumn, t]);
 
   /**
@@ -2125,6 +2155,7 @@ export function BoardManagerDialog({ initialColumnId, onClose }: BoardManagerDia
             <ProfileBar
               profiles={profileDrafts}
               activeProfileId={activeProfileId}
+              disabled={!boardProfilesLoaded}
               onSelect={setActiveProfileId}
               onNew={() => setProfileNameDialog({ mode: 'new', value: '' })}
               onDuplicate={() => setProfileNameDialog({

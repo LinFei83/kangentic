@@ -1,5 +1,5 @@
 import { EventType, IdleReason, type SessionEvent } from '../../shared/types';
-import { looksLikeShellId } from './background-shell/looks-like-shell-id';
+import { namedShellIdOf } from './background-shell/looks-like-shell-id';
 
 /**
  * What a session still has open, read from the hook events the agent wrote,
@@ -78,11 +78,13 @@ export interface OpenBackgroundShell {
   id: string;
   /** The command that started it, when the launch reported one. */
   command: string | null;
+  /** Epoch ms on this computer's clock, when its start was read. */
   since: number;
   /**
-   * When its own time limit runs out (epoch ms): a Monitor reports its
-   * `timeoutMs`. Set only for a holder that reported one. A start that names
-   * the same holder again while it is open moves it later.
+   * When its own time limit runs out (epoch ms, this computer's clock): a
+   * Monitor reports its `timeoutMs`. Set only for a holder that reported one.
+   * A start that names the same holder again while it is open moves it later,
+   * and so does a dropped SSH link (`deferExpiry`).
    */
   expiresAt?: number;
 }
@@ -158,11 +160,12 @@ export class OpenWorkLedger {
         // moved, so it stops being an open tool call. Id-only, as the engine.
         // Its command goes with it to the shell it became.
         const moved = event.toolId !== undefined ? closeToolCall(ledger, event.toolId, undefined, { byIdOnly: true }) : null;
-        if (moved?.command && event.detail && looksLikeShellId(event.detail)) {
-          ledger.movedCallCommands.set(event.detail, moved.command);
+        const shellId = namedShellIdOf(event);
+        if (moved?.command && shellId !== undefined) {
+          ledger.movedCallCommands.set(shellId, moved.command);
         }
         // The launch's PreToolUse carries the command; the id comes after.
-        if (event.detail && !looksLikeShellId(event.detail)) ledger.pendingLaunchCommand = event.detail;
+        if (event.detail && shellId === undefined) ledger.pendingLaunchCommand = event.detail;
         return;
       }
       case EventType.BackgroundShellEnd:
@@ -213,12 +216,14 @@ export class OpenWorkLedger {
   /**
    * The engine started holding this named shell (it is not an exempt service).
    * `expiresAfterMs` is the holder's own time limit, when it reported one.
+   * `at` is when this computer read the start, never the event's `ts`: a limit
+   * is checked against this computer's clock, and an SSH host's may differ.
    *
    * A holder already open keeps its entry, with its time limit counted from the
    * newest start: an agent with one hold for all its work (`BACKGROUND_HOLD_ID`)
    * reports it again at each turn end, and later work may outlive the first
    * limit. One whose limit and grace ran out before this start is over, so this
-   * start opens a new one: on an SSH host no watcher is there to close it.
+   * start opens a new one, whether or not the watcher's poll closed the old.
    */
   noteHoldingShell(sessionId: string, shellId: string, at: number, expiresAfterMs?: number): void {
     const ledger = this.ledgerFor(sessionId);
@@ -260,6 +265,19 @@ export class OpenWorkLedger {
     return [...ledger.shells.values()]
       .filter((shell) => shell.expiresAt !== undefined && shell.expiresAt <= now)
       .map((shell) => shell.id);
+  }
+
+  /**
+   * Move every limit that ran out by `now` up to `now`, for a time in which the
+   * session could not be heard from. Asked again while that lasts, it leaves
+   * each holder a whole grace once the session is heard again.
+   */
+  deferExpiry(sessionId: string, now: number): void {
+    const ledger = this.sessions.get(sessionId);
+    if (!ledger) return;
+    for (const [shellId, shell] of ledger.shells) {
+      if (shell.expiresAt !== undefined && shell.expiresAt < now) ledger.shells.set(shellId, { ...shell, expiresAt: now });
+    }
   }
 
   /** A permission prompt the user denied, read from the transcript. */

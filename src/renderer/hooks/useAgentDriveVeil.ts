@@ -69,10 +69,10 @@ import { requiresUserInteraction } from '../../shared/activity-engine/activity-s
  *
  * ## One envelope, every consumer
  *
- * The pane's veil and the split row's accent border both read this. Shaping
- * only the veil would leave the border flipping at the raw cadence underneath
- * a veil that no longer does, which is the same flicker wearing a different
- * element.
+ * The pane's veil, the split row's accent border and the Browser button's badge
+ * all read this. Shaping only the veil would leave the others flipping at the
+ * raw cadence beside a veil that no longer does, which is the same flicker
+ * wearing a different element.
  */
 
 /**
@@ -146,8 +146,15 @@ export interface AgentDriveVeilState {
   stopped: boolean;
 }
 
-export function useAgentDriveVeil(sessionId: string | null | undefined): AgentDriveVeilState {
-  const driving = useIsAgentDrivingSession(sessionId);
+/**
+ * `offscreenDriving` is main's report that an agent drives the owner's OFFSCREEN page
+ * (`browserOffscreenDrivenTasks`), which no pane here can signal. Only the two windows with a Browser
+ * button pass it, for that button's badge and, while the pane shows, the slot's accent edge. A pane's
+ * own veil has nothing to say about a page it does not show.
+ */
+export function useAgentDriveVeil(sessionId: string | null | undefined, offscreenDriving = false): AgentDriveVeilState {
+  const paneDriving = useIsAgentDrivingSession(sessionId);
+  const driving = paneDriving || offscreenDriving;
   const [visible, setVisible] = useState(false);
 
   /**
@@ -218,7 +225,9 @@ export function useAgentDriveVeil(sessionId: string | null | undefined): AgentDr
       closeTimerRef.current = null;
       setVisible(driving);
     }, driving ? 0 : AGENT_DRIVE_VEIL_LINK_MS);
-  }, [driving]);
+    // `sessionId` too: a session change drops the run below, and a drive that
+    // spans it (an offscreen page's, which is keyed by owner) has to open it again.
+  }, [driving, sessionId]);
 
   // A user interrupt closes the run on the spot. Tracked separately from
   // `agentReleased` because it is an EVENT rather than a state: the engine may

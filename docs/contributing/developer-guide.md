@@ -170,7 +170,7 @@ src/
       layout/              # App shell, app rail, title bar, status bar
       terminal/            # xterm integration, activity log
       window-manager/      # Modeless task-detail windows: tiling, snap, drag/resize, persistence
-      CountBadge.tsx       # Count badge: the tinted pill after a label (takes its parent's tone), plus the solid overlay on the app rail and the outlined one on the board toolbar's Command Terminal button
+      CountBadge.tsx       # Count badge: the tinted pill after a label (takes its parent's tone), plus the solid overlay on the app rail
       DescriptionEditor.tsx # Markdown editor with preview toggle
       FilterPopover.tsx    # Reusable filter dropdown popover
       LabelInput.tsx       # Tag-style label input with autocomplete
@@ -315,10 +315,11 @@ The shortcut signs before `npm run dev` installs, so the launch that installs a 
 
 ### Production (`npm run build` / `scripts/build.js`)
 
-0. Sets `NODE_ENV=production` and prints whether the Sentry symbol upload is enabled or skipped.
-   Both are load-bearing. The Sentry bundler plugins skip their upload when `NODE_ENV` is
-   `development` and say so only at debug level, and printing nothing at all when the token was
-   absent is how two releases shipped with unreadable stacks.
+0. Sets `NODE_ENV=production`, prints whether the Sentry symbol upload is enabled or skipped, and
+   prints whether the build is official (`KANGENTIC_OFFICIAL_BUILD=1` in `Kangentic/kangentic`,
+   which only `release.yml` sets). The first two are load-bearing. The Sentry bundler plugins skip
+   their upload when `NODE_ENV` is `development` and say so only at debug level, and printing
+   nothing at all when the token was absent is how two releases shipped with unreadable stacks.
 1. `tsc --noEmit` (type check)
 2. Vite builds renderer → `.vite/build/renderer/main_window/`
 3. esbuild bundles main + preload + the six utility-process workers (embed, line-count, worktree-copy, dictation, retrieval, pty-host) and four worker threads (the pty host's spawn worker and transcript worker, the retrieval worker's checkpoint thread, and main's artifact picture thread), minified.
@@ -388,7 +389,7 @@ inert in a browser. A scene's scripted pointer is the dot kangentic.com's hero d
 `@kangentic/branding` (`assets/pointer/`) by `demo/pointer.ts`, and `demo/README.md` also documents
 the `kangentic-demo-scale` message a host posts so the dot keeps its size in a scaled frame.
 `npm run demo:serve` serves the build for a manual look (open
-`/demo/stage.html`), and `npm run demo:measure` reports its weight, its boot timings, the cost of
+`/demo/stage.html`), `npm run demo:serve:fresh` builds it first, and `npm run demo:measure` reports its weight, its boot timings, the cost of
 hosting 1, 4 and 8 frames on one page, and the JS heap after a forced GC (`node demo/measure.mjs
 --heap` narrows that to the cases the site budgets). Both run `demo/measure.mjs`.
 
@@ -707,6 +708,8 @@ npm run i18n:translate-readme     # Translate the README for shipped languages (
 | `NODE_ENV` | Build | `development` or `production` |
 | `MAIN_WINDOW_VITE_DEV_SERVER_URL` | Dev | Injected by esbuild, points Electron to Vite |
 | `MAIN_WINDOW_VITE_NAME` | Build | Renderer output directory name (`main_window`) |
+| `CONTEXT7_API_KEY` | Claude Code | Optional. Key for the `context7` docs server in `.mcp.json`, which also connects without one |
+| `KANGENTIC_ANALYTICS_MCP_KEY` | Claude Code | Optional. View-only key for the `kangentic-analytics` server in `.mcp.json`. Without it, only that server fails to connect, and `claude mcp list` names the missing variable |
 
 ## Further Reading
 
@@ -765,3 +768,7 @@ npm run make:mac   # Build, then the macOS DMG and ZIP only
 npm run make:linux # Build, then the Linux deb and rpm only
 npm run publish    # Publish to GitHub (draft release)
 ```
+
+A copy you package yourself sends no usage events and no error reports by default. Set
+`KANGENTIC_TELEMETRY=1` when you run it to turn both on; its errors then arrive in Sentry as
+`development`. See [Usage analytics](../telemetry/usage-analytics.md#environment-variables).

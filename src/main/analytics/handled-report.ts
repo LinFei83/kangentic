@@ -22,6 +22,7 @@ import { isShuttingDown } from '../shutdown-state';
 import { isAbortError } from '../shared/abort-utils';
 import { isUserConfigurationError } from '../../shared/error-reporting/user-configuration-error';
 import { errnoTagOf, errorCodeOf, errorNameOf, framesOf, isRuntimeDefect, pathFreeCopy, syscallOf } from '../../shared/error-reporting/handled-error-copy';
+import type { GitStderrKind } from '../git/git-command-error';
 import type { PasteFailureFacts, PasteOutputBucket, PasteSubmitError } from '../pty/paste-engine';
 
 export { errorCodeOf, errorNameOf, pathFreeCopy, syscallOf } from '../../shared/error-reporting/handled-error-copy';
@@ -97,6 +98,7 @@ export const EXPECTED_FAILURE_NAMES: ReadonlySet<string> = new Set([
   // The Browser pane driver
   'GuestBusyError',
   'KeyboardFocusNotInGuestError',
+  'PageNotAnsweringError',
   'NavigationRefusedByPageError',
   // An abort that is not a DOMException (Node's `AbortError` from `fs`, `fetch`)
   'AbortError',
@@ -127,6 +129,65 @@ export const NETWORK_ERRNOS: ReadonlySet<string> = new Set([
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'SELF_SIGNED_CERT_IN_CHAIN',
 ]);
+
+/**
+ * Chromium's codes for the user's connection, their proxy, or the server's side of it, as
+ * Electron's `net.fetch` gives them (`CHROMIUM_NET_ERROR`). A list and not every
+ * `net::ERR_*`: `ERR_UNSAFE_PORT` and `ERR_INVALID_URL` arrive in the same shape and are our
+ * defects, so a code this list does not know still reports.
+ */
+const CHROMIUM_NETWORK_CODES: ReadonlySet<string> = new Set([
+  'ERR_NETWORK_CHANGED',
+  'ERR_NETWORK_IO_SUSPENDED',
+  'ERR_NETWORK_ACCESS_DENIED',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_NAME_RESOLUTION_FAILED',
+  'ERR_DNS_TIMED_OUT',
+  'ERR_DNS_SERVER_FAILURE',
+  'ERR_DNS_REFUSED',
+  'ERR_DNS_MALFORMED_RESPONSE',
+  'ERR_TIMED_OUT',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_CONNECTION_CLOSED',
+  'ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_ABORTED',
+  'ERR_CONNECTION_FAILED',
+  'ERR_SOCKET_NOT_CONNECTED',
+  'ERR_EMPTY_RESPONSE',
+  'ERR_INCOMPLETE_CHUNKED_ENCODING',
+  'ERR_CONTENT_LENGTH_MISMATCH',
+  'ERR_HTTP2_PING_FAILED',
+  'ERR_HTTP2_PROTOCOL_ERROR',
+  'ERR_QUIC_PROTOCOL_ERROR',
+  'ERR_QUIC_HANDSHAKE_FAILED',
+  'ERR_TUNNEL_CONNECTION_FAILED',
+  'ERR_PROXY_CONNECTION_FAILED',
+  'ERR_PROXY_AUTH_UNSUPPORTED',
+  'ERR_PROXY_AUTH_REQUESTED',
+  'ERR_PROXY_CERTIFICATE_INVALID',
+  'ERR_MANDATORY_PROXY_CONFIGURATION_FAILED',
+  'ERR_SOCKS_CONNECTION_FAILED',
+  'ERR_SOCKS_CONNECTION_HOST_UNREACHABLE',
+  'ERR_SSL_PROTOCOL_ERROR',
+  'ERR_SSL_VERSION_OR_CIPHER_MISMATCH',
+  'ERR_CERT_COMMON_NAME_INVALID',
+  'ERR_CERT_DATE_INVALID',
+  'ERR_CERT_AUTHORITY_INVALID',
+  'ERR_CERT_REVOKED',
+  'ERR_CERT_INVALID',
+]);
+
+/**
+ * What `net.fetch` rejects with: a plain `Error` whose whole message is the code, with no
+ * `code` and no `cause` (measured on Electron 45.7.0, Sentry DESKTOP-26).
+ * `isTransientUpdaterError` in `updater.ts` matches any `net::ERR_` anywhere in a message
+ * and stays its own rule: electron-updater puts the code inside longer text, and that match
+ * decides a usage count.
+ */
+const CHROMIUM_NET_ERROR = /^net::(ERR_[A-Z0-9_]+)$/;
 
 const reportedErrors = new WeakSet<object>();
 
@@ -193,6 +254,41 @@ export function gitCauseOf(error: unknown): string | undefined {
   for (const candidate of [error, wrapped]) {
     const gitCause = (candidate as { gitCause?: unknown } | null | undefined)?.gitCause;
     if (typeof gitCause === 'string' && GIT_CAUSE.test(gitCause)) return gitCause;
+  }
+  return undefined;
+}
+
+/**
+ * The OS's reason on git's own lines (`GitCommandError.osReason`), on the error or one
+ * level down its `cause`, read by shape like `gitCauseOf` and only beside a git cause, so
+ * another class's field of that name never rides the tag. `other` is sent too, as the launch
+ * report sends it: it says git named no reason this knows.
+ */
+export function gitOsReasonOf(error: unknown): string | undefined {
+  for (const candidate of errorAndCause(error)) {
+    const { gitCause, osReason } = (candidate ?? {}) as { gitCause?: unknown; osReason?: unknown };
+    if (typeof gitCause !== 'string' || !GIT_CAUSE.test(gitCause)) continue;
+    if (typeof osReason === 'string' && GIT_CAUSE.test(osReason)) return osReason;
+  }
+  return undefined;
+}
+
+/**
+ * Every word `GitStderrKind` can take, so none of git's text can ride the tag. A `Record`, so a word
+ * added to that type and missing here fails the typecheck. The import is of the type alone.
+ */
+const GIT_STDERR_KINDS: Record<GitStderrKind, true> = { empty: true, fatal_line: true, error_line: true, other_text: true };
+
+/**
+ * What kind of text a failed git command left on stderr (`GitCommandError.stderrKind`), on
+ * the error or one level down its `cause`, read by shape like `gitCauseOf`. It tells a
+ * refusal git worded and this app does not know from one with nothing to read, which
+ * `git_cause: other` could not (Sentry DESKTOP-8P).
+ */
+export function gitStderrKindOf(error: unknown): string | undefined {
+  for (const candidate of errorAndCause(error)) {
+    const stderrKind = (candidate as { stderrKind?: unknown } | null | undefined)?.stderrKind;
+    if (typeof stderrKind === 'string' && Object.hasOwn(GIT_STDERR_KINDS, stderrKind)) return stderrKind;
   }
   return undefined;
 }
@@ -368,7 +464,8 @@ export function pasteFactsOf(error: unknown): Record<string, string> {
 
 /**
  * True for the user's connection, not our code: a network errno, a stream torn down
- * by its peer, or `fetch failed` (Node's `TypeError`) whose cause is one of those.
+ * by its peer, `fetch failed` (Node's `TypeError`) whose cause is one of those, or a
+ * network code of Electron's `net.fetch` (`CHROMIUM_NETWORK_CODES`).
  */
 export function isNetworkFailure(error: unknown): boolean {
   const code = errorCodeOf(error);
@@ -376,6 +473,10 @@ export function isNetworkFailure(error: unknown): boolean {
   if (error instanceof TypeError && error.message === 'fetch failed') {
     const cause = (error as { cause?: unknown }).cause;
     return cause === undefined || isNetworkFailure(cause);
+  }
+  if (!code && error instanceof Error && error.name === 'Error') {
+    const chromiumCode = CHROMIUM_NET_ERROR.exec(error.message)?.[1];
+    return chromiumCode !== undefined && CHROMIUM_NETWORK_CODES.has(chromiumCode);
   }
   return false;
 }
@@ -400,9 +501,11 @@ export function isExpectedFailure(error: unknown): boolean {
  * user owns until the user lists it in `safe.directory`, which a project inside
  * a WSL distro or on a network share meets from Git for Windows (Sentry
  * DESKTOP-67). Kangentic never adds the folder itself: the base branch picker
- * shows git's own text, which names the command to run.
+ * shows git's own text, which names the command to run. `xcode_license`: a Mac's
+ * git runs nothing until the Xcode license is accepted, so one Mac failed every
+ * read that reports, and the picker shows that text too.
  */
-const EXPECTED_GIT_CAUSES: ReadonlySet<string> = new Set(['dubious_ownership']);
+const EXPECTED_GIT_CAUSES: ReadonlySet<string> = new Set(['dubious_ownership', 'xcode_license']);
 
 function isExpectedOwnClass(error: unknown): boolean {
   if (isAbortError(error)) return true;
@@ -456,8 +559,8 @@ export function firstFrameOf(error: unknown): string {
 /**
  * Send one handled failure from `source`, path-free, with the tags every report
  * carries (`source`, `error_name`, and `errno`, `syscall`, `git_cause`,
- * `git_subcommand`, `az_server_code` and the `paste_*` facts when the error has them) plus the
- * caller's own short enums.
+ * `git_os_reason`, `git_stderr`, `git_subcommand`, `az_server_code` and the
+ * `paste_*` facts when the error has them) plus the caller's own short enums.
  * A failed child process adds `exit_code`, `exit_signal` and `timed_out`, and a
  * wrapper adds `cause_name` and `cause_errno`; a caller's own tag of the same
  * name wins, and none of them is in a latch key or a fingerprint.
@@ -489,6 +592,10 @@ export function sendHandledFailure(
   if (syscall) allTags.syscall = syscall;
   const gitCause = gitCauseOf(error);
   if (gitCause) allTags.git_cause = gitCause;
+  const gitOsReason = gitOsReasonOf(error);
+  if (gitOsReason) allTags.git_os_reason = gitOsReason;
+  const gitStderr = gitStderrKindOf(error);
+  if (gitStderr) allTags.git_stderr = gitStderr;
   const gitSubcommand = gitSubcommandOf(error);
   if (gitSubcommand) allTags.git_subcommand = gitSubcommand;
   const gitBinary = gitBinaryOf(error);

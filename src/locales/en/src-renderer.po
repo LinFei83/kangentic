@@ -213,6 +213,10 @@ msgstr "{count}m session"
 msgid "{days}d"
 msgstr "{days}d"
 
+#: src/renderer/utils/project-folder-toast.ts
+msgid "{entryName} inside it can't be deleted."
+msgstr "{entryName} inside it can't be deleted."
+
 #: src/renderer/lib/account-toasts.ts
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
 msgstr "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -232,6 +236,10 @@ msgstr "{failedCount, plural, one {Couldn't stop # process from {taskCount, plur
 #: src/renderer/lib/leftover-processes.ts
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath} is still on disk."
 
 #: src/renderer/utils/format-session.ts
 msgid "{hours}h"
@@ -508,7 +516,7 @@ msgstr "Caution"
 msgid "Change not saved to disk"
 msgstr "Change not saved to disk"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "Check the terminal to see if the opening message arrived."
 
@@ -661,7 +669,7 @@ msgstr "Couldn't change where the task waits"
 msgid "Couldn't check account"
 msgstr "Couldn't check account"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "Couldn't check out branch"
 
@@ -672,6 +680,10 @@ msgstr "Couldn't complete task"
 #: src/renderer/stores/workflow-store.ts
 msgid "Couldn't create the workflow"
 msgstr "Couldn't create the workflow"
+
+#: src/renderer/utils/project-folder-toast.ts
+msgid "Couldn't delete project folder"
+msgstr "Couldn't delete project folder"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -686,6 +698,10 @@ msgstr "Couldn't delete tasks"
 #: src/renderer/stores/workflow-store.ts
 msgid "Couldn't delete the workflow"
 msgstr "Couldn't delete the workflow"
+
+#: src/renderer/utils/project-folder-toast.ts
+msgid "Couldn't delete worktree folder"
+msgstr "Couldn't delete worktree folder"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 msgid "Couldn't generate title"
@@ -824,7 +840,7 @@ msgstr "Couldn't resume the workflow agent"
 msgid "Couldn't run again"
 msgstr "Couldn't run again"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't run the prompt"
 msgstr "Couldn't run the prompt"
 
@@ -1462,7 +1478,7 @@ msgstr "Project not available"
 msgid "Projects"
 msgstr "Projects"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Prompt delivery uncertain"
 msgstr "Prompt delivery uncertain"
 
@@ -1688,6 +1704,10 @@ msgstr "Still preparing: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "Still running: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+msgid "Stop a terminal first."
+msgstr "Stop a terminal first."
+
 #: src/renderer/App.tsx
 msgid "Stop script failed"
 msgstr "Stop script failed"
@@ -1856,6 +1876,7 @@ msgstr "This host is in use by another Kangentic installation ({ownerName})."
 msgid "This project is no longer in Kangentic."
 msgstr "This project is no longer in Kangentic."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 msgid "This task is no longer available."
 msgstr "This task is no longer available."

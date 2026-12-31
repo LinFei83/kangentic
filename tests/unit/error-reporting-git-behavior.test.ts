@@ -342,6 +342,52 @@ describe('a branch delete after a cleanup', () => {
   });
 });
 
+// The runner's plain error carries no `gitCause`, so this reads git's words off its message. A real
+// child and a real host run each write that message, so a changed wording in either fails here.
+describe('a branch delete on a Mac whose Xcode license is not accepted', () => {
+  const LICENSE = "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license'.";
+
+  it.each([
+    ['is not reported for the license refusal', LICENSE, 0],
+    ['is reported for any other exit 69', 'xcode-select: something else', 1],
+  ])('%s', async (_label, stderr, reportCount) => {
+    const { spawnWithAbort } = await import('../../src/main/git/spawn-with-abort');
+    const program = `process.stderr.write(${JSON.stringify(stderr)}); process.exitCode = 69;`;
+    hoisted.runGit = (cwd, args) => spawnWithAbort(
+      { command: process.execPath, args: ['-e', program], cwd, label: `git ${args.join(' ')}`, signalKillAssertsTimeout: true },
+      { timeoutMs: 30_000 },
+    );
+    const { WorktreeManager } = await import('../../src/main/git/worktree-manager');
+
+    await new WorktreeManager(projectPath, fakeGit(async () => '')).removeBranch(TASK_BRANCH);
+
+    expect(gitWorktreeReports()).toHaveLength(reportCount);
+  });
+
+  it.each([
+    ['is not reported when an SSH host refuses it', LICENSE, 0],
+    ['is reported for any other exit 69 on an SSH host', 'xcode-select: something else', 1],
+  ])('%s', async (_label, stderr, reportCount) => {
+    const { setRemoteGitResolver } = await import('../../src/main/git/remote-git');
+    // This test's own copy of the real runner: the mock above holds the first test's, whose
+    // `remote-git` is not the one set here.
+    const { runGitWithTimeout } = await vi.importActual<typeof import('../../src/main/git/git-spawn')>('../../src/main/git/git-spawn');
+    hoisted.runGit = (cwd, args) => runGitWithTimeout(cwd, args, { timeoutMs: 30_000 });
+    const runOnHost = vi.fn(async () => ({ code: 69, stdout: Buffer.alloc(0), stderr }));
+    setRemoteGitResolver(() => ({ run: runOnHost }) as never);
+    try {
+      const { WorktreeManager } = await import('../../src/main/git/worktree-manager');
+
+      await new WorktreeManager(projectPath, fakeGit(async () => '')).removeBranch(TASK_BRANCH);
+
+      expect(runOnHost).toHaveBeenCalledTimes(1);
+      expect(gitWorktreeReports()).toHaveLength(reportCount);
+    } finally {
+      setRemoteGitResolver(null);
+    }
+  });
+});
+
 describe('a listener of worktree removal that throws', () => {
   it('is reported as removed_listener, and the removal still answers true', async () => {
     const { WorktreeManager, setWorktreeRemovedListener } = await import('../../src/main/git/worktree-manager');
@@ -543,16 +589,23 @@ describe('worktrees a Done move set aside', () => {
     return path.join(projectPath, '.kangentic', 'removed-worktrees');
   }
 
-  /** A removed copy holding one file the filesystem refuses to delete. */
-  function prepareStuckCopy(): string {
+  /** A removed copy holding one file the filesystem refuses to delete, and any other entry named here. */
+  function prepareStuckCopy(alsoRefused?: string): string {
     const copy = path.join(removedRoot(), `${USER_SLUG}-mabc123-0a1b2c`);
     fs.mkdirSync(copy, { recursive: true });
     const stuck = path.join(copy, 'stuck.txt');
     fs.writeFileSync(stuck, 'held open');
+    const refused = [stuck, ...(alsoRefused ? [path.join(copy, alsoRefused)] : [])];
     const realUnlink = fs.promises.unlink.bind(fs.promises);
     vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
-      if (String(target) === stuck) throw errnoError('EIO', 'unlink', stuck);
+      if (refused.includes(String(target))) throw errnoError('EIO', 'unlink', String(target));
       await realUnlink(target);
+    });
+    // A junction comes out with rmdir.
+    const realRmdir = fs.promises.rmdir.bind(fs.promises);
+    vi.spyOn(fs.promises, 'rmdir').mockImplementation(async (target) => {
+      if (refused.includes(String(target))) throw errnoError('EIO', 'rmdir', String(target));
+      await realRmdir(target);
     });
     return copy;
   }
@@ -569,7 +622,7 @@ describe('worktrees a Done move set aside', () => {
   });
 
   it('reports a copy a project delete could not remove as removed_delete, and answers that a link is still under it', async () => {
-    const copy = prepareStuckCopy();
+    const copy = prepareStuckCopy(path.join('nested', 'datasets'));
     const mainData = path.join(workspace, 'main-data');
     fs.mkdirSync(mainData);
     const sentinel = path.join(mainData, 'sentinel.txt');
@@ -582,7 +635,45 @@ describe('worktrees a Done move set aside', () => {
 
     expect(linkLeft).toBe(true);
     expect(fs.existsSync(sentinel)).toBe(true);
-    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'removed_delete', errno: 'EIO' });
+    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'removed_delete', errno: 'EIO', blocked_by: 'other' });
+    // The delete's last step tries again, and reports as an error what still stays.
+    expect(hoisted.reportHandledError.mock.calls[0][4]).toBe('warning');
+    expectNoUserText();
+  });
+
+  it('reports a copy still refused after the wait as removed_drain, and tells the listener it was sent', async () => {
+    const copy = path.join(removedRoot(), `${USER_SLUG}-${Date.now().toString(36)}-0a1b2c`);
+    fs.mkdirSync(copy, { recursive: true });
+    const stuck = path.join(copy, 'stuck.txt');
+    fs.writeFileSync(stuck, 'kept');
+    const realUnlink = fs.promises.unlink.bind(fs.promises);
+    vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+      if (String(target) === stuck) throw errnoError('EPERM', 'unlink', stuck);
+      await realUnlink(target);
+    });
+    hoisted.reportHandledError.mockReturnValue(true);
+    const {
+      scheduleRemovedWorktreeDeletion, setRemovedWorktreeLeftListener, REFUSAL_CONFIRM_MS,
+      _whenRemovedWorktreeDeletionIdleForTests,
+    } = await import('../../src/main/git/removed-worktrees');
+    const told: unknown[] = [];
+    setRemovedWorktreeLeftListener((folderLeft) => { told.push(folderLeft); });
+
+    // The clock still runs, so a retry's short delay passes by itself.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    try {
+      scheduleRemovedWorktreeDeletion(projectPath);
+      await _whenRemovedWorktreeDeletionIdleForTests(projectPath);
+      await vi.advanceTimersByTimeAsync(REFUSAL_CONFIRM_MS + 2_000);
+      await _whenRemovedWorktreeDeletionIdleForTests(projectPath);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(told).toEqual([{ path: copy, blockedPath: stuck, reported: true }]);
+    expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'removed_drain', errno: 'EPERM', blocked_by: 'no_delete' });
+    // The toast shows it, so it is not a warning.
+    expect(hoisted.reportHandledError.mock.calls[0][4]).toBe('error');
     expectNoUserText();
   });
 
@@ -879,6 +970,20 @@ describe('the PR ladder\'s git reads', () => {
 
     expect(onlyGitWorktreeTags()).toMatchObject({ source: 'git_worktree', stage: 'refs_read', git_cause: 'broken_ref' });
     expectNoUserText();
+  });
+
+  // Sentry DESKTOP-6B: the skipped read shows the user nothing, so it is a warning, and its
+  // fingerprint keeps it out of the issue the earlier `error` events made.
+  it('sends a failed ref listing as a warning of its own, naming a git launcher that failed', async () => {
+    hoisted.makeGit = () => fakeGit(async () => { throw gitRefusal('error launching git: The system cannot find the path specified.', 1); });
+    const { readRefsPointingAtSha } = await import('../../src/main/git/worktree-head');
+
+    await readRefsPointingAtSha(projectPath, HEAD_SHA, 'main');
+
+    expect(onlyGitWorktreeTags()).toMatchObject({ stage: 'refs_read', git_cause: 'launcher_failed', git_os_reason: 'other', exit_code: '1' });
+    const [, , , fingerprint, level] = hoisted.reportHandledError.mock.calls[0];
+    expect(level).toBe('warning');
+    expect(fingerprint).toEqual(['{{ default }}', 'warning']);
   });
 
   // Sentry DESKTOP-6B: a project that is a plain folder has no refs to read, so nothing failed.

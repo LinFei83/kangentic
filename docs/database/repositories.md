@@ -5,6 +5,7 @@ description: Every repository class and its methods, including Project, Task (mo
 tags: [database, repositories, queries]
 sources:
   - resource: src/main/db/repositories/
+  - resource: src/main/db/bindable-columns.ts
 ---
 # Repositories
 
@@ -29,6 +30,8 @@ Operates on the global DB. Uses `getGlobalDb()` internally -- no constructor arg
 
 Operates on a per-project DB.
 
+`create`, `update` and `updateOverrides` check each column named in `TASK_COLUMN_BINDINGS` before they bind it (`bindableColumns`, `src/main/db/bindable-columns.ts`), whoever calls them. `labels`, bound as JSON, and the workflow columns are not checked. A boolean in `use_worktree` is stored as 1 or 0. Any other value SQLite cannot store is refused with an `UnbindableColumnError` that names the column, and reported by column and type (Sentry DESKTOP-94).
+
 | Method | Description |
 |--------|-------------|
 | `list(swimlaneId?)` | Active (non-archived) tasks, optionally filtered by swimlane. Includes `attachment_count` via LEFT JOIN on `task_attachments`. |
@@ -44,6 +47,7 @@ Operates on a per-project DB.
 | `remapPriorities(mapping)` | Remap priority values across board tasks (old level to new), in one transaction, returning the count changed. `BACKLOG_REMAP_PRIORITIES` calls it beside the backlog's own remap, so a level means the same on a backlog item and a task (#872) |
 | `recordWorktree(id, path, branch, folder, resolvedBaseBranch?)` | Transactional write of `worktree_path`, `branch_name` and the write-once `worktree_folder` together, clearing `worktree_skip_reason` in the same transaction. Separate statements would leave a crash window where the path is set and the folder is not, which a later Done move would turn into permanent loss. The 5th parameter carries `createWorktree`'s observed base into `resolved_base_branch`, and is OMITTED from the write rather than nulled when absent, so a reattach that cannot observe a base (the pre-existing-branch path reports none) never erases what an earlier real creation recorded |
 | `setWorktreeFolder(id, folder)` | Record the worktree's directory name. Write-once: guarded on `worktree_folder IS NULL`, so a task's worktree can never be relocated by a later write |
+| `clearWorktreeFolder(id)` | Forget that name after a To Do reset of a task on an SSH host, so its next start may take another folder. Guarded on `worktree_path IS NULL` |
 | `setWorktreeSkipReason(id, reason)` | Record why the last spawn ran without a worktree (a `WorktreeSkipReason`), or null once it has one. Does NOT bump `updated_at`: spawn telemetry must not reorder the board |
 | `recoverLegacyWorktreeFolder(taskId, worktreesRoot)` | For a pre-numeric-scheme task whose `worktree_path` was already cleared by a Done move, recover and persist its original directory name from the newest `sessions.cwd`. Accepts only a direct child of `worktreesRoot`, so a project that is itself checked out at a worktree path cannot claim the enclosing worktree's name |
 | `move(input, provenance)` | Transactional move: shift positions in old and new swimlanes, update task, and write the `task_moves` row in the same transaction. `provenance` (`{ origin, reason?, ownerRequested? }`) is required, so no caller moves a task without saying who moved it; a reorder within the column records nothing |
@@ -66,7 +70,7 @@ Operates on a per-project DB.
 | `unarchive(id, targetSwimlaneId, position)` | Clear `archived_at`, move to target swimlane and position |
 | `clearArchived(id)` | Clear `archived_at` WITHOUT moving the task. The exact inverse of `archive(id)`, used by `task-move`s move-out-of-Done path, which has already placed the row and would fight `move()`s sibling reordering if it re-ran the placement |
 | `listArchived()` | All archived tasks ordered by `archived_at` DESC |
-| `listArchivedPreview(limit)` | The newest `limit` archived tasks plus the total archived count; cheap hydration for the Done column (full list loads lazily via `listArchived`) |
+| `listArchivedPreview(limit)` | The newest `limit` archived tasks, the total archived count, and `olderLabelCounts`: how many of the archived tasks it left out carry each label, as `[label, count]` pairs. Cheap hydration for the Done column (full list loads lazily via `listArchived`), and what keeps a label that is only on older Done cards in the Labels popover and the suggestions |
 | `countAll()` | Bare `COUNT(*)` over every task, active and archived. For a caller that needs only the number: `list()` materializes every row plus the attachment-count join just to take `.length` |
 | `countArchived()` | Bare `COUNT(*)` over archived tasks, the `listArchived()` counterpart of `countAll()`. `kangentic_list_columns` and `kangentic_get_column_detail` call it to report the done column's completed count (`kangentic_board_summary` prints the same number from the `listArchived()` it already loads for its label tally). A project-wide count stands in for one lane's because `archive()` has a single caller, the move-to-Done branch in `ipc/handlers/task-move.ts`, which runs only once the task's `swimlane_id` is the `role = 'done'` lane |
 | `delete(id)` | Hard delete with position shift in the owning swimlane. Deletes the task's `session_messages_sent` rows first, held ones included, in the same transaction, without relying on the cascade |
@@ -253,7 +257,7 @@ Operates on a per-project DB.
 | `listAllSessionIds()` | Get all distinct session record IDs (for stale session directory cleanup) |
 | `updateGitStats(id, stats)` | Update `lines_added`, `lines_removed`, `files_changed` for a single session record, unconditionally. |
 | `markLaunchFailed(id)` | Stamp `launch_failed_at` on a launch found never to have started. A fresh launch is stamped by the `agent-never-started` and `agent-start-refused` listeners under the task lock, before the PTY goes down, and by the `exit` listener's park of a launch whose shell died before its typed line ran (`parkExitedLaunch`). A resume whose CLI named a missing conversation, with no turns in its lineage, is stamped by `markResumeMiss` (`ipc/helpers/resume-miss.ts`) after the pause lands. A record on an SSH host is never stamped there: it answers `host_retry` and keeps its retry, whose resume check asks the host. |
-| `markAgentNeverRan(id)` | Stamp `agent_never_ran_at` on the record whose fresh launch minted its agent session id and ended, or waits queued, with its CLI never run. Writes only a row with an id no other row of its task holds and no stamp yet, so a resume is never stamped and a second call keeps the first time. True when it wrote. |
+| `markAgentNeverRan(id)` | Stamp `agent_never_ran_at` on the record whose fresh launch minted its agent session id and ended, or waits queued, with its CLI never run, or ended with its agent never seen and no transcript of it found. Writes only a row with an id no other row of its task holds and no stamp yet, so a resume is never stamped and a second call keeps the first time. True when it wrote. |
 | `clearAgentNeverRan(id)` | Take `agent_never_ran_at` off a queued record as it is promoted to running (`promoteRecord`). |
 | `markConversationMissing(id)` | Stamp `conversation_missing_at` on a resume whose CLI named a missing conversation that had turns, when every transcript path its lineage recorded is confirmed missing. Called by `markResumeMiss` (`ipc/helpers/resume-miss.ts`) under the task lock, after the pause lands. |
 | `markPromptOwed(id, swimlaneId)` | Stamp `prompt_owed_swimlane_id` on a queued resume whose command carries its column's message. Writes only a `queued` row with a non-empty `prompt`. True when it wrote. |
@@ -407,12 +411,12 @@ Operates on a per-project DB. What each Design agent session spent (#1449), in t
 
 ## DesignGuideDeliveryRepository
 
-Operates on a per-project DB. Which design guide each conversation already has, in the [`design_guide_deliveries` table](session-tables.md#design_guide_deliveries-table), so the guide is sent once and again only when it changed.
+Operates on a per-project DB. Which conversations already have the design guide, in the [`design_guide_deliveries` table](session-tables.md#design_guide_deliveries-table), so the guide is sent once per conversation, read through `hasGuide`.
 
 | Method | Description |
 |--------|-------------|
-| `guideHashFor(conversationId)` | The hash of the guide the conversation has, or null |
-| `record(conversationId, guide, now?)` | Upsert the guide's hash for a conversation, and prune rows older than 30 days (`GUIDE_DELIVERY_KEPT_MS`) |
+| `hasGuide(conversationId)` | Whether the conversation has a guide, whichever text it was |
+| `record(conversationId, guide, now?)` | Upsert the conversation's row with the guide's hash, and prune rows older than 30 days (`GUIDE_DELIVERY_KEPT_MS`) |
 | `forget(conversationId)` | Drop the row, when the conversation compacted or the message that carried the guide never went in |
 
 ## DevPortRepository

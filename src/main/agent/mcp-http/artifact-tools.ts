@@ -1,25 +1,26 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
-import { callHandler, withProject, PROJECT_SELECTOR_DESCRIPTION } from './handler-helpers';
+import { appendNoticeLine, callHandler, withProject, PROJECT_SELECTOR_DESCRIPTION } from './handler-helpers';
 import { ALWAYS_LOADED_META, READ_ONLY_ANNOTATIONS, MUTATING_ANNOTATIONS } from './annotations';
 import type { AutomationConfigReader } from './browser-tools';
 import type { RequestResolver } from './project-resolver';
 import { kitFromPane, originalFromPane } from '../../artifacts/local/pane-original';
 import { FRAGMENT_NAME } from '../../artifacts/local/design-kit';
 import { MAX_KIT_FRAGMENTS } from '../../artifacts/local/page-serializer';
+import { MAX_STEPS, MAX_STEP_PICTURES, MAX_STEP_WAIT_MS, MAX_TOTAL_WAIT_MS } from '../../artifacts/local/motion-steps';
 import type { OriginalInput } from '../../artifacts/local/artifact-originals';
 import { writeBrowserCaptureFile, type CaptureDelivery } from './browser-capture-file';
 import {
-  NOTES_FOR_EVALUATION_PARAMETER, artifactToolTexts, notesDescription, type DesignRole,
+  NOTES_FOR_EVALUATION_PARAMETER, artifactToolTexts, designGuideDescription, notesDescription, type DesignRole,
 } from '../../artifacts/design-roles';
 
 const TASK_ID_DESCRIPTION = 'Task id or #number. Omit to use the task this session belongs to.';
 
-/** What the Original tool needs to read the caller's own Browser pane. */
+/** What the Original tool needs to read the caller's own browser. */
 export interface ArtifactPaneDependencies {
   /** The project this connection is bound to, whose panes alone the caller reads. */
   projectId: string;
-  /** The caller's task id, or its Command Terminal's owner key (`callerBrowserOwner`). */
+  /** The caller's task id, its Command Terminal's owner key, or its Design agent key (`callerBrowserOwner`). */
   browserOwner: string | undefined;
   getAutomationConfig: AutomationConfigReader;
   /** The caller's capture folder inside its working directory, where a picture is written. */
@@ -83,14 +84,14 @@ export function registerArtifactTools(
   server.registerTool(
     'kangentic_artifact_original',
     {
-      description: (routing ? `${routing.originalLead} ` : '') + 'Save the app as it is now as a new artifact\'s Original, the page a design starts from. With no path it saves the page open in your Browser pane, so open the app\'s page there first. For an app with no web page, pass path to a screenshot you took of it. '
+      description: (routing ? `${routing.originalLead} ` : '') + 'Save the app as it is now as a new artifact\'s Original, the page a design starts from. With no path it saves the page open in your browser, so open the app\'s page there first (kangentic_browser_open_pane). For an app with no web page, pass path to a screenshot you took of it. '
         + 'A picture the owner pasted or attached is a reference for what they want. It is never the Original. '
         + 'Then copy the Original into the folder this answers with, change the copy, and save it with kangentic_artifact_save and this artifactId. '
-        + 'For another screen of a canvas you already have, pass that artifactId: the page in your Browser pane is written into the drawing folder as one more board file, no artifact is made, and the answer gives the canvas.json entry to add.',
+        + 'For another screen of a canvas you already have, pass that artifactId: the page in your browser is written into the drawing folder as one more board file, no artifact is made, and the answer gives the canvas.json entry to add.',
       inputSchema: z.object({
-        path: z.string().max(4000).optional().describe('Absolute path where you run, of a screenshot of the app (.png, .jpg, .webp or .gif). Omit to save the page in your Browser pane.'),
+        path: z.string().max(4000).optional().describe('Absolute path where you run, of a screenshot of the app (.png, .jpg, .webp or .gif). Omit to save the page in your browser.'),
         name: z.string().max(200).optional().describe('A short title, not the page\'s heading: two to four words in sentence case that a person finds it by on the card, like "Pricing page". 40 characters at most. Omit to use the page\'s title when that is short enough. With artifactId it is the board\'s title, and its file is named after it.'),
-        artifactId: z.string().max(80).optional().describe('An artifact of this task you are drawing. The page in your Browser pane is added to its drawing folder as another board and no new artifact is made. Takes no path.'),
+        artifactId: z.string().max(80).optional().describe('An artifact of this task you are drawing. The page in your browser is added to its drawing folder as another board and no new artifact is made. Takes no path.'),
         taskId: z.string().max(80).optional().describe(TASK_ID_DESCRIPTION),
         project: z.string().optional().describe(PROJECT_SELECTOR_DESCRIPTION),
       }),
@@ -98,6 +99,7 @@ export function registerArtifactTools(
     },
     async ({ path, name, artifactId, taskId, project }) => withProject(resolver, project, async (projectContext) => {
       let capturedOriginal: OriginalInput | undefined;
+      let captureNote: string | undefined;
       if (path === undefined || path.trim() === '') {
         const captured = await originalFromPane({
           projectId: pane.projectId,
@@ -106,9 +108,10 @@ export function registerArtifactTools(
           config: pane.getAutomationConfig(),
         });
         if (!captured.ok) return { content: [{ type: 'text' as const, text: captured.error.detail }], isError: true };
-        capturedOriginal = captured.data;
+        ({ captureNote, ...capturedOriginal } = captured.data);
       }
-      return callHandler('artifact_original', { path, name, artifactId, taskId }, { ...projectContext, designRole, callerTaskId, callerSessionId, capturedOriginal }, 'Failed to save the Original');
+      const result = await callHandler('artifact_original', { path, name, artifactId, taskId }, { ...projectContext, designRole, callerTaskId, callerSessionId, capturedOriginal }, 'Failed to save the Original');
+      return captureNote ? appendNoticeLine(result, captureNote) : result;
     }),
   );
 
@@ -116,9 +119,9 @@ export function registerArtifactTools(
   server.registerTool(
     'kangentic_artifact_kit',
     {
-      description: (routing ? `${routing.kitLead} ` : '') + 'Capture the page open in your Browser pane into the project\'s design kit, the app\'s own stylesheet and markup that a real drawing is built from. Open the app there first, served from the current code and never an old build. '
+      description: (routing ? `${routing.kitLead} ` : '') + 'Capture the page open in your browser into the project\'s design kit, the app\'s own stylesheet and markup that a real drawing is built from. The page must be served from the current code, never an old build. Open the app\'s page first (kangentic_browser_open_pane), unless Kangentic told you it serves this task\'s worktree: this tool then opens that page for you. '
         + 'The kit is kept per build of the app, so a later canvas starts from it: each capture adds the page, its stylesheets and the fragments you name to that build\'s kit, and never touches another build\'s. '
-        + 'With no page open it copies the project\'s saved kit as it is and says how old it is and whether it is from this task\'s branch. '
+        + 'With no page to capture it copies the project\'s saved kit as it is and says how old it is and whether it is from this task\'s branch. '
         + 'It is copied into your drawing folder: kit/styles.css and kit/assets/ for boards to link, and kit-markup/ with the page and each fragment, one tag per line. The answer lists the files and their sizes, never their contents: read them by search, never whole.',
       inputSchema: z.object({
         fragments: z.record(z.string(), z.string().min(1).max(400)).optional()
@@ -144,8 +147,12 @@ export function registerArtifactTools(
         browserOwner: pane.browserOwner,
         config: pane.getAutomationConfig(),
       }, picks.map((pick) => pick.selector));
-      const capturedKit = read.ok ? { ok: true as const, ...read.data } : { ok: false as const, detail: read.error.detail };
-      return callHandler('artifact_kit', { picks, taskId }, { ...projectContext, designRole, callerTaskId, callerSessionId, capturedKit }, 'Failed to capture the design kit');
+      const captureNote = read.ok ? read.data.captureNote : undefined;
+      const capturedKit = read.ok
+        ? { ok: true as const, url: read.data.url, kit: read.data.kit }
+        : { ok: false as const, detail: read.error.detail };
+      const result = await callHandler('artifact_kit', { picks, taskId }, { ...projectContext, designRole, callerTaskId, callerSessionId, capturedKit }, 'Failed to capture the design kit');
+      return captureNote ? appendNoticeLine(result, captureNote) : result;
     }),
   );
 
@@ -196,6 +203,7 @@ export function registerArtifactTools(
         + 'Pass file to picture one HTML file as a board of its own, whether or not canvas.json lists it. '
         + 'Pass selector to cut it to the element a CSS selector finds on the board, or crop for a box in the board\'s own pixels; omit both for the whole board. It writes a file in a Kangentic captures folder inside your working directory, saves no artifact and never touches the clipboard. '
         + 'The reply names any frame on the board that did not load. '
+        + 'Pass steps to check a live prototype\'s motion: it clicks, scrolls, waits and takes a picture at each picture step, in a hidden page with the board\'s loops playing, and saves one file per picture. '
         + 'Use it to check your own drawing, and for a PR, an issue or a review that needs a picture of the design.',
       inputSchema: z.object({
         artifactId: z.string().max(40).optional().describe('A saved artifact, from kangentic_artifact_list. Pass this or path, not both.'),
@@ -206,13 +214,17 @@ export function registerArtifactTools(
         width: z.number().int().optional().describe('With file: the width to draw it at, in pixels. Omit for the width canvas.json gives the file, or 1280 when it lists none.'),
         selector: z.string().max(500).optional().describe('A CSS selector on the board, like "#pricing .plan-card". The picture is cut to the first element it finds.'),
         crop: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).optional().describe('A box in the board\'s own pixels, its top left at 0, 0.'),
+        // Each step is checked by motionStepsOf, so a wrong one is refused by its number, not by the schema.
+        steps: z.array(z.unknown()).optional().describe(
+          `Up to ${MAX_STEPS} steps run in order on the board: { "click": "<selector>" }, { "wheel": { "deltaY": 400, "selector"?: "<selector>", "deltaX"?: 0, "shiftKey"?: false } }, { "wait": ms } (up to ${MAX_STEP_WAIT_MS} each, ${MAX_TOTAL_WAIT_MS} in all) and { "picture": "<label>" } (up to ${MAX_STEP_PICTURES}). selector or crop cuts every picture. The answer shows every picture side by side.`,
+        ),
         taskId: z.string().max(80).optional().describe(TASK_ID_DESCRIPTION),
         project: z.string().optional().describe(PROJECT_SELECTOR_DESCRIPTION),
       }),
       annotations: READ_ONLY_ANNOTATIONS,
       ...drawingMeta,
     },
-    async ({ artifactId, path: sourcePath, version, board, file, width, selector, crop, taskId, project }) => withProject(resolver, project, (ctx) => callHandler('artifact_picture', {
+    async ({ artifactId, path: sourcePath, version, board, file, width, selector, crop, steps, taskId, project }) => withProject(resolver, project, (ctx) => callHandler('artifact_picture', {
       artifactId,
       path: sourcePath,
       version,
@@ -221,6 +233,7 @@ export function registerArtifactTools(
       width,
       selector,
       crop,
+      steps,
       taskId,
     }, {
       ...ctx,
@@ -318,5 +331,29 @@ export function registerArtifactTools(
       taskId,
       forEvaluation,
     }, { ...ctx, designRole, callerTaskId, callerSessionId }, 'Failed to relay the notes')),
+  );
+
+  // --- kangentic_design_guide ---
+  server.registerTool(
+    'kangentic_design_guide',
+    {
+      description: designGuideDescription(designRole, callerTaskId !== null),
+      inputSchema: z.object({
+        action: z.enum(['read', 'add', 'replace', 'drop']).describe('What to do with the guide.'),
+        rule: z.string().max(8000).optional().describe('For add and replace, the whole rule as one paragraph an agent that never saw the note can follow. 1,200 characters at most.'),
+        target: z.string().max(2000).optional().describe('For replace and drop, the opening words of the rule to change, enough to match only that one.'),
+        summary: z.string().max(400).optional().describe('For every change, what it says in one line of 60 characters at most, like "Recommended option first". The owner reads it in a notification.'),
+        noteId: z.string().max(40).optional().describe('The id of the owner\'s note the change comes from, as the message that brought the notes gives it. A Command Terminal passes none.'),
+      }),
+      annotations: MUTATING_ANNOTATIONS,
+      ...drawingMeta,
+    },
+    async ({ action, rule, target, summary, noteId }) => withProject(resolver, undefined, (ctx) => callHandler('design_guide', {
+      action,
+      rule,
+      target,
+      summary,
+      noteId,
+    }, { ...ctx, designRole, callerTaskId, callerSessionId }, 'Failed to change the design guide')),
   );
 }

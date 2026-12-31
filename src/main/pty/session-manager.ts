@@ -39,6 +39,9 @@ import type { CliChildProcess, OffMainCliOptions } from '../utility-process/off-
 /** How long before the quit drain's deadline the pty host gives up waiting
  *  for exits and exits itself, so main never stops waiting first. */
 const HOST_EXIT_MARGIN_MS = 200;
+
+/** How long a terminal its host says is gone has for its own exit to arrive, behind the session's last hook records. */
+const GONE_TERMINAL_EXIT_WAIT_MS = 2_000;
 import { FirstOutputTracker } from './lifecycle/first-output-tracker';
 import { AGENT_READY_CEILING_MS, AGENT_START_CEILING_MS } from './lifecycle/agent-output-tracker';
 import { disposeAdapterAttachment, releaseCommandHold, removeAdapterHooks } from './lifecycle/adapter-lifecycle';
@@ -49,12 +52,12 @@ import { SessionRegistry, toSession, filterCacheByProject, isSyntheticSessionEve
 import { AgentBatchShimUnresolvedError, AgentStartRefusedError } from './spawn/pty-spawn';
 import type { RemoteHostRequest, RemoteSessionRoute } from '../remote/protocol/messages';
 import type { RemoteSessionRelay } from '../remote/remote-session-relay';
-import type { LiveSpawnRefusalSettler } from '../remote/live-spawn-refusal';
+import type { LetGoTerminal, LiveSpawnRefusalSettler } from '../remote/live-spawn-refusal';
 import type { WriteOrigin } from './prompt-draft-ledger';
 import type { RendererPort } from './host/protocol';
 import type { ScrollbackInvokeResult } from '../../shared/pty/pty-port-protocol';
 import { recordTerminalTrace, traceTerminal } from './terminal-trace';
-import { InProcessPtyHostTransport, PTY_HOST_LOST_EXIT_CODE, PtyHostClient, type PtyHostTransport } from './host/pty-host-client';
+import { InProcessPtyHostTransport, PTY_HOST_LOST_EXIT_CODE, PtyHostClient, type PtyHandle, type PtyHostTransport, type RemotePty } from './host/pty-host-client';
 import type {
   HostExecRequest,
   HostExecResult,
@@ -115,6 +118,9 @@ import {
   isIdentifiedFailureClass,
   isLaunchRetryPointless,
   launchNeverStarted,
+  launchOwesAgentSign,
+  launchRetryReporterOf,
+  launchShowedNoAgent,
   launchTagsOf,
   logLaunchStep,
   noteSessionIdCaptureWindowPassed,
@@ -126,9 +132,12 @@ import {
   reportStalledStart,
   launcherTag,
   stoppedBeforeShellsUsualLine,
+  typedLineUnseen,
   type LaunchEndedBy,
   type LaunchOutputClass,
   type LaunchOutputReader,
+  type LaunchRetryOutcome,
+  type LaunchRetryTag,
   type LaunchStage,
   type LaunchTags,
   type SessionLaunchFailure,
@@ -193,9 +202,18 @@ const ALT_SCREEN_POLL_MS = 100;
 const STARTUP_DRAWN_IDLE_MS = 600;
 const STARTUP_DRAWN_CAP_MS = 5_000;
 /**
+ * How long after its SessionStart an agent judged fullscreen may still enter the alternate
+ * screen (`awaitInputReady`). Measured on Claude 2.1.358: at most 560 ms after the hook, and
+ * usually before it. The rest is room for a slow computer.
+ */
+const LATE_ALT_SCREEN_MS = 5_000;
+/** How often `awaitInputReady` reads the screen of an agent that started outside the alternate screen. */
+const CLASSIC_SCREEN_READ_MS = 1_000;
+/**
  * How long `hasAgentLeft` waits for the process of a launch whose agent has not
  * reported itself, and how often it looks. The launch line runs the agent within
- * a second or so, and Windows may scan the program first.
+ * a second or so, and Windows may scan the program first. `awaitLateLaunchLine`
+ * looks as often while a slow shell has not run that line.
  */
 const AGENT_PROCESS_WAIT_MS = 5_000;
 const AGENT_PROCESS_POLL_MS = 250;
@@ -565,7 +583,7 @@ const MOBILE_USABLE_MIN_ROWS = 20;
  *
  * Past this grace a launch whose agent showed it ran is judged on the process
  * tree alone. One that never showed it is judged here only when its output
- * already names a cause; otherwise it waits for `AGENT_START_CEILING_MS`. A
+ * already names a cause; otherwise it waits for `launchStartBoundMs`. A
  * shell still in its profile shows the same empty tree as an agent that left,
  * and on one install a Windows PowerShell profile held every board launch past
  * this grace, so each was paused and retried with its line still waiting
@@ -575,6 +593,25 @@ const MOBILE_USABLE_MIN_ROWS = 20;
  * safer signal than a first-output timeout.
  */
 const AGENT_SPAWN_GRACE_MS = 30_000;
+
+/**
+ * How long a launch gets to show its agent once the shell has run its typed
+ * line. It matters only for a line that ran late: one that ran in the first
+ * minute is judged at `AGENT_START_CEILING_MS` as before.
+ *
+ * A slow Windows PowerShell ran the line 100 s after the spawn, and the launch
+ * was judged at 124 s with nothing shown yet, then paused and started again. The
+ * retry showed its agent 9 s after its own line (Sentry DESKTOP-2E on 0.74.0).
+ * `AGENT_SPAWN_GRACE_MS` would have given that launch 6 s more. This is 2.5
+ * times the silence it had shown and over 6 times what the retry took. It covers
+ * only the time to a live process, since the sweep leaves a shell with one alone.
+ *
+ * It is also longer than `launchOutputCheckIntervalMs` ever is by the ceiling
+ * (45 s), so a read owed at the ceiling comes before the launch is judged. A read
+ * made after the ceiling waits longer, so output past it can go unread until the
+ * launch report reads it.
+ */
+const LATE_LINE_START_GRACE_MS = 60_000;
 
 /**
  * The shortest wait before the start bound reads a pending launch's output
@@ -604,6 +641,24 @@ function launchStartedAtMs(session: ManagedSession): number | null {
 function launchElapsedMs(session: ManagedSession): number | null {
   const startedAtMs = launchStartedAtMs(session);
   return startedAtMs === null ? null : Date.now() - startedAtMs;
+}
+
+/**
+ * When a launch that shows no sign of its agent is judged, in ms from its spawn:
+ * the later of `AGENT_START_CEILING_MS` and `LATE_LINE_START_GRACE_MS` after the
+ * shell ran its typed line. Every place that asks "is this launch's bound up" asks
+ * here. It moves when the line runs, so a timer armed for it asks again as it fires.
+ *
+ * A line stamped at or past the ceiling moves nothing. `AgentOutputTracker` counts
+ * from the first chunk, so a stamp can land just after the launch was judged.
+ * `noteTypedLineRan` leaves the same lines out.
+ */
+function launchStartBoundMs(session: ManagedSession): number {
+  const startedAtMs = launchStartedAtMs(session);
+  if (startedAtMs === null || typeof session.agentOutputAt !== 'number') return AGENT_START_CEILING_MS;
+  const lineRanAfterMs = session.agentOutputAt - startedAtMs;
+  if (lineRanAfterMs >= AGENT_START_CEILING_MS) return AGENT_START_CEILING_MS;
+  return Math.max(AGENT_START_CEILING_MS, lineRanAfterMs + LATE_LINE_START_GRACE_MS);
 }
 
 /**
@@ -693,7 +748,8 @@ export class SessionManager extends EventEmitter {
    * Sessions whose agent draws its input box in the alternate screen
    * (`spawn({ inputInAlternateScreen })`). Until the TUI enters it, any screen
    * on show is one the agent draws first, so `awaitInputReady` holds a
-   * background paste back.
+   * background paste back. It takes a session out once the agent reported its
+   * start and never entered that screen, since its renderer was misjudged.
    */
   private readonly inputInAlternateScreen = new Set<string>();
   /**
@@ -1021,6 +1077,7 @@ export class SessionManager extends EventEmitter {
         // permission prompt is the same turn and must not move its anchor.
         if (activity === 'idle') this.idleTranscriptAnchors.set(sessionId, this.sampleTranscriptPosition(sessionId));
         if (isActive(activity)) this.releaseTurnStop(sessionId);
+        this.timeDesignAgentTurn(sessionId, activity);
         this.emit('activity', sessionId, activity, this.withStoppedMark(sessionId, reason));
       },
       // A separate event, not 'activity', and that separation is load-bearing
@@ -1112,7 +1169,10 @@ export class SessionManager extends EventEmitter {
           hookSession.agentHookObservedAt ??= Date.now();
           const synthetic = isSyntheticSessionEvent(event);
           if (!synthetic) hookSession.agentOwnEventAt ??= Date.now();
-          this.noteAgentRan(hookSession, synthetic ? 'synthetic_event' : 'hook');
+          // A stand-in made before the shell ran the typed line is no agent yet, for an
+          // adapter that reports its start. It counts when that line runs (`agentOutput`).
+          if (!synthetic) this.noteAgentRan(hookSession, 'hook');
+          else if (!launchOwesAgentSign(hookSession)) this.noteAgentRan(hookSession, 'synthetic_event');
         }
         if (event.type === EventType.Prompt) {
           this.tookPrompt.add(sessionId);
@@ -1120,7 +1180,12 @@ export class SessionManager extends EventEmitter {
           // tracker pushes that for a session's first frame, and the session-id
           // report counts a capture from this moment (Sentry DESKTOP-4C).
           const promptSession = event.detail === PromptReason.PtyActivity ? undefined : this.registry.get(sessionId);
-          if (promptSession) promptSession.promptObservedAt ??= Date.now();
+          if (promptSession) {
+            promptSession.promptObservedAt ??= Date.now();
+            // It took a prompt, so the person is past the screen its start stopped at, and typed
+            // to it there rather than sending from the view.
+            this.setStartStalled(sessionId, false);
+          }
         }
         this.noteCommandTerminalAgentEvent(sessionId, event);
         this.emit('event', sessionId, event);
@@ -1314,9 +1379,10 @@ export class SessionManager extends EventEmitter {
       },
       isSessionRunning: (sessionId) => this.registry.get(sessionId)?.status === 'running',
       getSessionRootPid: (sessionId) => {
+        // Null for a PTY on a remote host: it has no pid here (#913), so the watcher lists no tree for
+        // it and still reads its transcript (#1387). Undefined only for a session with no PTY.
         const session = this.registry.get(sessionId);
-        // A PTY on a remote host has no pid here, so the watcher has no tree to list (#913).
-        return session?.pty?.pid ?? undefined;
+        return session?.pty ? session.pty.pid : undefined;
       },
       resolveBackgroundShellOutputFile: (sessionId, shellId) => {
         const session = this.registry.get(sessionId);
@@ -1510,6 +1576,8 @@ export class SessionManager extends EventEmitter {
       case 'promptDraft':
         if (event.draft === null) this.promptDraftMirror.delete(event.sessionId);
         else this.promptDraftMirror.set(event.sessionId, event.draft);
+        // An SSH host's older program does not say. Typed text most often leaves the prompt by Enter.
+        if (event.draft === null && event.sent !== false) this.noteDesignAgentMessage(event.sessionId);
         return;
       case 'userInput':
         // A renderer types on its own port to the host, so main hears of a
@@ -1579,6 +1647,10 @@ export class SessionManager extends EventEmitter {
           launchedSession.agentOutputAt = Date.now();
           logLaunchStep(launchedSession, 'typed_line_ran');
           noteTypedLineRan(launchedSession);
+          // The stand-in kept back above counts from here, so whoever waits on it is told.
+          if (launchedSession.reportsAgentStart === true && typeof launchedSession.agentHookObservedAt === 'number') {
+            this.noteAgentRan(launchedSession, 'synthetic_event');
+          }
         }
         this.markAgentReady(event.sessionId);
         return;
@@ -1637,6 +1709,12 @@ export class SessionManager extends EventEmitter {
           });
         }
         return;
+      case 'programStatus': {
+        // Kept for the launch and session-id reports only. It is no sign of work and moves nothing else.
+        const session = this.registry.get(event.sessionId);
+        if (session) session.programStatus = event.facts;
+        return;
+      }
       case 'trace':
         recordTerminalTrace(event.sessionId, event.event, event.detail, event.ts, 'pty-host');
         return;
@@ -1773,6 +1851,61 @@ export class SessionManager extends EventEmitter {
   liveRemotePtys(hostId: string): RemoteSessionRoute[] {
     return this.host.liveRemotePtys(hostId);
   }
+
+  /**
+   * The terminals on one SSH host this app has let go of and has not heard the exit of (Sentry DESKTOP-6S), with
+   * what is known of their kill. Told by the PTY handle: no registry row has it as its `pty`, and no spawn or
+   * take-back is under way for its session, whose handle exists before its row does.
+   */
+  letGoRemoteTerminals(hostId: string): Map<string, LetGoTerminal> {
+    const letGo = new Map<string, LetGoTerminal>();
+    for (const handle of this.letGoRemoteHandles(hostId)) {
+      letGo.set(handle.sessionId, { killSentAtMs: handle.killSentAtMs, parked: this.deferredKills.isParked(handle) });
+    }
+    return letGo;
+  }
+
+  private letGoRemoteHandles(hostId: string): RemotePty[] {
+    const inUse = new Set<PtyHandle>();
+    for (const session of this.registry.values()) {
+      if (session.pty) inUse.add(session.pty);
+    }
+    // A cancelled spawn stays in flight until its terminal exits. That terminal has been killed, so it is let go of too.
+    const isStarting = (sessionId: string): boolean => {
+      const inFlight = this.spawnsInFlight.get(sessionId);
+      return inFlight !== undefined && !(inFlight.cancelled && inFlight.abandonedPtyExit !== null);
+    };
+    // Its session holding a newer PTY counts as in use too: a hangup names the session, and would reach that one.
+    return this.host.liveRemoteHandles(hostId).filter((handle) => !inUse.has(handle) && !this.registry.get(handle.sessionId)?.pty
+      && !isStarting(handle.sessionId) && !this.adoptionsInFlight.has(handle.sessionId));
+  }
+
+  /** Send the ordinary kill to a terminal this app let go of without one. */
+  killLetGoRemoteTerminal(hostId: string, sessionId: string): void {
+    for (const handle of this.letGoRemoteHandles(hostId)) {
+      if (handle.sessionId === sessionId && !this.deferredKills.isParked(handle)) safeKillPty(handle);
+    }
+  }
+
+  /**
+   * The host says a terminal this app let go of is gone. Its exit is settled here when none is delivered within
+   * `GONE_TERMINAL_EXIT_WAIT_MS`: the host counts a terminal gone before it sends the exit, and an exit settled
+   * ahead of the session's last hook records would lose them.
+   */
+  settleGoneRemoteTerminal(hostId: string, sessionId: string, exitCode: number | null): void {
+    for (const handle of this.letGoRemoteHandles(hostId)) {
+      if (handle.sessionId !== sessionId || this.goneTerminalTimers.has(handle)) continue;
+      const timer = setTimeout(() => {
+        this.goneTerminalTimers.delete(handle);
+        // Not one that exited meanwhile, or that a session took back into use.
+        if (this.letGoRemoteHandles(hostId).includes(handle)) this.host.settleGoneRemoteHandle(handle, exitCode);
+      }, GONE_TERMINAL_EXIT_WAIT_MS);
+      timer.unref();
+      this.goneTerminalTimers.set(handle, timer);
+    }
+  }
+
+  private readonly goneTerminalTimers = new Map<RemotePty, NodeJS.Timeout>();
 
   /** Run a one-shot child process in the pty host (`off-main-exec.ts`). */
   execInPtyHost(request: HostExecRequest, timeoutMs: number): Promise<HostExecResult> {
@@ -1926,23 +2059,63 @@ export class SessionManager extends EventEmitter {
    * nothing can tell its input box apart. For one that does, true once its TUI
    * is in the alternate screen, so a paste never lands in a screen the agent
    * shows first (Claude's approval of a new project MCP server), or once it
-   * has taken a prompt, which puts it past every such screen. The second
-   * matters for a launch judged fullscreen that draws classic: a renderer
-   * variable set only in the user's shell profile reaches the agent but not
-   * Kangentic, and that agent never enters the alternate screen. A queued
-   * session has no PTY yet and is about to start, so the wait holds through
-   * its promotion rather than reading it as gone.
+   * has taken a prompt, which puts it past every such screen.
+   *
+   * A launch judged fullscreen can still draw classic, and that agent never
+   * enters the alternate screen. A renderer variable set only in the user's
+   * shell profile does that, since it reaches the agent but not Kangentic. Its SessionStart tells it
+   * apart. Measured on Claude 2.1.358 with
+   * `scripts/probe-claude-startup-screens.js`, on both renderers: the hook did
+   * not run while the trust prompt, the bypass warning, a new MCP server's
+   * approval, an external import, a settings error or an unapproved API key was
+   * on screen. The hook alone does not mean classic, since a fullscreen start
+   * twice entered the alternate screen after it. So the wait also gives it
+   * `LATE_ALT_SCREEN_MS`, and reads the screen for a prompt that opens after the
+   * hook (Claude's account prompt). An agent that has exited and left its shell
+   * open looks the same, so the wait also turns down one that entered the
+   * alternate screen before, announced its end, or is gone from the process
+   * tree. The session then leaves
+   * `inputInAlternateScreen`, so `awaitStartupDrawn` waits for its drawing. This
+   * wait does not ask for quiet output itself: Claude's idle screen can animate,
+   * and that wait has a cap.
+   *
+   * A queued session has no PTY yet and is about to start, so the wait holds
+   * through its promotion rather than reading it as gone.
    */
   async awaitInputReady(sessionId: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     if (!this.inputInAlternateScreen.has(sessionId)) return true;
     const deadline = Date.now() + timeoutMs;
+    let nextScreenReadAt = 0;
     for (;;) {
       if (this.inAltScreen.get(sessionId) === true || this.tookPrompt.has(sessionId)) return true;
       const session = this.registry.get(sessionId);
       if (!session || (session.status !== 'queued' && !session.pty)) return false;
+      if (Date.now() >= nextScreenReadAt && this.startedOutsideAltScreen(session)) {
+        nextScreenReadAt = Date.now() + CLASSIC_SCREEN_READ_MS;
+        const isAtClassicInputBox = await this.automatedKeysScreenBlocker(sessionId) === null && !await this.hasAgentLeft(sessionId);
+        // Read again: the agent can have ended, or entered the alternate screen, during those reads.
+        const current = this.registry.get(sessionId);
+        if (isAtClassicInputBox && current?.pty && this.startedOutsideAltScreen(current)) {
+          this.inputInAlternateScreen.delete(sessionId);
+          return true;
+        }
+      }
       if (signal?.aborted || Date.now() >= deadline) return false;
       await new Promise<void>((resolve) => setTimeout(resolve, ALT_SCREEN_POLL_MS));
     }
+  }
+
+  /**
+   * Whether the agent reported its start long enough ago to have entered the
+   * alternate screen by now, never did, and has not said it ended. One that
+   * entered it and is out of it again has likely exited, and a paste would run
+   * in the shell it left.
+   */
+  private startedOutsideAltScreen(session: ManagedSession): boolean {
+    const startedAt = session.agentStartObservedAt;
+    return typeof startedAt === 'number' && Date.now() - startedAt >= LATE_ALT_SCREEN_MS
+      && session.altScreenEnteredAt === undefined
+      && typeof session.agentAnnouncedEndAt !== 'number';
   }
 
   /**
@@ -2065,21 +2238,31 @@ export class SessionManager extends EventEmitter {
    * Where the sweep cannot judge a session (`canTreeJudgeAgent`), a launch that
    * never started would otherwise never be noticed. A timer sees it instead, and
    * only reports: it pauses nothing, because nothing here saw the agent gone.
+   * A line the shell ran late moves the bound (`launchStartBoundMs`), so the
+   * timer waits out what is left of it.
    */
   private armUnjudgedLaunchCheck(sessionId: string): void {
     const session = this.registry.get(sessionId);
     if (!session?.agentParser || this.canTreeJudgeAgent(session)) return;
     if (!launchNeverStarted(session)) return;
-    const timer = setTimeout(() => {
-      if (this.registry.get(sessionId) !== session) return;
-      if (session.status !== 'running' || session.pty === null) return;
-      if (this.isHiddenUntilAdopted(sessionId) || !launchNeverStarted(session)) return;
-      // A host's hooks wait on the host while its link is down, so a healthy
-      // agent there shows no evidence it ran. Its silence is the link's.
-      if (this.isOnHostWithLinkDown(session)) return;
-      this.reportLaunchOf(session, 'never_started', { extraTags: { judge: 'timer' } });
-    }, AGENT_START_CEILING_MS);
-    if (typeof timer.unref === 'function') timer.unref();
+    const arm = (delayMs: number): void => {
+      const timer = setTimeout(() => {
+        if (this.registry.get(sessionId) !== session) return;
+        if (session.status !== 'running' || session.pty === null) return;
+        if (this.isHiddenUntilAdopted(sessionId) || !launchNeverStarted(session)) return;
+        const remainingMs = launchStartBoundMs(session) - (launchElapsedMs(session) ?? Infinity);
+        if (remainingMs > 0) {
+          arm(remainingMs);
+          return;
+        }
+        // A host's hooks wait on the host while its link is down, so a healthy
+        // agent there shows no evidence it ran. Its silence is the link's.
+        if (this.isOnHostWithLinkDown(session)) return;
+        this.reportLaunchOf(session, 'never_started', { extraTags: { judge: 'timer' } });
+      }, delayMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    };
+    arm(AGENT_START_CEILING_MS);
   }
 
   /**
@@ -2090,7 +2273,11 @@ export class SessionManager extends EventEmitter {
    * since it may be ours. Asked after the pause, since a late hook can land while
    * the session goes down, and it waits for the output read the report posted. A
    * retry is never retried. A shell that died before its typed line ran proves
-   * the agent never started whatever its adapter reports.
+   * the agent never started whatever its adapter reports. A stand-in the shell's
+   * output made is a sign only once the shell is seen to run the typed line, since
+   * before that no agent had the prompt (`launchOwesAgentSign`, Sentry DESKTOP-4Z).
+   * A shell whose clear is not recognized never shows the line. So the adapter must
+   * also report its start and have shown no sign of its own.
    */
   async mayRetryLaunch(sessionId: string): Promise<boolean> {
     const session = this.registry.get(sessionId);
@@ -2098,7 +2285,8 @@ export class SessionManager extends EventEmitter {
     const outputClass = await session.launchOutputRead;
     if (outputClass && isLaunchRetryPointless(outputClass)) return false;
     if (isShuttingDown()) return false;
-    return launchNeverStarted(session) || (session.shellDiedBeforeLaunch === true && !hasAgentRunEvidence(session));
+    return launchOwesAgentSign(session)
+      || (session.shellDiedBeforeLaunch === true && !hasAgentRunEvidence(session));
   }
 
   /**
@@ -2130,12 +2318,37 @@ export class SessionManager extends EventEmitter {
   }
 
   private agentNeverRanIn(session: ManagedSession): boolean {
-    if (session.mintedAgentSessionId !== true || !session.agentSessionId) return false;
-    if (session.transient || session.workflowId || this.isHiddenUntilAdopted(session.id)) return false;
-    if (isOnSshHost(session)) return false;
-    if (hasAgentRunEvidence(session)) return false;
+    if (!this.isMintedLaunchWithNoSign(session)) return false;
     if (typeof session.firstOutputAt !== 'number') return true;
     return session.reportsAgentStart === true && typeof session.agentOutputAt !== 'number';
+  }
+
+  /** A task's fresh launch on this computer that minted its agent session id and showed no sign its agent ran. */
+  private isMintedLaunchWithNoSign(session: ManagedSession): boolean {
+    if (session.mintedAgentSessionId !== true || !session.agentSessionId) return false;
+    if (session.transient || session.workflowId || this.isHiddenUntilAdopted(session.id)) return false;
+    return !isOnSshHost(session) && !hasAgentRunEvidence(session);
+  }
+
+  /**
+   * Whether a fresh launch ended with its typed line run and its agent never seen: a CLI stopped
+   * while it still booted (the unproven lead of Sentry DESKTOP-7D). Its record names an id no
+   * conversation may exist under.
+   *
+   * That is not proof, so `agentNeverRan` stays false and the listener looks for a transcript before
+   * it marks anything. A Claude whose hooks were silent looks the same from here and holds a real
+   * conversation, so this also asks for what makes that unlikely: an adapter that reports its start,
+   * hooks that had a `node` to run, no person at the keys, and an end inside the start bound, past
+   * which a launch still up is more likely a working agent than a slow one.
+   */
+  private agentUnseenAfterLineRan(session: ManagedSession): boolean {
+    if (!this.isMintedLaunchWithNoSign(session)) return false;
+    if (session.reportsAgentStart !== true || typeof session.agentOutputAt !== 'number') return false;
+    if (session.hasUserInput === true) return false;
+    const hooksCouldRun = session.hooksRunNode !== true
+      || session.nodeOnPathAtSpawn === 'yes' || session.nodeOnPathAtSpawn === 'login_shell';
+    const elapsedMs = launchElapsedMs(session);
+    return hooksCouldRun && elapsedMs !== null && elapsedMs <= launchStartBoundMs(session);
   }
 
   /** True for a task's session whose shell exited on its own before its typed line ran (`noteLaunchEnded`). */
@@ -2163,16 +2376,29 @@ export class SessionManager extends EventEmitter {
     return this.registry.get(sessionId)?.launchOutputRead;
   }
 
-  /** True while an adapter that reports its start has not shown this launch ran. */
+  /** True while an adapter that reports its start has not shown this launch ran (`launchOwesAgentSign`). */
   agentStartPending(sessionId: string): boolean {
     const session = this.registry.get(sessionId);
-    return session !== undefined && launchNeverStarted(session);
+    return session !== undefined && launchOwesAgentSign(session);
   }
 
-  /** The CLI ran and named its own startup failure, which the user is shown. */
+  /**
+   * The CLI ran and named its own startup failure, which the user is shown. Only a launch with no
+   * sign its agent ran is weighed for a retry, so this one never was, and the report says so
+   * (Sentry DESKTOP-7D). A launch that was weighed already sent its report, which leaves this silent.
+   */
   noteAgentExitedAtStart(sessionId: string): void {
     const session = this.registry.get(sessionId);
-    if (session) this.reportLaunchOf(session, 'agent_exited');
+    if (session) this.reportLaunchOf(session, 'agent_exited', { extraTags: { retry: 'not_considered' satisfies LaunchRetryTag } });
+  }
+
+  /**
+   * What the recovery of a failed launch calls with the word for its retry. Asked for before the
+   * pause: the row can be gone by the time the retry settles. Says nothing for an unknown id.
+   */
+  launchRetryReporter(sessionId: string): (outcome: LaunchRetryOutcome) => void {
+    const session = this.registry.get(sessionId);
+    return session ? launchRetryReporterOf(session) : () => undefined;
   }
 
   /**
@@ -2360,6 +2586,8 @@ export class SessionManager extends EventEmitter {
     // ids come off the session itself, since its row may already be gone.
     if (this.agentNeverRanIn(session)) {
       this.emit('launch-ended-before-agent-ran', session.id, session.projectId, session.taskId);
+    } else if (this.agentUnseenAfterLineRan(session)) {
+      this.emit('launch-ended-agent-unseen', session.id, session.projectId, session.taskId);
     }
     const typedLineNeverRan = typeof session.agentOutputAt !== 'number';
     // Only a task's session: a Command Terminal and a workflow agent are both
@@ -2627,6 +2855,8 @@ export class SessionManager extends EventEmitter {
     for (const sessionId of [...this.restingGridTimers.keys()]) this.cancelRestingGridRestore(sessionId);
     for (const sessionId of [...this.terminalRepaintRestores.keys()]) this.cancelTerminalRepaintRestore(sessionId);
     for (const sessionId of [...this.agentEndSettleTimers.keys()]) this.cancelAgentEndSettle(sessionId);
+    for (const timer of this.goneTerminalTimers.values()) clearTimeout(timer);
+    this.goneTerminalTimers.clear();
   }
 
   /**
@@ -3898,13 +4128,35 @@ export class SessionManager extends EventEmitter {
    * Command Terminal that is still unused is replaced in place when the user
    * resumes an earlier conversation from it. Content delivered by paste
    * (`TerminalSubmit.submitContent`: the phone, dictation, Browser Send) calls
-   * this directly, since it reaches the PTY as raw writes.
+   * this directly, since it reaches the PTY as raw writes. It passes
+   * `messageSent`, which a key or a paste with no Enter does not: only a
+   * message starts a Design agent's clock at once (`noteDesignAgentMessage`).
    */
-  markUserInput(sessionId: string): void {
+  markUserInput(sessionId: string, options: { messageSent?: boolean } = {}): void {
     const session = this.registry.get(sessionId);
-    if (!session || session.hasUserInput) return;
-    session.hasUserInput = true;
-    this.emit('session-changed', sessionId, toSession(session));
+    if (!session) return;
+    if (!session.hasUserInput) {
+      session.hasUserInput = true;
+      this.emit('session-changed', sessionId, toSession(session));
+    }
+    if (options.messageSent) {
+      this.noteDesignAgentMessage(sessionId);
+    } else if (session.designAgentFor && !this.telemetry.isActivityReadFromOutput(sessionId)) {
+      // Not every message shows as unsent text first (history recall, a paste that ends in a
+      // newline). Hooks report no echo, so after a key their next turn is a real one.
+      session.designAgentMessaged = true;
+    }
+  }
+
+  /** A message went to a Design agent, so its activity from here on is a turn (#1516). */
+  private noteDesignAgentMessage(sessionId: string): void {
+    const session = this.registry.get(sessionId);
+    if (!session?.designAgentFor) return;
+    session.designAgentMessaged = true;
+    // It can already read as working, from its boot or the echo of the typing, and then no
+    // commit follows to start the clock.
+    const activity = this.telemetry.getSessionActivity(sessionId);
+    if (activity) this.timeDesignAgentTurn(sessionId, activity);
   }
 
   /** Record whether a Design agent's start waits on a person (`Session.startStalled`), and announce a change. */
@@ -3912,6 +4164,32 @@ export class SessionManager extends EventEmitter {
     const session = this.registry.get(sessionId);
     if (!session || Boolean(session.startStalled) === stalled) return;
     session.startStalled = stalled;
+    this.emit('session-changed', sessionId, toSession(session));
+  }
+
+  /**
+   * Time a Design agent's turn for its bar (#1516), and announce a change. Any commit to idle ends
+   * it, so an interrupted or failed turn stops the count too, which 'transient-turn-ended' would
+   * not. A prompt that waits on a person is the same turn. The start is kept here because the
+   * engine moves its own at a plan approval. Before a message in this run, activity is the CLI
+   * booting, or redrawing the conversation it resumed. For an agent read by its output, activity
+   * over unsent text is the echo of the typing, so the clock waits for that text to be sent.
+   */
+  private timeDesignAgentTurn(sessionId: string, activity: ActivityState): void {
+    const session = this.registry.get(sessionId);
+    if (!session?.designAgentFor || session.status !== 'running') return;
+    const startedAt = session.designAgentTurnStartedAt;
+    if (isActive(activity) && !startedAt && session.designAgentMessaged) {
+      if (this.promptDraftMirror.has(sessionId) && this.telemetry.isActivityReadFromOutput(sessionId)) return;
+      session.designAgentTurnStartedAt = new Date().toISOString();
+      session.designAgentLastTurnMs = null;
+    // activity-state-ok: granular, only a commit to idle ends a turn, never a permission prompt.
+    } else if (activity === 'idle' && startedAt) {
+      session.designAgentTurnStartedAt = null;
+      session.designAgentLastTurnMs = Math.max(0, Date.now() - Date.parse(startedAt));
+    } else {
+      return;
+    }
     this.emit('session-changed', sessionId, toSession(session));
   }
 
@@ -4407,7 +4685,13 @@ export class SessionManager extends EventEmitter {
       this.emit('session-removed', sessionId, toSession(session));
     }
     this.registry.delete(sessionId);
-    this.clearSessionCaches(sessionId);
+    // A PTY still ending on an SSH host keeps its session there until its exit lands (session-spawn-flow.ts posts the
+    // removal then). Removed now, an older host program forgets the entry that keeps a second agent off the task while
+    // this one still runs (Sentry DESKTOP-6M). A quit before that exit never posts the removal, and
+    // the host's program then keeps the ended session's ledger entry and ring until it restarts.
+    const removeAtExit = session !== undefined && this.host.hasLiveRemotePty(sessionId);
+    if (removeAtExit) session.removeFromHostAtExit = true;
+    this.clearSessionCaches(sessionId, { keepOnHost: removeAtExit });
     // After the removal's own emits, which a hidden session keeps to itself.
     // A running row's exit is still on its way (kill() above nulled its PTY;
     // the exit stamps the status), so the id stays hidden until that exit lands
@@ -4423,10 +4707,10 @@ export class SessionManager extends EventEmitter {
    * `registerSuspendedPlaceholder`, which differ only in what happens to the
    * PTY and the on-disk session files before this runs.
    */
-  private clearSessionCaches(sessionId: string): void {
+  private clearSessionCaches(sessionId: string, options: { keepOnHost?: boolean } = {}): void {
     // The host drops the ring, the transcript (flushing what is pending), its
     // first-output latch and the redraw filter's state.
-    this.host.post({ type: 'removeSession', sessionId });
+    if (options.keepOnHost !== true) this.host.post({ type: 'removeSession', sessionId });
     this.telemetry.removeSession(sessionId);
     this.firstOutputTracker.removeSession(sessionId);
     this.inAltScreen.delete(sessionId);
@@ -5117,22 +5401,28 @@ export class SessionManager extends EventEmitter {
    *   can stall even that. This is the one window where "no agent yet" is
    *   genuinely expected. A SLOW-STARTING agent is not in it: its process
    *   exists, it just has not drawn its first frame.
-   * - a launch with no evidence its agent ran, short of `AGENT_START_CEILING_MS`
-   *   (the start bound): a shell slower than the grace to reach the agent
+   * - a launch with no evidence its agent ran, short of `launchStartBoundMs`
+   *   (the start bound: `AGENT_START_CEILING_MS`, or a grace after a line the
+   *   shell ran late): a shell slower than the grace to reach the agent
    *   command shows the same empty tree as an agent that exited. Judged then, a
    *   Command Terminal is ended outright, and a task is paused and retried while
    *   its typed line is still waiting to run, which is what a Windows
    *   PowerShell profile past 30 s did on every launch (Sentry DESKTOP-2E). Evidence
-   *   is anything `hasAgentRunEvidence` reads (its SessionStart, its first
-   *   alt-screen entry, any hook, an id it reported), none of which a shell
-   *   emits (the first-output latch is not evidence: a pwsh preamble trips it).
+   *   is anything `hasAgentOwnRunEvidence` reads (its SessionStart, its first
+   *   alt-screen entry, a hook or status line of its own, an id it reported),
+   *   none of which a shell emits. Two things a shell's output does make are not
+   *   evidence: the first-output latch, and the PTY tracker's stand-in events
+   *   (`isSyntheticSessionEvent`), which ended a launch at 33 s with its line
+   *   still waiting (Sentry DESKTOP-4Z). A stand-in does not become evidence once
+   *   the line runs either, since it was made before it.
    *   A launch whose output already names its cause (`launchFailureIdentifiedAt`,
    *   from `checkPendingLaunchOutput`) is judged at the grace: a missing
    *   conversation or a line the shell refused needs no wait. The ceiling bounds
    *   the wait for an agent that shows nothing (a PTY-only adapter, a launch that
    *   failed in words nobody classified), which would otherwise stay a bare
    *   shell forever. The cost is that such an adapter's agent, exiting inside
-   *   its first two minutes, is counted until the ceiling.
+   *   its first two minutes, is counted until the bound, at most a minute past
+   *   the ceiling.
    * - a session on an SSH host: the watcher has no tree for it, so it is a
    *   candidate only when its adapter reports its start and showed none, and
    *   its output names a cause or shows the shell's prompt back, past the
@@ -5167,20 +5457,20 @@ export class SessionManager extends EventEmitter {
     if (commandTerminal && typeof session.agentEndSignaledAt === 'number') return true;
     const elapsedMs = launchElapsedMs(session);
     if (elapsedMs === null || elapsedMs < AGENT_SPAWN_GRACE_MS) return false;
-    if (hasAgentRunEvidence(session) || elapsedMs >= AGENT_START_CEILING_MS) return true;
+    if (hasAgentOwnRunEvidence(session) || elapsedMs >= launchStartBoundMs(session)) return true;
     return typeof session.launchFailureIdentifiedAt === 'number';
   }
 
   /**
    * A launch the start bound is still waiting on: one the sweep could judge,
-   * past its grace and short of the ceiling, with no sign its agent ran and no
-   * cause named yet. Only such a launch has its output read.
+   * past its grace and short of its bound, with no sign of its agent's own and
+   * no cause named yet. Only such a launch has its output read.
    */
   private awaitsLaunchStart(session: ManagedSession): boolean {
     if (!session.agentParser || session.status !== 'running' || session.pty === null) return false;
-    if (hasAgentRunEvidence(session) || typeof session.launchFailureIdentifiedAt === 'number') return false;
+    if (hasAgentOwnRunEvidence(session) || typeof session.launchFailureIdentifiedAt === 'number') return false;
     const elapsedMs = launchElapsedMs(session);
-    if (elapsedMs === null || elapsedMs < AGENT_SPAWN_GRACE_MS || elapsedMs >= AGENT_START_CEILING_MS) return false;
+    if (elapsedMs === null || elapsedMs < AGENT_SPAWN_GRACE_MS || elapsedMs >= launchStartBoundMs(session)) return false;
     return this.canTreeJudgeAgent(session) || this.judgesByIdentifiedOutput(session);
   }
 
@@ -5190,16 +5480,17 @@ export class SessionManager extends EventEmitter {
    * check covers the rest). At the grace, read its output once,
    * since a shell that failed early may print nothing after it. At the
    * ceiling, ask the sweep to look now, so a launch that never showed its agent
-   * is judged within seconds of the bound rather than at the 60 s cadence.
+   * is judged within seconds of the bound rather than at the 60 s cadence. A
+   * line the shell ran late moves the bound, so that look waits for it instead.
    * Both re-check the row, which a respawn or removal may have replaced.
    *
    * A launch on an SSH host gets the grace read too, since its output is all
    * that can judge it, and no ceiling look: the sweep has no tree for it, and
-   * the unjudged-launch check reports it at the ceiling instead.
+   * the unjudged-launch check reports it at its start bound instead.
    */
   private armLaunchStartBound(sessionId: string): void {
     const session = this.registry.get(sessionId);
-    if (!session?.agentParser || hasAgentRunEvidence(session)) return;
+    if (!session?.agentParser || hasAgentOwnRunEvidence(session)) return;
     const treeJudged = this.canTreeJudgeAgent(session);
     if (!treeJudged && !this.judgesByIdentifiedOutput(session)) return;
     const startedAtMs = launchStartedAtMs(session);
@@ -5221,10 +5512,17 @@ export class SessionManager extends EventEmitter {
     };
     arm(AGENT_SPAWN_GRACE_MS, () => this.checkPendingLaunchOutput(sessionId));
     if (!treeJudged) return;
-    arm(AGENT_START_CEILING_MS, () => {
+    const lookAtBound = (): void => {
       if (session.status !== 'running' || session.pty === null) return;
-      if (!hasAgentRunEvidence(session)) this.telemetry.requestAgentAbsenceCheck(sessionId);
-    });
+      if (hasAgentOwnRunEvidence(session)) return;
+      const boundMs = launchStartBoundMs(session);
+      if (Date.now() < startedAtMs + boundMs) {
+        arm(boundMs, lookAtBound);
+        return;
+      }
+      this.telemetry.requestAgentAbsenceCheck(sessionId);
+    };
+    arm(AGENT_START_CEILING_MS, lookAtBound);
   }
 
   /**
@@ -5239,14 +5537,14 @@ export class SessionManager extends EventEmitter {
    * Called at the grace and on new output after it. One read at a time, then a
    * cooldown (`launchOutputCheckIntervalMs`); output that lands meanwhile is
    * read once the cooldown ends. A read or classification that fails is logged
-   * and left to the next output, or to the ceiling.
+   * and left to the next output, or to the bound.
    *
    * It reads `getLaunchOutput`, not the whole ring: a retry or a resume opens
    * with its predecessor's bytes (the host's carry-over), and the last launch's
    * failure line would otherwise judge this one at the grace.
    *
    * A launch on an SSH host is the exception to "it only looks". The watcher
-   * never registers it (its PTY has no pid here), so a request to the sweep
+   * has no tree for it (its PTY has no pid here), so a request to the sweep
    * would go nowhere and the task would keep a bare remote shell (DESKTOP-4Y).
    * It is judged here instead, through the sweep's own retirement and its
    * `agent-never-started` pause. A line that names a cause does this, and so
@@ -5318,10 +5616,9 @@ export class SessionManager extends EventEmitter {
    * Can the agent-absence sweep's process tree judge this session? Not with
    * the bg-shell watcher off (the sweep lives in it), not under a WSL shell
    * (see the WSL arm in `isAgentAbsenceCandidate`), and not on an SSH host:
-   * its PTY has no pid here, so the watcher never registers it and has no tree
-   * to list (`getSessionRootPid`). The host's own core can list its processes,
-   * but nothing routes that request to a host yet (`REQUEST_ROUTES`), and the
-   * watcher keys every session on a local root pid.
+   * its PTY has no pid here, so the watcher has no tree to list and only reads
+   * its transcript (`getSessionRootPid`). The host's own core can list its
+   * processes, but nothing routes that request to a host yet (`REQUEST_ROUTES`).
    */
   private canTreeJudgeAgent(session: ManagedSession): boolean {
     return this.telemetry.hasAgentAbsenceSweep && parseWslShellSpec(session.shell) === null && !isOnSshHost(session);
@@ -5337,8 +5634,10 @@ export class SessionManager extends EventEmitter {
    * Some agents (Codex) report nothing until their first message, so all that
    * says one ran is the stand-in its first frame made, which the shell's output
    * makes too. A listing then can be taken before the shell has started the agent,
-   * so for a launch still in its grace a missing process is looked for again
-   * before it counts as gone.
+   * so for a launch still inside its start bound a missing process is looked for
+   * again before it counts as gone. That look is short, and a slow shell can take
+   * longer to run the line. So a caller that acts on a true asks `isLaunchLinePending`
+   * first, before this look, because the line can run during it.
    */
   async hasAgentLeft(sessionId: string): Promise<boolean> {
     const session = this.registry.get(sessionId);
@@ -5347,7 +5646,7 @@ export class SessionManager extends EventEmitter {
     if (!this.canTreeJudgeAgent(session)) return false;
     if (!hasAgentRunEvidence(session) && !this.isAgentAbsenceCandidate(sessionId)) return false;
     const elapsedMs = launchElapsedMs(session);
-    const mayStillStart = !hasAgentOwnRunEvidence(session) && elapsedMs !== null && elapsedMs < AGENT_SPAWN_GRACE_MS;
+    const mayStillStart = !hasAgentOwnRunEvidence(session) && elapsedMs !== null && elapsedMs < launchStartBoundMs(session);
     const deadline = Date.now() + (mayStillStart ? AGENT_PROCESS_WAIT_MS : 0);
     for (;;) {
       if (agentProcessPresenceOf(await this.listProcesses(), shellPid) !== 'absent') return false;
@@ -5356,6 +5655,37 @@ export class SessionManager extends EventEmitter {
       // Its shell ended meanwhile: the caller reads that off the session's row.
       if (this.registry.get(sessionId)?.pty?.pid !== shellPid) return false;
     }
+  }
+
+  /**
+   * Whether a launch inside its start bound has shown no sign that its shell ran the
+   * typed line: nothing seen of the line, nothing of the agent's own, and no cause
+   * named. An empty process tree there is a slow shell's as much as an exited
+   * agent's (Sentry DESKTOP-4Z). A shell whose clear is not recognized never shows
+   * the line, so an agent that exited in one reads as pending until the bound.
+   */
+  isLaunchLinePending(sessionId: string): boolean {
+    const session = this.registry.get(sessionId);
+    if (!session?.agentParser || session.status !== 'running' || session.pty === null) return false;
+    if (!typedLineUnseen(session) || typeof session.launchFailureIdentifiedAt === 'number') return false;
+    const elapsedMs = launchElapsedMs(session);
+    return elapsedMs !== null && elapsedMs < launchStartBoundMs(session);
+  }
+
+  /**
+   * Wait for a slow shell to run a launch's typed line (`isLaunchLinePending`), for a
+   * caller that saw it pending and whose agent then looks gone. True once the line ran
+   * or the agent made a sign of its own, at once when that already happened. False when
+   * the bound passes, the output names a cause, the session ends or `signal` fires.
+   */
+  async awaitLateLaunchLine(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    while (this.isLaunchLinePending(sessionId)) {
+      if (signal.aborted) return false;
+      await new Promise<void>((resolve) => setTimeout(resolve, AGENT_PROCESS_POLL_MS));
+    }
+    const session = this.registry.get(sessionId);
+    if (!session || session.status !== 'running' || session.pty === null) return false;
+    return !typedLineUnseen(session);
   }
 
   /**
@@ -5375,7 +5705,7 @@ export class SessionManager extends EventEmitter {
    * A host launch whose agent exited at start in words no class matched: the
    * output read `other`, and after the typed line the shell's own bare prompt is
    * the newest line again (`other_from=agent_exited` and `shellAtBarePrompt`),
-   * with no sign the agent ran and the link up. The prompt coming back is the
+   * with no sign of the agent's own and the link up. The prompt coming back is the
    * shell's word that the command ended, so it is judged like a named cause
    * (Sentry DESKTOP-2E: a Claude on a host exited in under a second and the task
    * kept a bare remote shell). `agent_running` and `unknown` say nothing of the
@@ -5384,7 +5714,7 @@ export class SessionManager extends EventEmitter {
    */
   private isHostPromptBack(session: ManagedSession, outputClass: LaunchOutputClass, rawScrollback: string): boolean {
     if (outputClass !== 'other' || !this.judgesByIdentifiedOutput(session)) return false;
-    if (this.isOnHostWithLinkDown(session) || !launchNeverStarted(session)) return false;
+    if (this.isOnHostWithLinkDown(session) || !launchShowedNoAgent(session)) return false;
     // Read off the detail tags just taken from the same output, so the common
     // `agent_running` read scans the ring once.
     if (session.launchOutputSeen?.detailTags.other_from !== 'agent_exited') return false;
@@ -5395,7 +5725,7 @@ export class SessionManager extends EventEmitter {
    * The one way a host session is a candidate: a launch past its grace whose
    * output named a cause, or showed the shell's prompt back after an
    * unclassified line (`launchFailureIdentifiedAt`), from an adapter that
-   * reports its start and showed none (`launchNeverStarted`), with its link up.
+   * reports its start and showed none (`launchShowedNoAgent`), with its link up.
    * Never silence and never the ceiling, since no process check backs it: a
    * wrong read here would end a live agent on the host.
    * Its running, evidence and grace guards mirror the tree arm of
@@ -5403,7 +5733,7 @@ export class SessionManager extends EventEmitter {
    */
   private isHostLaunchFailureIdentified(session: ManagedSession): boolean {
     if (session.status !== 'running' || session.pty === null) return false;
-    if (this.isOnHostWithLinkDown(session) || !launchNeverStarted(session)) return false;
+    if (this.isOnHostWithLinkDown(session) || !launchShowedNoAgent(session)) return false;
     if (typeof session.launchFailureIdentifiedAt !== 'number') return false;
     const elapsedMs = launchElapsedMs(session);
     return elapsedMs !== null && elapsedMs >= AGENT_SPAWN_GRACE_MS;
@@ -5527,10 +5857,12 @@ export class SessionManager extends EventEmitter {
     if (!session) return;
     if (session.reportsAgentStart !== true && !hasAgentRunEvidence(session)) {
       // This adapter's silence proves nothing, so only the shell's own words
-      // make this a failed launch. It retires as usual either way.
+      // make this a failed launch. It retires as usual either way. A launch with a
+      // stand-in skips this call. The call takes the session's one launch report even
+      // when it sends nothing, and the session-id report still owes that launch its answer.
       this.reportLaunchOf(session, 'never_started', { extraTags: { judge: 'sweep' }, onlyWhenIdentified: true });
     }
-    if (launchNeverStarted(session) && session.launchFailureNoted !== true) {
+    if (launchShowedNoAgent(session) && session.launchFailureNoted !== true) {
       // A host launch judged by its prompt coming back (`isHostPromptBack`) says so.
       const promptBack = session.launchFailureIdentifiedBy === 'prompt_back';
       this.reportLaunchOf(session, 'never_started', { extraTags: { judge: promptBack ? 'prompt_back' : 'sweep' } });
@@ -6606,7 +6938,7 @@ export class SessionManager extends EventEmitter {
     // 30 s fallback could type a column message into one (read from the code, beside
     // Sentry DESKTOP-2E). The keys wait for the start.
     const session = this.registry.get(sessionId);
-    if (session && launchNeverStarted(session)) return 'the agent has not shown it started';
+    if (session && launchOwesAgentSign(session)) return 'the agent has not shown it started';
     const openCall = this.telemetry.getOpenWork(sessionId).toolCalls[0];
     if (openCall) return `the ${openCall.tool} tool call has not ended`;
     return null;

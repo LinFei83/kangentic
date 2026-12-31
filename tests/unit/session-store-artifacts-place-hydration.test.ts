@@ -67,6 +67,34 @@ describe('a saved Artifacts place', () => {
     expect(useSessionStore.getState().artifactsPlace['task-fit']).toEqual(saved);
   });
 
+  it('keeps the board whose own Fit was on, and is dropped when that is not a file name', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([
+      taskWithBlob('task-board-fit', { artifactsPlace: { ...place, fitBoard: 'boards/cart.html' } }),
+      taskWithBlob('task-bad-board', { artifactsPlace: { ...place, fitBoard: 3 } }),
+    ]);
+    const { artifactsPlace } = useSessionStore.getState();
+    expect(artifactsPlace['task-board-fit']).toEqual({ ...place, fitBoard: 'boards/cart.html' });
+    expect(artifactsPlace['task-bad-board']).toBeUndefined();
+  });
+
+  it('keeps the board last fitted, and is dropped when that is not a file name', () => {
+    useSessionStore.getState().hydrateDetailViewStateForTasks([
+      taskWithBlob('task-board-rest', { artifactsPlace: { ...place, restBoard: 'boards/cart.html' } }),
+      taskWithBlob('task-bad-rest', { artifactsPlace: { ...place, restBoard: 3 } }),
+    ]);
+    const { artifactsPlace } = useSessionStore.getState();
+    expect(artifactsPlace['task-board-rest']).toEqual({ ...place, restBoard: 'boards/cart.html' });
+    expect(artifactsPlace['task-bad-rest']).toBeUndefined();
+  });
+
+  // A board's Fit that turns on or off can leave the view exactly where it was. Unstored, the canvas
+  // reopens in the fit before, or pulled back from a place past its edge.
+  it.each(['fitBoard', 'restBoard'] as const)('stores a place that differs from the last one only in %s', (field) => {
+    useSessionStore.getState().setArtifactsPlace('task-1', place);
+    useSessionStore.getState().setArtifactsPlace('task-1', { ...place, [field]: 'boards/cart.html' });
+    expect(useSessionStore.getState().artifactsPlace['task-1']).toEqual({ ...place, [field]: 'boards/cart.html' });
+  });
+
   it('keeps a place that was in no fit', () => {
     useSessionStore.getState().hydrateDetailViewStateForTasks([taskWithBlob('task-nofit', { artifactsPlace: place })]);
     expect(useSessionStore.getState().artifactsPlace['task-nofit']).toEqual(place);

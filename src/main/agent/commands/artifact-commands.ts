@@ -41,7 +41,9 @@ import { artifactStoreFor, designKitFsFor, hostUnavailableRefusal, localArtifact
 import { buildTurnOf, buildVersionFor, noteBuildSave } from '../../artifacts/local/artifact-builds';
 import { artifactServerKey, runningArtifactServer } from '../../artifacts/local/artifact-server';
 import { removeArtifactParts, servedViewerUrl, withOneOffViewerUrl, type ArtifactRemoval } from '../../artifacts/local/artifact-actions';
-import { artifactPicture, draftPicture, type DrawnPicture, PictureCaptureFailed, PictureSelectorMiss, type PictureTarget } from '../../artifacts/local/artifact-still';
+import { artifactPicture, draftPicture, motionStrip, type DrawnPicture, type LabeledFrame, PictureCaptureFailed, PictureSelectorMiss, type PictureTarget } from '../../artifacts/local/artifact-still';
+import { MotionStepMiss, motionStepsOf, type MotionStep } from '../../artifacts/local/motion-steps';
+import { imagePng } from '../../artifacts/local/image-png';
 import { shownPicture } from '../../artifacts/local/shown-picture';
 import { withCanvasSheet, writeTaskCanvasSheet } from '../../artifacts/local/canvas-sheet';
 import { DESIGN_SEND_REFUSALS, artifactRoutingLine, notesRelayReply, readRoutingLine, routesDesigns } from '../../artifacts/design-roles';
@@ -71,7 +73,7 @@ interface ArtifactAnswer extends CommandResponse {
  * agent's error. Anything else is thrown. Where the task has a Design agent, an answer to any
  * other agent ends on the line that sends a design to it (`design-roles.ts`).
  */
-async function answering(context: CommandContext, work: () => Promise<ArtifactAnswer>): Promise<CommandResponse> {
+export async function answering(context: CommandContext, work: () => Promise<ArtifactAnswer>): Promise<CommandResponse> {
   try {
     const { routing, ...response } = await work();
     if (!response.success || response.message === undefined || routing === 'own') return response;
@@ -96,7 +98,7 @@ function placeOf(context: CommandContext): ArtifactPlace {
   };
 }
 
-function storeOf(context: CommandContext): LocalArtifactStore {
+export function storeOf(context: CommandContext): LocalArtifactStore {
   return artifactStoreFor(placeOf(context));
 }
 
@@ -139,7 +141,7 @@ function versionLabel(version: number | 'original'): string {
 }
 
 /** The task a call names, else the caller's own. */
-function taskOf(params: Record<string, unknown>, context: CommandContext): { task: Task; tasks: TaskRepository } | CommandResponse {
+export function taskOf(params: Record<string, unknown>, context: CommandContext): { task: Task; tasks: TaskRepository } | CommandResponse {
   const tasks = new TaskRepository(context.getProjectDb());
   const named = typeof params.taskId === 'string' && params.taskId.trim() !== '' ? params.taskId.trim() : null;
   const reference = named ?? context.callerTaskId ?? null;
@@ -368,7 +370,7 @@ function capturedPageOf(captured: OriginalInput): { bytes: Buffer; width: number
 }
 
 /**
- * The page in the agent's Browser pane as one more board of an artifact it already has (#1448):
+ * The page in the agent's own browser as one more board of an artifact it already has (#1448):
  * written into the task's drawing folder, where the agent keeps the canvas it saves from. Nothing
  * is saved and no artifact is made, so no view hears of it.
  */
@@ -400,7 +402,7 @@ async function captureBoardInto(
   return {
     success: true,
     message: [
-      `Saved the page in your Browser pane as ${forAgent(filePath)}. No artifact was made and nothing was saved to "${artifact.name}" yet.`,
+      `Saved the page in your browser as ${forAgent(filePath)}. No artifact was made and nothing was saved to "${artifact.name}" yet.`,
       `Add this board to the ${CANVAS_MANIFEST_FILE} in ${forAgent(folder)}: ${JSON.stringify(board)}`,
       `Change the copy as the design needs, then save the folder with kangentic_artifact_save and artifactId ${artifact.id}.`,
     ].join('\n'),
@@ -411,7 +413,7 @@ async function captureBoardInto(
 
 /**
  * An agent's own capture of the app. With no artifactId it is a new artifact's Original: its
- * pane's page, or a screenshot it took. With one, its pane's page joins that artifact's drawing.
+ * browser's page, or a screenshot it took. With one, that page joins that artifact's drawing.
  */
 export async function handleArtifactOriginal(params: Record<string, unknown>, context: CommandContext): Promise<CommandResponse> {
   const sourcePath = typeof params.path === 'string' ? params.path.trim() : '';
@@ -420,9 +422,9 @@ export async function handleArtifactOriginal(params: Record<string, unknown>, co
   const captured = context.capturedOriginal;
   const intoArtifact = typeof params.artifactId === 'string' && params.artifactId.trim() !== '';
   if (intoArtifact && sourcePath !== '') {
-    return { success: false, error: 'artifactId adds the page in your Browser pane to that artifact\'s drawing, so it takes no path. A screenshot you already have is a file: copy it into the drawing folder yourself.' };
+    return { success: false, error: 'artifactId adds the page in your browser to that artifact\'s drawing, so it takes no path. A screenshot you already have is a file: copy it into the drawing folder yourself.' };
   }
-  if (sourcePath === '' && !captured) return { success: false, error: 'Open the app\'s page in your Browser pane first, or pass path to a screenshot of the app.' };
+  if (sourcePath === '' && !captured) return { success: false, error: 'Open the app\'s page in your browser first (kangentic_browser_open_pane), or pass path to a screenshot of the app.' };
   if (sourcePath !== '' && !SCREENSHOT_EXTENSIONS.has(ext.toLowerCase())) {
     return { success: false, error: 'path must be a screenshot of the app: a .png, .jpg, .webp or .gif file. kangentic_artifact_save saves any other file.' };
   }
@@ -465,7 +467,7 @@ export async function handleArtifactOriginal(params: Record<string, unknown>, co
 }
 
 /**
- * The page in the agent's Browser pane, captured into the project's design kit and copied into the
+ * The page in the agent's own browser, captured into the project's design kit and copied into the
  * task's drawing folder (#1488). The answer is an index of the files, never their contents.
  */
 export async function handleArtifactKit(params: Record<string, unknown>, context: CommandContext): Promise<CommandResponse> {
@@ -493,7 +495,7 @@ export async function handleArtifactKit(params: Record<string, unknown>, context
     const agentFolder = (drawings: { location: string }, folder: string): string => (drawings.location === 'host' ? folder : paths.toAgent(folder));
     if (!captured || !captured.ok) {
       if (served?.state === 'starting') {
-        return { success: false, error: `Kangentic is still starting this task's serve command at ${served.url}. Call kangentic_artifact_kit again once the page loads in your Browser pane.` };
+        return { success: false, error: `Kangentic is still starting this task's serve command at ${served.url}. Call kangentic_artifact_kit again in a moment: it opens the page in your browser once the build serves it.` };
       }
       // host-value-ok: the checkout is read through gitAt, which runs a remote project's git on its host.
       const checkout = agentRunFolderFor(task, context.getProjectPath());
@@ -510,7 +512,7 @@ export async function handleArtifactKit(params: Record<string, unknown>, context
         // The same words the brief carries, and why no page was read when the pane said so.
         const error = noServe
           ? `${NO_SERVE_LINE}${captured?.detail ? ` ${captured.detail}` : ''}`
-          : (captured?.detail ?? 'Open the app\'s page in your Browser pane first.');
+          : (captured?.detail ?? 'Open the app\'s page in your browser first (kangentic_browser_open_pane).');
         return { success: false, error };
       }
       await writeTaskCanvasSheet(place, task);
@@ -866,10 +868,11 @@ async function pictured(context: CommandContext, subject: PictureSubject, target
   try {
     drawn = await subject.draw();
   } catch (error) {
-    if (error instanceof PictureSelectorMiss) return { success: false, error: `${error.message} ${subject.selectorHint}` };
+    if (error instanceof PictureSelectorMiss || error instanceof MotionStepMiss) return { success: false, error: `${error.message} ${subject.selectorHint}` };
     if (error instanceof PictureCaptureFailed) {
       // The agent gets a sentence it can act on, so the failure is reported here or nowhere.
-      artifactToolsReporter.report(error, { tags: { stage: 'picture_capture' } });
+      // report-warning: the agent's tool call got the failed picture; nothing on the user's screen changed
+      artifactToolsReporter.report(error, { tags: { stage: 'picture_capture', capture_cause: error.reason }, level: 'warning' });
       return { success: false, error: 'The picture could not be drawn this time. Call kangentic_artifact_picture again for this board.' };
     }
     throw error;
@@ -877,11 +880,12 @@ async function pictured(context: CommandContext, subject: PictureSubject, target
   if (!drawn) {
     return { success: false, error: `${subject.label} has no picture: it is a PDF, audio or a plain file, its page did not draw, or the crop is off the board.` };
   }
+  if (drawn.frames) return picturedMotion(context, subject, target, drawn.frames, drawn.failedFrames, savePicture);
   const { image, failedFrames } = drawn;
-  const png = image.toPNG();
+  const png = await imagePng(image, 'agent');
   const delivered = await savePicture(png);
   const size = image.getSize();
-  const shown = routesDesigns(context.designRole) ? null : shownPicture(image, png, agentPathsOf(context).hostId !== null);
+  const shown = routesDesigns(context.designRole) ? null : await shownPicture(image, async () => png, agentPathsOf(context).hostId !== null);
   const look = !shown
     ? 'Read it with your own Read tool, or copy it where you need it.'
     : shown.width === size.width
@@ -900,6 +904,44 @@ async function pictured(context: CommandContext, subject: PictureSubject, target
       bytes: delivered.bytes,
       ...(failedFrames.length > 0 ? { failedFrames } : {}),
     },
+    ...(shown ? { picture: { base64: shown.base64, mimeType: shown.mimeType } } : {}),
+  };
+}
+
+/**
+ * A motion check's answer (#1508): every picture written through the capture folder in step order,
+ * each listed with its label in the answer (the file name carries no label), and one strip of them
+ * all, so the agent sees every moment in one image.
+ */
+async function picturedMotion(
+  context: CommandContext,
+  subject: PictureSubject,
+  target: PictureTarget | undefined,
+  frames: readonly LabeledFrame[],
+  failedFrames: readonly string[],
+  savePicture: NonNullable<CommandContext['savePicture']>,
+): Promise<CommandResponse> {
+  const saved: Array<{ label: string; filePath: string; location: string; localFilePath?: string; width: number; height: number; lateMs?: number }> = [];
+  for (const frame of frames) {
+    const delivered = await savePicture(await imagePng(frame.image, 'motion_step'));
+    const size = frame.image.getSize();
+    saved.push({ label: frame.label, filePath: delivered.filePath, location: delivered.location, ...(delivered.localFilePath ? { localFilePath: delivered.localFilePath } : {}), width: size.width, height: size.height, ...(frame.lateMs === undefined ? {} : { lateMs: frame.lateMs }) });
+  }
+  const strip = routesDesigns(context.designRole) ? null : motionStrip(frames);
+  const shown = strip ? await shownPicture(strip, () => imagePng(strip, 'motion_strip'), agentPathsOf(context).hostId !== null) : null;
+  const look = shown
+    ? 'They are shown below side by side, in step order.'
+    : 'Read each with your own Read tool.';
+  const part = target === undefined ? 'the whole board' : 'selector' in target ? `the element ${target.selector} finds` : 'the crop you named';
+  const listed = saved.map((frame) => `"${frame.label}" ${frame.filePath} (${frame.width}x${frame.height}${frame.lateMs === undefined ? '' : `, taken ${frame.lateMs} ms late`})`).join('; ');
+  const lateNote = saved.some((frame) => frame.lateMs !== undefined)
+    ? ' Chromium failed the first try at a picture marked late, so it and every picture after it show a later moment than the steps say. '
+      + 'Run the check again if the timing matters.'
+    : '';
+  return {
+    success: true,
+    message: `Ran the steps on ${subject.label},${subject.where} and saved ${saved.length} ${saved.length === 1 ? 'picture' : 'pictures'} of ${part}: ${listed}.${lateNote} ${look} ${subject.note}${failedFramesNote(failedFrames)}`,
+    data: { frames: saved, ...(failedFrames.length > 0 ? { failedFrames } : {}) },
     ...(shown ? { picture: { base64: shown.base64, mimeType: shown.mimeType } } : {}),
   };
 }
@@ -930,6 +972,7 @@ async function draftPictureOf(
   sourcePath: string,
   pick: BoardPick,
   target: PictureTarget | undefined,
+  steps: MotionStep[] | undefined,
   savePicture: NonNullable<CommandContext['savePicture']>,
 ): Promise<CommandResponse> {
   // Pictured as a save would keep it, the canvas sheet included where a board links it.
@@ -966,7 +1009,7 @@ async function draftPictureOf(
   return pictured(context, {
     label: sourcePath,
     where,
-    draw: () => withOneOffViewerUrl(read, (urlFor) => draftPicture(urlFor, board, target)),
+    draw: () => withOneOffViewerUrl(read, (urlFor) => draftPicture(urlFor, board, target, steps)),
     selectorHint: 'Read the board\'s HTML file for a selector.',
     note: 'Nothing was saved: this is a picture of your own files.',
   }, target, savePicture);
@@ -981,12 +1024,15 @@ export async function handleArtifactPicture(params: Record<string, unknown>, con
   const pickOf = boardPickOf(params);
   if ('error' in pickOf) return { success: false, error: pickOf.error };
   const { pick } = pickOf;
+  const stepsOf = motionStepsOf(params.steps);
+  if ('error' in stepsOf) return { success: false, error: stepsOf.error };
+  const { steps } = stepsOf;
   const sourcePath = typeof params.path === 'string' ? params.path.trim() : '';
   const namesArtifact = params.artifactId !== undefined && params.artifactId !== null && params.artifactId !== '';
   if (sourcePath !== '') {
     if (namesArtifact) return { success: false, error: 'Pass artifactId for a saved version, or path for files you have not saved, not both.' };
     if (params.version !== undefined && params.version !== null) return { success: false, error: 'version goes with artifactId. A path has no versions.' };
-    return answering(context, () => draftPictureOf(context, sourcePath, pick, target, savePicture));
+    return answering(context, () => draftPictureOf(context, sourcePath, pick, target, steps, savePicture));
   }
   if (!namesArtifact) {
     return { success: false, error: 'Pass artifactId for a saved version (kangentic_artifact_list names each artifact\'s id), or path for a file or folder you have not saved.' };
@@ -1018,7 +1064,7 @@ export async function handleArtifactPicture(params: Record<string, unknown>, con
       return pictured(context, {
         label,
         where: ` ${boardFile},`,
-        draw: () => withOneOffViewerUrl(read, (urlFor) => draftPicture(urlFor, 0, target)),
+        draw: () => withOneOffViewerUrl(read, (urlFor) => draftPicture(urlFor, 0, target, steps)),
         selectorHint,
         note,
       }, target, savePicture);
@@ -1031,7 +1077,7 @@ export async function handleArtifactPicture(params: Record<string, unknown>, con
     return pictured(context, {
       label,
       where: whereOf(pick.board, boards[pick.board]?.title ?? ''),
-      draw: () => artifactPicture(artifact, () => servedViewerUrl(scope, artifact.id), version, pick.board, 'agent', target),
+      draw: () => artifactPicture(artifact, () => servedViewerUrl(scope, artifact.id), version, pick.board, 'agent', target, steps),
       selectorHint,
       note,
     }, target, savePicture);

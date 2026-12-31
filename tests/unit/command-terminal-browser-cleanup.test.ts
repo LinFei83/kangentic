@@ -15,7 +15,7 @@ const shuttingDown = vi.hoisted(() => ({ value: false }));
 vi.mock('../../src/main/shutdown-state', () => ({ isShuttingDown: () => shuttingDown.value }));
 vi.mock('../../src/main/shell-pane/shell-pane-service', () => ({ endCommandTerminalShellPane: vi.fn(async () => undefined) }));
 vi.mock('../../src/main/browser/browser-pane-registry', () => ({
-  browserPaneRegistry: { getByTaskId: vi.fn(() => []), markDeliberateClose: vi.fn() },
+  browserPaneRegistry: { getByTaskId: vi.fn(() => []), markDeliberateClose: vi.fn(), forgetIdleClose: vi.fn() },
 }));
 vi.mock('../../src/main/browser/browser-lane-manager', () => ({ destroyLanesForTask: vi.fn(() => 0) }));
 vi.mock('../../src/main/browser/browser-url-store', () => ({ browserUrlStore: { clear: vi.fn() } }));
@@ -46,6 +46,7 @@ import {
   RESPAWN_SETTLE_MS,
 } from '../../src/main/ipc/helpers/command-terminal-browser';
 import { commandTerminalBrowserOwner } from '../../src/shared/browser/browser-owner';
+import { isUnderAgentControl, markAgentControl, resetPasskeyGuardForTests } from '../../src/main/browser/passkey-guard';
 import {
   setBrowserPaneReason,
   getBrowserPaneReason,
@@ -83,6 +84,7 @@ describe('installCommandTerminalBrowserCleanup', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearAllBrowserPaneReasons();
+    resetPasskeyGuardForTests();
     shuttingDown.value = false;
     sessionManager = new EventEmitter();
     context = {
@@ -90,6 +92,18 @@ describe('installCommandTerminalBrowserCleanup', () => {
       mainWindow: { isDestroyed: () => false },
     } as unknown as IpcContext;
     installCommandTerminalBrowserCleanup(context);
+  });
+
+  // The next terminal in the slot is a new one, and the page a person opens there is theirs: a mark
+  // left behind would build it with a debugger attached.
+  it("ends the agent's control of the slot's page with the terminal, and keeps it through a respawn", () => {
+    markAgentControl('proj-1', OWNER);
+    markCommandTerminalRespawn('terminal-session');
+    sessionManager.emit('session-removed', 'terminal-session', terminalSession());
+    expect(isUnderAgentControl('proj-1', OWNER)).toBe(true);
+
+    sessionManager.emit('session-removed', 'terminal-session', terminalSession());
+    expect(isUnderAgentControl('proj-1', OWNER)).toBe(false);
   });
 
   it("ends the slot's shell pane with its terminal, for that project and slot", () => {
@@ -146,6 +160,10 @@ describe('installCommandTerminalBrowserCleanup', () => {
     expect(browserUrlStore.clear).toHaveBeenCalledWith('/projects/app', OWNER);
     expect(commandTerminalBrowserStore.clear).toHaveBeenCalledWith('/projects/app', 'slot-2');
     expect(discardAnnotationDraft).toHaveBeenCalledWith('/projects/app', OWNER, { retire: true });
+    // The slot's next terminal never had this page, so it must not be told it closed for being idle.
+    expect(browserPaneRegistry.forgetIdleClose).toHaveBeenCalledWith(OWNER);
+    expect(vi.mocked(browserPaneRegistry.forgetIdleClose).mock.invocationCallOrder[0])
+      .toBeGreaterThan(vi.mocked(destroyLanesForTask).mock.invocationCallOrder[0]);
   });
 
   // Pins that a Command Terminal ending lifts the throttle its agent set on a

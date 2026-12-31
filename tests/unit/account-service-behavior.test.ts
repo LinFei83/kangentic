@@ -383,7 +383,18 @@ describe('AccountService.refreshIdentity', () => {
       expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['identity-read-failed', AGENT, { kind: 'default', reason: 'unreadable' }]]);
       // A format change has no run to describe: no error and no run tags.
       expect(reports[0][3]).toBeUndefined();
-      expect(reports[0][4]).toBeUndefined();
+      expect(reports[0][4]).toEqual({ agent_cli_version: '2.1.300' });
+    });
+
+    it('names the shape and length of an unreadable answer, with the CLI version', async () => {
+      const accountService = serviceWith(async () => {
+        throw new IdentityReadError('unreadable', { output: { shape: 'json_without_answer', length: '<100' } });
+      });
+      const own = accountService.ensureDefaultAccount(AGENT)!;
+      await accountService.refreshIdentity(own.id);
+      expect(reports.map((entry) => entry[4])).toEqual([
+        { output_shape: 'json_without_answer', output_length: '<100', agent_cli_version: '2.1.300' },
+      ]);
     });
 
     it('starts the count again after an unreadable read between two failed runs', async () => {
@@ -1417,7 +1428,8 @@ describe('AccountService.resolveForSpawn', () => {
 
     const resolved = await accountService.resolveForSpawn(AGENT);
     expect(resolved).toEqual({ id: good.id, agent: AGENT, kind: 'folder', env: { TEST_AGENT_HOME: good.folderPath } });
-    expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['spawn-account-unresolved', AGENT, { threw: true, kind: 'folder' }]]);
+    // Its own `reason`, so it never latches out a later report that no account could run.
+    expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['spawn-account-unresolved', AGENT, { threw: true, kind: 'folder', reason: 'folder-refresh-threw' }]]);
   });
 
   // Task #1070: a resume's plan file can sit in any account's own `plans` folder.
@@ -1525,7 +1537,22 @@ describe('AccountService.resolveForSpawn', () => {
     const signedOut = insertFolderAccount('signed-out');
     const resolved = await accountService.resolveForSpawn(AGENT, signedOut.id);
     expect(resolved).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
-    expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['spawn-account-unresolved', AGENT, { accounts: 2, named: true }]]);
+    // The own login still runs, so this is no account problem of the user's: no `reason`.
+    expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['spawn-account-unresolved', AGENT, {
+      accounts: 2, named: true, status_ok: 1, status_signed_out: 1, status_no_subscription: 0, status_not_found: 0, status_link_failed: 0, status_replaced: 0,
+    }]]);
+  });
+
+  it('counts a removed own login among the rows, so it does not read as every account signed out', async () => {
+    const accountService = folderService();
+    const own = accountService.ensureDefaultAccount(AGENT)!;
+    const signedOut = insertFolderAccount('signed-out');
+    expect(accountService.remove(own.id)).toBe(true);
+    const resolved = await accountService.resolveForSpawn(AGENT, signedOut.id);
+    expect(resolved).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
+    expect(reports.map((entry) => entry.slice(0, 3))).toEqual([['spawn-account-unresolved', AGENT, {
+      accounts: 1, named: true, status_ok: 1, status_signed_out: 1, status_no_subscription: 0, status_not_found: 0, status_link_failed: 0, status_replaced: 0,
+    }]]);
   });
 
   it('resolves to the default row with an empty env, and reports, when the named account cannot be prepared', async () => {
@@ -1537,7 +1564,9 @@ describe('AccountService.resolveForSpawn', () => {
     const resolved = await accountService.resolveForSpawn(AGENT, broken.id);
     expect(resolved).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
     // The folder's own problem is reported too; the unresolved spawn is the last report.
-    expect(reports.map((entry) => entry.slice(0, 3)).at(-1)).toEqual(['spawn-account-unresolved', AGENT, { accounts: 2, named: true }]);
+    expect(reports.map((entry) => entry.slice(0, 3)).at(-1)).toEqual(['spawn-account-unresolved', AGENT, {
+      accounts: 2, named: true, status_ok: 1, status_signed_out: 0, status_no_subscription: 0, status_not_found: 0, status_link_failed: 1, status_replaced: 0,
+    }]);
   });
 });
 
@@ -1745,6 +1774,27 @@ describe('AccountService.refreshUsage', () => {
       expect(await accountService.refreshUsage(own.id)).toBe(false);
       expect(readIdleUsage).not.toHaveBeenCalled();
       expect(reports).toEqual([]);
+    });
+
+    // Sentry DESKTOP-4E: a Claude Code 2.1.138 filed a report on a flag it does not know, which
+    // nothing in Kangentic can fix.
+    it('counts reads on a CLI too old for them once in a row, and never reports one', async () => {
+      const counts: unknown[][] = [];
+      const answers: Array<() => Promise<RateLimitWindow[] | null>> = [
+        async () => { throw new EmptyUsageReadError('cli-too-old'); },
+        async () => { throw new EmptyUsageReadError('cli-too-old'); },
+        async () => { throw new EmptyUsageReadError('cli-too-old'); },
+      ];
+      const accountService = folderService(
+        folderSupport({ readIdleUsage: async () => answers.shift()!() }),
+        { countProblem: (...countArguments) => { counts.push(countArguments); } },
+      );
+      const own = accountService.ensureDefaultAccount(AGENT)!;
+
+      for (let read = 0; read < 3; read += 1) expect(await accountService.refreshUsage(own.id)).toBe(false);
+
+      expect(reports).toEqual([]);
+      expect(counts).toEqual([['usage-read-empty', AGENT, 'cli_too_old']]);
     });
 
     // Sentry DESKTOP-4E: one failed `claude -p /usage` run was reported with nothing to say why.

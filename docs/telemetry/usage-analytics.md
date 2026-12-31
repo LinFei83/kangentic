@@ -5,6 +5,10 @@ description: The analytics events Kangentic sends to its own Umami server and th
 tags: [analytics, umami, privacy, events]
 sources:
   - resource: src/main/analytics/analytics.ts
+  - resource: src/main/analytics/build-origin.ts
+    title: telemetryOnByDefault
+  - resource: scripts/build.js
+    title: isOfficialBuild
   - resource: src/main/analytics/umami.ts
   - resource: src/main/analytics/os-props.ts
   - resource: src/main/analytics/usage.ts
@@ -53,7 +57,7 @@ Twenty-one event types are tracked, all on critical-path actions only:
 | `utility_worker_crashed` | A Kangentic utility process failed unexpectedly (it exited, failed to fork, never said ready, or stopped answering; not an idle recycle, a quit, or a line-count worker stopped because its last waiting request timed out, after which main counts the files itself): at most twice per service per app run, on the first crash and when the restart cap latches | service (`kangentic-embeddings`, `kangentic-line-count`, `kangentic-worktree-copy`, `kangentic-dictation`, `kangentic-retrieval`, `kangentic-pty-host`), exitCode (see below), cause (`exit` / `fork_failed` / `ready_timeout` / `request_timeout`), phase (`first` / `latched`) |
 | `gpu_process_gone` | The GPU process failed (a fault death: not a kill, an OOM, a Windows session-teardown exit, or a death after the quit began): at most twice per app run, on the first fault and when the escalation threshold latches | reason (Electron's `child-process-gone` reason), exitCode, phase (`first` / `latched`) |
 | `leftover_processes` | Once per leftover-process report, the one a toast shows: a terminal transition (Done, To Do, delete) or a burst of them found something a task's agent left running in its folder, or the startup sweep stopped or failed to stop something. Never sent when a task left nothing | stopped, kept, failed (counts of processes stopped, left running on purpose or with stopping off, and still running after the force kill), stoppingEnabled |
-| `browser_capture_unavailable` | An agent's Browser pane screenshot got no frame for a reason the computer caused, sent in place of an error report: at most once per shape and surface per app run | shape (`cpu_limited`: the window was visible, or the capture was a lane, while the OS held the CPU below half speed; `not_scheduled`: on macOS the capture hold armed, or the capture was a lane, with the app in the background holding its App Nap activity, or the pty host's watchdog says the OS did not run Kangentic during the capture), surface (`pane`, `hidden`, `parked`, `popout`, `lane`) |
+| `browser_capture_unavailable` | An agent's Browser pane screenshot got no frame for a reason the computer or the page caused, sent in place of an error report: at most once per shape and surface per app run | shape (`cpu_limited`: the window was visible, or the capture was a lane, while the OS held the CPU below half speed; `not_scheduled`: on macOS the capture hold armed, or the capture was a lane, with the app in the background holding its App Nap activity, or the pty host's watchdog says the OS did not run Kangentic during the capture; `page_loading`: neither of those, and the page had not finished loading, unless the window was hidden outright, the page did not answer, or Kangentic's own window never answered the capture hold, which are sent as error reports), surface (`pane`, `hidden`, `parked`, `popout`, `lane`) |
 | `mobile_bridge_forced_redial` | The mobile bridge abandoned a relay socket that still read connected but carried nothing (a socket the relay reaped while the network was away; see `docs/integrations/mobile-bridge/relay-transport.md`): at most once per reason per app run | reason (`paired-silent` / `parked-stale` / `parked-ping-silent`) |
 
 There is no close event. Every quit path exits before a network send can complete, so
@@ -146,8 +150,9 @@ counts only a search whose query actually embedded (a lexical fallback is not a 
 `board_integration` counts an import fetch or execute through any provider, and `pull_request`
 counts a PR actually linked to a task, never the automatic sweeps that find nothing.
 
-`first_launch` is what the analytics boards count new users by, as a Goal: each install sends it
-at most once, so the session split described under "Unique Installs" cannot inflate it. A launch is an
+`first_launch` marks a new install: each install sends it at most once. The analytics dashboard does
+not count new users by it. It counts installs whose first event ever falls in the range, because `first_launch`
+starts with 0.71.0 and a first run that is offline never sends it. A launch is an
 install's first when nothing an earlier run writes was on disk: no `analytics-usage.json` and no
 global `index.db`. The flags file alone is not enough, because it and its `lastRunVersion` only
 exist since 2026-08-29, while every release has opened `index.db` on every boot. A flags file that
@@ -230,10 +235,12 @@ word), `platform`),
 `agent_accounts` (an account problem counted in place of a report: a usage or sign-in read whose
 every failed CLI run in a row timed out while the pty host's watchdog said the OS did not run it,
 once per streak; a stale usage read streak whose plan check marked the account refused, once per
-streak; or, for an agent that keeps each home's login apart, its own home that took a listed login
+streak; a usage read skipped because the CLI is too old for the flags it needs, once per streak; or,
+for an agent that keeps each home's login apart, its own home that took a listed login
 while no Kangentic window held the focus and no Kangentic sign-in ran, once per agent per run;
 extras: `reason`
-(`run_timed_out_host_not_scheduled`, `cache_stale_plan_refused`, `outside_sign_in_while_away`),
+(`run_timed_out_host_not_scheduled`, `cache_stale_plan_refused`, `cli_too_old`,
+`outside_sign_in_while_away`),
 `account_problem` (`usage-read-empty`, `identity-read-failed`, `identity-changed`), `agent`,
 `platform`),
 `agent_session_id` (an agent's session id that came after the capture window while the pty host's
@@ -242,7 +249,10 @@ run in place of an `AgentSessionIdCapturedLateError` report; extras: `reason`
 (`late_id_host_not_scheduled`), `agent`, `platform`; and a late or missing id that waited behind a
 startup screen its user answers, counted once per agent and screen per run in place of its report;
 extras: `reason` (`id_behind_user_screen`), `agent`, `startup_screen` (an `AgentStartupScreen`
-word), `platform`),
+word), `platform`; and a late id that landed with its session's first prompt, so the agent's start
+was slow and the capture was not, counted once per agent per run in place of its report; extras:
+`reason` (`id_with_first_prompt`), `agent`, `opening_prompt` (`command_line`, `typed`, `none`,
+`unknown`), `typed_line_s` and `captured_after_s` (seconds buckets), `platform`),
 `task_reap` (a task leftover reap or a leftover-list Stop that ran out of time while the pty host's
 watchdog said the OS did not run it, counted once per stage and code per run in place of a
 `task_reap` report; a reap that failed in pass `first` is run once more first, and counted only when
@@ -292,19 +302,19 @@ never carry it, and they are separate from the local crash-log system under
 `.kangentic/logs/crashes/`, which records its own JSON files and never reaches usage analytics.
 
 Every event also carries the app version and the app language, and Umami derives the OS from the
-request's user agent and a country, region and city from the IP address, which it does not store
+request's user agent and a country and region from the IP address, which it does not store
 (see "Our Umami server" below).
 
 ### Unique Installs
 
-Kangentic generates its own pseudonymous `clientId` and sends it with every event as Umami's distinct id (see "Our Umami server" below). That does not make Umami's visitor count an install count. Umami 3.5.1 derives its session id from the website, the IP address, the User-Agent, a salt and the distinct id, so an install that changes network, or whose User-Agent carries a new Chrome version after an update, starts another session. Umami's own docs say so: "Setting a Distinct ID does not merge sessions together" ([Distinct IDs](https://docs.umami.is/docs/distinct-ids)). Measured on 6 Dec 2026, live 0.70.0 traffic ran 43 sessions for 31 installs over the week. New installs are counted by the once-per-install `first_launch` event instead (above).
+Kangentic generates its own pseudonymous `clientId` and sends it with every event as Umami's distinct id (see "Our Umami server" below). Our server counts one user per install: `SESSION_FROM_DISTINCT_ID`, a setting of our fork since its release 2.0.0 (6 Dec 2026), derives the session id from the app, a fixed salt and the distinct id alone. Stock Umami 3.5.1 also hashes the IP address and the User-Agent, so an install that changed network, or whose User-Agent carried a new Chrome version after an update, started another session. Measured on 6 Dec 2026, before the switch, live 0.70.0 traffic ran 43 sessions for 31 installs over the week, and sessions recorded before it stay split. The IP address and the User-Agent still go into the hash that makes a visit id. The analytics dashboard counts new installs by distinct id, from each one's first event (see `first_launch` above).
 
-The id is 32 characters everywhere: what Umami receives, what Settings > Privacy shows and copies, the Sentry user, and every event property. `resolveClientId` cuts it to `CLIENT_ID_LENGTH` (32), cached and fresh values alike, so a cache written by an older release with the full 64-character digest reads back as its first 32. An older release's random fallback id was a UUID with dashes, and it reads back as its first 32 characters, dashes included, because those are the 32 the deletion script and the history import key on for that install. Umami keeps only the first 50 characters of an id, so a 64-character id a user quoted for deletion matched nothing on the server; the relay's `delete-install.sh` and the import of the Aptabase history both key on the first 32.
+The id is 32 characters everywhere: what Umami receives, what Settings > Privacy shows and copies, the Sentry user, and every event property. `resolveClientId` cuts it to `CLIENT_ID_LENGTH` (32), cached and fresh values alike, so a cache written by an older release with the full 64-character digest reads back as its first 32. An older release's random fallback id was a UUID with dashes, and it reads back as its first 32 characters, dashes included, because those are the 32 the deletion script and the history import key on for that install. Umami keeps only the first 50 characters of an id, so a 64-character id a user quoted for deletion matched nothing on the server; the analytics repository's `delete-install.sh` and the import of the Aptabase history both key on the first 32.
 
 - **Derivation:** `clientId` is the first 32 characters of an HMAC-SHA256 digest of the OS machine id (SHA-256-hashed first, in `src/main/analytics/machine-id.ts`) and a hash of the OS home directory, keyed with a fixed Kangentic salt. It is a one-way, non-reversible digest containing no raw machine identifiers, paths, or usernames.
 - **Stability:** stable across app updates and a clean uninstall/reinstall, because it is derived from the OS install itself rather than data Kangentic's own uninstaller would remove. It is unique per OS user, so two accounts on a shared machine get distinct ids.
 - **Fallback:** if the OS machine-id source is unavailable (e.g. a hardened or containerized environment), or the read does not answer within 3 seconds, Kangentic falls back to a random id (a UUID without its dashes, 32 hex characters) persisted locally; that id does not survive a reinstall.
-- **Control:** `clientId` is on by default and shares the same `KANGENTIC_TELEMETRY` control as every other event below - there is no separate opt-out.
+- **Control:** `clientId` is sent wherever analytics is on (by default only in an official build) and shares the same `KANGENTIC_TELEMETRY` control as every other event below - there is no separate opt-out.
 
 ## What We Don't Collect
 
@@ -335,7 +345,8 @@ Kangentic sends usage analytics to its own server, which runs [Umami](https://um
 open-source analytics platform:
 
 - No cookies
-- IP addresses are used for a country, region and city lookup only, and never stored
+- IP addresses give a country and region and go into the hash that makes a visit id, and are never
+  stored
 - No name, email or account is collected or stored
 
 The distinct id is Kangentic's own pseudonymous, non-reversible `clientId` (see "Unique Installs"
@@ -345,18 +356,18 @@ says so.
 
 ### Our Umami server
 
-Every event `trackEvent` sends goes to `https://analytics.kangentic.com`, which runs Umami and is
-deployed from the kangentic-relay repository. `src/main/analytics/umami.ts` is the client.
+Every event `trackEvent` sends goes to `https://analytics.kangentic.com`, which runs our fork of
+Umami and is deployed from the [Kangentic/analytics](https://github.com/Kangentic/analytics)
+repository. `src/main/analytics/umami.ts` is the client.
 
 - **Shape.** Each event is a `POST /api/send` with Umami's web payload: the fixed Desktop website
   id, hostname `desktop.kangentic.com`, the app version as the path (`/0.70.0`) and as the bare
-  page title (`0.70.0`, which the boards' Versions panels list), the app's locale, the event name
-  and its properties as `data`.
+  page title (`0.70.0`), the app's locale, the event name and its properties as `data`.
 - **The install is the distinct id.** Every payload carries `clientId` as Umami's distinct `id`,
   on every event rather than only `app_launch`. It is taken out of `data`, so it is stored once and
   the server's 13-month id replacement leaves no copy behind. Events tracked before the id
   resolves at startup wait in a queue of at most 50; an event without an id would count a made-up
-  visitor. Umami still splits one install into several sessions (see "Unique Installs" above).
+  visitor. The server counts one user per id (see "Unique Installs" above).
 - **One page view per clock hour.** Umami counts a day's users from that day's page views only,
   so before the first event of each UTC hour the client sends a page view at `/<version>`. An
   install that only sends events on a day still counts, and Views reads as hours of use.
@@ -364,7 +375,9 @@ deployed from the kangentic-relay repository. `src/main/analytics/umami.ts` is t
   machine's platform, which Umami reads as Windows 10, Mac OS or Linux. Electron's own carries
   `Electron/`, which Umami would read as a bot. The OS version and Linux distro travel on
   `app_launch` instead (above).
-- **IP addresses.** Umami derives a country, region and city from the IP address and stores no IP.
+- **IP addresses.** Umami records a country and region from the IP address and stores no IP. Since
+  release 8.0.0 of the analytics repository (23 Dec 2026) the server records no city. It still
+  stores the cities it recorded before that release.
 - **No crash on a dropped response.** `postToUmami` listens for `error` on the request and on the
   response. A response that fails after its headers throws from `IncomingMessage.destroy`, and
   with no listener it reads as a fatal: an earlier analytics SDK that left the response bare did
@@ -422,12 +435,24 @@ AND Sentry). `KANGENTIC_ERROR_REPORTING` controls Sentry alone:
 | Variable | Value | Behavior |
 |----------|-------|----------|
 | `KANGENTIC_TELEMETRY` | `0` or `false` | ALL telemetry disabled: analytics and error reporting (opt-out) |
-| `KANGENTIC_TELEMETRY` | `1` or `true` | Telemetry enabled, even in dev builds (for local debugging) |
-| `KANGENTIC_TELEMETRY` | *(unset)* | Enabled in production only (default) |
+| `KANGENTIC_TELEMETRY` | `1` or `true` | Telemetry enabled in any build, dev and self-packaged ones included (for local debugging) |
+| `KANGENTIC_TELEMETRY` | *(unset)* | Enabled only in official builds (default) |
 | `KANGENTIC_ERROR_REPORTING` | `0` or `false` | Error reporting disabled; analytics unaffected |
-| `KANGENTIC_ERROR_REPORTING` | `1` or `true` | Error reporting enabled, even in dev builds (unless `KANGENTIC_TELEMETRY=0`) |
+| `KANGENTIC_ERROR_REPORTING` | `1` or `true` | Error reporting enabled in any build (unless `KANGENTIC_TELEMETRY=0`) |
 | `KANGENTIC_ERROR_REPORTING` | *(unset)* | Inherits the `KANGENTIC_TELEMETRY` behavior |
 | `KANGENTIC_UMAMI_URL` | a server URL | Replaces `https://analytics.kangentic.com` as the Umami server, for the local sink or a local Umami (see "Local verification") |
+
+An official build is a packaged app that our release workflow made. `release.yml` sets
+`KANGENTIC_OFFICIAL_BUILD=1` on its build step, and `isOfficialBuild` in `scripts/build.js` turns
+that into a constant in the bundle when the run is in `Kangentic/kangentic`. A dev run
+(`npm start`) and a copy you package yourself with `npm run package` or `npm run make` are not
+official, so they send nothing unless a switch turns them on. Usage events and error reports read
+the same function, `telemetryOnByDefault` (`src/main/analytics/build-origin.ts`). Every launch prints
+one `[telemetry]` line to the console with the build's origin and whether each of the two is on. The
+log file has it only when Persist console logs is on (`developer.persistConsoleLogs`).
+
+This is a default, not a security control. Anyone can set `KANGENTIC_OFFICIAL_BUILD` and
+`GITHUB_REPOSITORY` on their own build. A self-packaged copy of 0.75.1 or earlier sends both by default, because those versions had no such check.
 
 ### Opt-out examples
 

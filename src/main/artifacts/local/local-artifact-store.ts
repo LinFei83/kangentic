@@ -52,7 +52,7 @@ import type {
 import { isViewerPdfFile } from '../../../shared/artifacts/artifact-viewer-protocol';
 import { RefusalError } from '../../../shared/error-reporting/refusal';
 import { savedPdf } from './file-originals';
-import { isAbandonedStaging, mapInBatches, stagingName, type ArtifactCopySource, type ArtifactFs, type ArtifactReadHandle } from './artifact-fs';
+import { isAbandonedStaging, mapInBatches, stagingName, type ArtifactCopySource, type ArtifactFileHash, type ArtifactFs, type ArtifactReadHandle } from './artifact-fs';
 
 export type { ArtifactCopySource, ArtifactReadHandle };
 
@@ -184,6 +184,18 @@ function parsePromptFrom(value: unknown, notes: readonly string[] | undefined): 
   return compactSenders(value);
 }
 
+/**
+ * Whether the record names senders that do not fit its notes. The view shows such notes as the
+ * owner's, but a rule for the design guide needs to know (`design-guide-commands.ts`), so the
+ * record keeps the mark: a rewrite drops the damaged list, which would then read as "the owner
+ * sent all".
+ */
+function sendersUnreadable(value: unknown, mark: unknown, notes: readonly string[] | undefined): boolean {
+  if (notes === undefined) return false;
+  if (mark === true) return true;
+  return value !== undefined && !(Array.isArray(value) && value.length === notes.length && value.every(isNoteSender));
+}
+
 /** The senders as a record keeps them: undefined when the owner sent every note. */
 function compactSenders(senders: readonly ArtifactNoteSender[]): ArtifactNoteSender[] | undefined {
   return senders.some((sender) => sender !== 'owner') ? [...senders] : undefined;
@@ -225,6 +237,7 @@ function parseRecord(text: string, taskId: string, artifactId: string): LocalArt
       ...(isViewerPdfFile(version.pdf) ? { pdf: version.pdf } : {}),
       ...(prompt ? { prompt } : {}),
       ...(promptFrom ? { promptFrom } : {}),
+      ...(sendersUnreadable(version.promptFrom, version.promptFromUnknown, prompt) ? { promptFromUnknown: true as const } : {}),
       ...(typeof version.savedInLane === 'string' && version.savedInLane !== '' ? { savedInLane: version.savedInLane } : {}),
     });
   }
@@ -256,6 +269,7 @@ function parseRecord(text: string, taskId: string, artifactId: string): LocalArt
     nextVersion: Math.max(value.nextVersion, (versions[versions.length - 1]?.number ?? 0) + 1),
     ...(pendingPrompt ? { pendingPrompt } : {}),
     ...(pendingPromptFrom ? { pendingPromptFrom } : {}),
+    ...(sendersUnreadable(value.pendingPromptFrom, value.pendingPromptFromUnknown, pendingPrompt) ? { pendingPromptFromUnknown: true as const } : {}),
     ...(published ? { published } : {}),
     createdAt: typeof value.createdAt === 'string' ? value.createdAt : now(),
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : now(),
@@ -429,6 +443,20 @@ export class LocalArtifactStore {
   /** Every file of a version, by its path in it, to copy from where it is. Refused when the version's folder is gone. */
   async versionFiles(taskId: string, artifactId: string, version: number): Promise<{ path: string; source: ArtifactCopySource }[]> {
     return this.filesUnder(this.contentFolder(taskId, artifactId, version));
+  }
+
+  /**
+   * Every file of a version with its size, and its SHA-256 where the machine that holds it hashes it
+   * in the same ask (a host). A null hash is the caller's to work out. Refused when the version's folder is gone.
+   */
+  async versionListing(taskId: string, artifactId: string, version: number): Promise<ArtifactFileHash[]> {
+    if (!this.fileSystem.hashTree) {
+      const files = await this.versionFiles(taskId, artifactId, version);
+      return files.map((file) => ({ path: file.path, size: file.source.size, hash: null }));
+    }
+    const listed = await this.fileSystem.hashTree(this.contentFolder(taskId, artifactId, version));
+    if (listed === null) throw new LocalArtifactRefusal('That version is gone.');
+    return listed;
   }
 
   private async filesUnder(root: string): Promise<{ path: string; source: ArtifactCopySource }[]> {
@@ -679,7 +707,7 @@ export class LocalArtifactStore {
       const bytes = staged.bytes;
       const savedAt = now();
       // The notes and who sent each move to the new version together, so the two lists stay in step.
-      const { pendingPrompt: prompt, pendingPromptFrom: promptFrom, ...rest } = current;
+      const { pendingPrompt: prompt, pendingPromptFrom: promptFrom, pendingPromptFromUnknown: promptFromUnknown, ...rest } = current;
       const artifact: LocalArtifact = {
         ...rest,
         ...(name !== null ? { name, nameChosen: true as const } : {}),
@@ -691,6 +719,7 @@ export class LocalArtifactStore {
           ...pdf,
           ...(prompt ? { prompt } : {}),
           ...(prompt && promptFrom ? { promptFrom } : {}),
+          ...(prompt && promptFromUnknown ? { promptFromUnknown } : {}),
           ...laneOf(input),
         }],
         nextVersion: number + 1,
@@ -839,7 +868,7 @@ export class LocalArtifactStore {
     await inTurn(taskId, artifactId, async () => {
       const current = await this.get(taskId, artifactId);
       if (!current) return;
-      const { pendingPrompt: beforeText, pendingPromptFrom: beforeFrom, ...rest } = current;
+      const { pendingPrompt: beforeText, pendingPromptFrom: beforeFrom, pendingPromptFromUnknown, ...rest } = current;
       const before = (beforeText ?? []).map((text, index) => ({ text, from: beforeFrom?.[index] ?? 'owner' as const }));
       const after = change(before);
       if (after.length === 0) {
@@ -847,7 +876,12 @@ export class LocalArtifactStore {
         return;
       }
       const pendingPromptFrom = compactSenders(after.map((note) => note.from));
-      await this.writeRecord({ ...rest, pendingPrompt: after.map((note) => note.text), ...(pendingPromptFrom ? { pendingPromptFrom } : {}) });
+      await this.writeRecord({
+        ...rest,
+        pendingPrompt: after.map((note) => note.text),
+        ...(pendingPromptFrom ? { pendingPromptFrom } : {}),
+        ...(pendingPromptFromUnknown ? { pendingPromptFromUnknown } : {}),
+      });
     });
   }
 

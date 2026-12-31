@@ -28,12 +28,17 @@ export interface ViewerViewState {
   zoom: number;
   /** This fit is on: the boards are fitted again whenever they or the view change size. */
   fit?: ViewerFit;
+  /** The file of the board whose own Fit is on (#1538), which is fitted again the same way. Never beside `fit`. */
+  fitBoard?: string;
+  /** The file of the board last fitted, once that Fit is off: the pan limit still reaches where it was put. Never beside `fitBoard`. */
+  restBoard?: string;
 }
 
 /** Text the viewer draws, translated by the renderer. */
 export interface ViewerLabels {
   play: string;
-  live: string;
+  /** The button on a board's tab that zooms to that board (#1538). */
+  fit: string;
   /** The title over the Original while v1 draws itself beside it. */
   original: string;
   /** The button beside Play that copies the board as an image. */
@@ -46,6 +51,10 @@ export interface ViewerLabels {
   resolved: string;
   /** Play's tip, which says what Play does: the board takes clicks and keys. */
   playTip: string;
+  /** Its tip on the live board. The Esc chip follows only when Escape would leave the board. */
+  leaveTip: string;
+  /** Fit's tip. */
+  fitTip: string;
 }
 
 /** Room the view's own floating controls take, so a board opens and stops clear of them. */
@@ -62,6 +71,8 @@ export interface ViewerThemeColors {
   muted?: string;
   /** A board tab's edge. */
   border?: string;
+  /** The dots while the Designer works (#1526). */
+  accent?: string;
 }
 
 export interface ViewerShowRequest {
@@ -162,7 +173,7 @@ export type ViewerEvent =
   /** Enter, or Ctrl+Enter (Cmd on a Mac), was pressed with the canvas focused: send every note. */
   | { type: 'send' }
   | { type: 'failed'; version: ViewerVersionRef | null; reason: ViewerShowFailure; detail: string | null }
-  | { type: 'view'; x: number; y: number; zoom: number; fit?: ViewerFit }
+  | { type: 'view'; x: number; y: number; zoom: number; fit?: ViewerFit; fitBoard?: string; restBoard?: string }
   /** A pan, a zoom or a glide began. A `view` follows once it rests. */
   | { type: 'moving' }
   /** A note's mark was clicked. */
@@ -189,6 +200,14 @@ export type ViewerEvent =
   | { type: 'box'; board: number; boardTitle: string; rect: ViewerRect; frameUrl: string }
   /** A tool's hotkey was pressed with the canvas focused: the toolbar does what a press on it does. */
   | { type: 'tool'; tool: ViewerPressedTool }
+  /**
+   * Escape was pressed on the canvas or in a live board, with a tool lit or nothing on the canvas to
+   * undo. The view decides what it does. A drag, the Timeline and a live board with no tool lit take it first.
+   * `fromBoard` marks one a live board sent, which its page can forge.
+   */
+  | { type: 'escape'; fromBoard?: true }
+  /** A zoom hotkey was pressed with the canvas focused: the zoom control does what a press on it does. */
+  | { type: 'zoomKey'; zoom: ViewerZoomKey }
   /** The view's own toggle (`taskDetail.toggleArtifacts`) was pressed with the canvas focused: put the view away. */
   | { type: 'toggleView' }
   /** Copy, beside Play on a board's tab, was pressed. */
@@ -225,12 +244,19 @@ export function isViewerTool(value: unknown): value is ViewerTool {
   return typeof value === 'string' && (VIEWER_TOOLS as readonly string[]).includes(value);
 }
 
+/** A part of the zoom control a hotkey presses (#1523 F1): the percentage, or one of the fits. */
+export type ViewerZoomKey = 'reset' | ViewerFit;
+
+export const VIEWER_ZOOM_KEYS: readonly ViewerZoomKey[] = ['reset', 'width', 'view'];
+
 /**
- * Each tool's hotkey as the person bound it (a canonical combo), and whether Mod is Cmd. `toggleView`
+ * Each tool's hotkey as the person bound it (a canonical combo), and whether Mod is Cmd. `zoom`
+ * holds the zoom control's, which work while nothing can be marked too. `toggleView`
  * is the view's own toggle, which the canvas passes on whenever it is sent, tools or not.
  */
 export interface ViewerToolKeys {
   combos: Partial<Record<ViewerPressedTool, string>>;
+  zoom?: Partial<Record<ViewerZoomKey, string>>;
   toggleView?: string;
   isMac: boolean;
 }
@@ -266,6 +292,8 @@ export interface ViewerCommands {
   setToolKeys(keys: ViewerToolKeys): void;
   /** While the Timeline is open: a drag moves the canvas and nothing marks it. */
   setViewOnly(on: boolean): void;
+  /** Whether the Designer works, which the canvas's dots say (#1526). The first after a load shows at once; later ones fade. */
+  setDesignerWorking(on: boolean, reduceMotion: boolean): void;
   /** A saved picture over the first board until the next version is drawn, or null to take it away. */
   showPicture(dataUrl: string | null): void;
   markPlaces(): ViewerMarkPlaces;

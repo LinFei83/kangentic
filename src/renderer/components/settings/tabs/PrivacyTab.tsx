@@ -91,20 +91,29 @@ export function PrivacyTab() {
             <li><Trans>App launches, operating system and version, architecture, and app language</Trans></li>
             <li><Trans>App crashes and errors (stack traces with machine-specific paths removed from app code)</Trans></li>
             <li><Trans>For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error&apos;s own text)</Trans></li>
-            <li><Trans>For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git&apos;s own text or its path)</Trans></li>
+            <li><Trans>For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git&apos;s own text or its path)</Trans></li>
             <li><Trans>For a task folder that could not be removed, whether the app had just stopped a process there and whether what held it was the app&apos;s own (never which program)</Trans></li>
+            <li><Trans>For a deleted project&apos;s folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app&apos;s own (never which program)</Trans></li>
+            <li><Trans>When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder&apos;s age (never their names)</Trans></li>
+            <li><Trans>When the app&apos;s search file is missing, a range for how many of the app&apos;s packages are missing</Trans></li>
             <li><Trans>When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running</Trans></li>
             <li><Trans>When a database write had to wait, a range for how long a background write held the database</Trans></li>
             <li><Trans>When the computer runs low on memory, ranges for how much the app, its agents and other programs were using</Trans></li>
             <li><Trans>For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)</Trans></li>
             <li><Trans>For a pull request read whose output could not be read, a fixed code for its shape, a size range, what asked for it and a range for how long it ran (never the output)</Trans></li>
+            <li><Trans>For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)</Trans></li>
+            <li><Trans>When no agent account could run a start, how many accounts had each sign-in status (never which accounts)</Trans></li>
             <li><Trans>For an agent that failed to start, whether the computer was online and could look up names (never which network)</Trans></li>
             <li><Trans>For an agent that failed to start on an SSH host, whether a dropped connection lost the host&apos;s answer and whether the host had the request (never which host)</Trans></li>
             <li><Trans>For an agent that failed to start, where its hooks found Node.js, the file type of its command, and a fixed code for a program the shell could not start (never its name)</Trans></li>
             <li><Trans>For an agent that failed to start, fixed codes for a command its shell&apos;s own startup could not run and for what the shell showed last (never the text)</Trans></li>
             <li><Trans>For an agent whose start failed or ran late, whether its CLI trusted Kangentic&apos;s hooks</Trans></li>
             <li><Trans>For an agent whose start failed or ran late, whether Kangentic marked its folder trusted for its CLI (never which folder)</Trans></li>
+            <li><Trans>For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)</Trans></li>
+            <li><Trans>For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting&apos;s value)</Trans></li>
+            <li><Trans>For a crash while the app was closing, whether you, an update or the system closed it</Trans></li>
             <li><Trans>For dictation that did not finish in time, the engine and model type, a range for how long the hold lasted, and how the dictation process answered (never what was said)</Trans></li>
+            <li><Trans>For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)</Trans></li>
             <li><Trans>With an error, the app&apos;s state as fixed ranges: time running, time since the computer woke, which window it came from, whether the window was showing or focused, how long since it was last focused, and whether the processor was slowed</Trans></li>
             <li><Trans>With an error on a Mac, whether App Nap was held off and how hot the computer ran</Trans></li>
             <li><Trans>A random id for each mobile relay connection attempt, which the relay&apos;s own log also keeps for about a week</Trans></li>
@@ -130,7 +139,7 @@ export function PrivacyTab() {
             <Trans>
               Usage analytics go to Kangentic&apos;s own server, which runs Umami, an
               open-source analytics platform. No cookies. Your IP address gives a
-              country, region and city, and is never stored. An analytics ID, not linked
+              country and region, and is never stored. An analytics ID, not linked
               to your name, email or account, is sent with each event.
             </Trans>
           </p>

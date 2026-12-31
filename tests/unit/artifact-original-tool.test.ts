@@ -23,8 +23,9 @@ const artifactNotes = vi.hoisted(() => vi.fn(async (_params: unknown, _context: 
 const kitFromPane = vi.hoisted(() => vi.fn(async (_request: unknown, _selectors: readonly string[]) => (
   { ok: true, data: { url: 'http://localhost:3000/', kit: { sheets: [], page: '', fragments: [], assets: new Map() } } }
 )));
+const originalFromPane = vi.hoisted(() => vi.fn(async (_request: unknown) => ({ ok: true, data: captured })));
 vi.mock('../../src/main/agent/commands', () => ({ commandHandlers: { artifact_original: artifactOriginal, artifact_save: artifactSave, artifact_picture: artifactPicture, artifact_kit: artifactKit, artifact_notes: artifactNotes } }));
-vi.mock('../../src/main/artifacts/local/pane-original', () => ({ originalFromPane: vi.fn(async () => ({ ok: true, data: captured })), kitFromPane }));
+vi.mock('../../src/main/artifacts/local/pane-original', () => ({ originalFromPane, kitFromPane }));
 
 import { registerArtifactTools } from '../../src/main/agent/mcp-http/artifact-tools';
 import type { RequestResolver } from '../../src/main/agent/mcp-http/project-resolver';
@@ -127,6 +128,59 @@ describe('the kangentic_artifact_original tool', () => {
   });
 });
 
+// #1517: a capture that opened the hidden page says so to the agent. The note is about this answer only.
+describe('the note of a capture that opened the page itself', () => {
+  const NOTE = 'No page was open, so this tool opened one.';
+
+  interface ToolAnswer {
+    isError?: boolean;
+    content: Array<{ type: string; text: string }>;
+  }
+
+  const CAPTURE_TOOLS = [
+    {
+      toolName: 'kangentic_artifact_original',
+      args: { name: 'Checkout page' },
+      command: artifactOriginal,
+      contextKey: 'capturedOriginal',
+      captureOnce: () => originalFromPane.mockResolvedValueOnce({ ok: true, data: { ...captured, captureNote: NOTE } }),
+    },
+    {
+      toolName: 'kangentic_artifact_kit',
+      args: { fragments: {} },
+      command: artifactKit,
+      contextKey: 'capturedKit',
+      captureOnce: () => kitFromPane.mockResolvedValueOnce({ ok: true, data: { url: 'http://localhost:3000/', kit: { sheets: [], page: '', fragments: [], assets: new Map() }, captureNote: NOTE } } as never),
+    },
+  ];
+
+  const call = async (toolName: string, args: unknown): Promise<ToolAnswer> => {
+    const tool = toolOf(registeredFor('drawer'), toolName);
+    return await tool.callback(tool.inputSchema.parse(args)) as ToolAnswer;
+  };
+
+  it.each(CAPTURE_TOOLS)('is added to what $toolName answers, and never reaches the command', async ({ toolName, args, command, contextKey, captureOnce }) => {
+    captureOnce();
+
+    const answer = await call(toolName, args);
+
+    expect(answer.content[0].text).toContain(NOTE);
+    const context = command.mock.calls[0][1] as Record<string, object>;
+    expect(context[contextKey]).toBeDefined();
+    expect(context[contextKey]).not.toHaveProperty('captureNote');
+  });
+
+  it.each(CAPTURE_TOOLS)('is left off a refusal from $toolName, whose capture kept nothing', async ({ toolName, args, command, captureOnce }) => {
+    captureOnce();
+    command.mockResolvedValueOnce({ success: false, error: 'No such artifact.' } as never);
+
+    const answer = await call(toolName, args);
+
+    expect(answer.isError).toBe(true);
+    expect(answer.content).toEqual([{ type: 'text', text: 'No such artifact.' }]);
+  });
+});
+
 // #1495: the task's agent relays the owner's notes on a version; lose an argument and the Design agent hears the wrong version or nothing.
 describe('the kangentic_artifact_notes tool', () => {
   it('hands the artifact, version, notes and task to the command, with the caller and its role', async () => {
@@ -162,13 +216,25 @@ describe('the kangentic_artifact_picture tool', () => {
   it('answers in words alone when there is none to show', async () => {
     expect(await picture()).toEqual({ content: [{ type: 'text', text: 'Saved the picture.' }] });
   });
+
+  // #1508: drop `steps` on the way in and a motion check silently answers with one plain picture.
+  it('passes steps to the command, a malformed one too, so the command names it by its number', async () => {
+    artifactPicture.mockClear();
+    const tool = toolOf(registeredFor('drawer'), 'kangentic_artifact_picture');
+    const steps = [{ picture: 'rest' }, 'click'];
+
+    await tool.callback(tool.inputSchema.parse({ artifactId: 'abcdefghijkl', steps }));
+
+    expect(artifactPicture).toHaveBeenCalledTimes(1);
+    expect(artifactPicture.mock.calls[0][0]).toMatchObject({ artifactId: 'abcdefghijkl', steps });
+  });
 });
 
 describe('the tools a Design agent has from the start', () => {
   const loadedFor = (role?: DesignRole) => [...registeredFor(role)].filter(([, tool]) => tool._meta?.['anthropic/alwaysLoad'] === true).map(([name]) => name);
 
   it('are the ones it draws with, and no other agent pays their context', () => {
-    expect(loadedFor('drawer')).toEqual(['kangentic_artifact_save', 'kangentic_artifact_kit', 'kangentic_artifact_read', 'kangentic_artifact_picture']);
+    expect(loadedFor('drawer')).toEqual(['kangentic_artifact_save', 'kangentic_artifact_kit', 'kangentic_artifact_read', 'kangentic_artifact_picture', 'kangentic_design_guide']);
     expect(loadedFor('task_agent')).toEqual([]);
     expect(loadedFor()).toEqual([]);
   });

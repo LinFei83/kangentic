@@ -4,6 +4,7 @@ import { useLocalArtifactsStore } from '../../stores/local-artifacts-store';
 import { handleArtifactsChanged } from '../../components/artifacts/artifacts-first-save';
 import { useMonitorStore } from '../../stores/monitor-store';
 import { useSessionStore } from '../../stores/session-store';
+import { useWorkflowStore } from '../../stores/workflow-store';
 import { PopOutMonitorRoot } from '../roots/PopOutMonitorRoot';
 import type { SurfaceDescriptor } from '../surface-registry';
 
@@ -102,14 +103,14 @@ export const monitorSurface: SurfaceDescriptor<'monitor'> = {
     // stale base. Value equality re-hydrates only when the monitor view truly
     // changed on disk (i.e. the main window wrote it).
     // Which tasks hold their one browser surface OFFSCREEN. A task detail hosted
-    // in this window renders the Browser pill, whose alive dot reads that set,
+    // in this window renders the Browser pill, whose badge reads that set,
     // and this renderer never mounts App.tsx - so without seeding and
     // subscribing here the pill reads dark for a browser that exists. Read once
     // (the set can predate this window by hours), then live on the push, which
     // this surface declares in its `channels`.
     void useSessionStore.getState().loadBrowserOffscreenTasks();
-    const unsubscribeOffscreen = window.electronAPI.browser?.onOffscreenSurfaces?.((taskIds) => {
-      useSessionStore.getState().setBrowserOffscreenTasks(taskIds);
+    const unsubscribeOffscreen = window.electronAPI.browser?.onOffscreenSurfaces?.((surfaces) => {
+      useSessionStore.getState().setBrowserOffscreenTasks(surfaces);
     });
     if (unsubscribeOffscreen) signal.addEventListener('abort', unsubscribeOffscreen);
     // Which owners' pages have stopped (task #1226): the hosted pill's badge and
@@ -134,6 +135,15 @@ export const monitorSurface: SurfaceDescriptor<'monitor'> = {
     });
     signal.addEventListener('abort', unsubscribeBuildEnded);
 
+    // A hosted task detail's workflow pane follows its task on this push, whoever
+    // moves it. Only for a workflow a pane shows: the store reads every project's
+    // workflows on a push, and nothing else in this window draws one.
+    const unsubscribeWorkflows = window.electronAPI.workflows.onChanged((changed) => {
+      const workflows = useWorkflowStore.getState();
+      if (workflows.watchedDetails[changed.workflowId]) workflows.handleChanged(changed);
+    });
+    signal.addEventListener('abort', unsubscribeWorkflows);
+
     const unsubscribeConfig = useConfigStore.subscribe((state, previous) => {
       if (deepEqual(state.config.monitor, previous.config.monitor)) return;
       useMonitorStore.getState().hydrateView(state.config.monitor);
@@ -156,6 +166,8 @@ export const monitorSurface: SurfaceDescriptor<'monitor'> = {
     void useSessionStore.getState().loadBrowserCrashedTasks();
     void useConfigStore.getState().loadAgentList();
     void useLocalArtifactsStore.getState().loadKnownTasks();
+    if (Object.keys(useWorkflowStore.getState().watchedDetails).length > 0) void useWorkflowStore.getState().loadAllWorkflows();
+    void useWorkflowStore.getState().loadWatchedDetails();
   },
 
   inAppSurface: 'monitor-overlay',

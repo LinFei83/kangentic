@@ -1,7 +1,7 @@
 import { create, type StateCreator } from 'zustand';
 import { refreshPinnedStore, sharedModuleState } from './hmr-store-pin';
 import { readPanelPlaces } from '../utils/command-terminal-panel';
-import type { AppConfig, CommandTerminalPanelPlaces, ConfigSetResult, DeepPartial, AgentDetectionInfo, OnboardingBaseline, OnboardingStepKey, SerializedWorkspace, ThemeMode } from '../../shared/types';
+import type { AppConfig, CommandTerminalPanelPlaces, ConfigSetResult, DeepPartial, DesignGuideEdit, AgentDetectionInfo, OnboardingBaseline, OnboardingStepKey, SerializedWorkspace, ThemeMode } from '../../shared/types';
 import type { CommandTerminalRailState } from '../../shared/command-terminal/command-terminal-rail';
 import { DEFAULT_CONFIG, resolveTheme } from '../../shared/types';
 import { deepMergeConfig } from '../../shared/config/object-utils';
@@ -72,6 +72,8 @@ interface ConfigStore {
   /** Persist a global config partial. Resolves with whether the write reached disk;
    *  only the settings panel acts on that (see `ConfigSetResult`). */
   updateConfig: (partial: DeepPartial<AppConfig>) => Promise<ConfigSetResult>;
+  /** Save the owner's changes to the design guide. Main merges them with any an agent made since. */
+  saveDesignGuide: (edit: DesignGuideEdit) => Promise<ConfigSetResult>;
   /** Dismiss the onboarding checklist for a project (adds its id to `onboardedProjectIds`). */
   markProjectOnboarded: (projectId: string) => void;
   /** Record what a project's watched settings looked like before the user touched them, so
@@ -361,6 +363,12 @@ const configStoreInitializer: StateCreator<ConfigStore> = (set, get) => {
       set({ loading: true });
       const configs = await refreshConfigs();
       set({ ...withSeededWorkspace(configs), loading: false });
+    },
+
+    saveDesignGuide: async (edit) => {
+      const result = await window.electronAPI.localArtifacts.saveDesignGuide(edit);
+      set(withSeededWorkspace(await refreshConfigs()));
+      return result;
     },
 
     updateConfig: async (partial) => {
@@ -882,7 +890,7 @@ const unsubscribeMotionSync = useConfigStore.subscribe((state, prevState) => {
 });
 
 // Vite keeps one dispose callback per module, and a later `hot.dispose` call replaces an
-// earlier one. So every stash and teardown in this module lives in this one callback.
+// earlier one. So every teardown in this module lives in this one callback.
 // @ts-expect-error -- Vite handles import.meta.hot; tsc's "module": "commonjs" doesn't support it
 if (import.meta.hot) {
   // @ts-expect-error -- Vite handles import.meta.hot

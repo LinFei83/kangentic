@@ -38,9 +38,9 @@ its PTY exits. `isCommandTerminalSession` excludes it. See
 ## Identity survives a renderer reload
 
 Which Command Terminal window owns which PTY is a `(projectId, slot)` pairing held in the
-renderer's `transientSessions` map. That map is renderer-only memory: HMR preserves it via
-`import.meta.hot.data`, a full page reload does not. Main keeps every transient PTY running
-regardless, so without recovery a reload left a live conversation with nothing pointing at it,
+renderer's `transientSessions` map. That map is renderer-only memory, held in the session store
+whose instance is pinned in `import.meta.hot.data`. A hot update keeps it, a full page reload does
+not. Main keeps every transient PTY running regardless, so without recovery a reload left a live conversation with nothing pointing at it,
 and the window came back as an empty fresh boot.
 
 Main is the authority for the pairing. `ManagedSession` retains `commandTerminalSlot`,
@@ -75,7 +75,8 @@ one (`slot-1` to `slot-4`) when it is free, else the lowest free one. The projec
 Command Terminal rows, in-flight reservations and recorded SSH slots count as occupied. Workflow
 agents and shell panes have no Command Terminal slot. A start past
 `MAX_COMMAND_TERMINALS` is refused (`command-terminal-limit`). The reservation is taken before the
-first await and released when the launch finishes.
+first await and released once the terminal's row registers, which holds the slot from then on. A
+start that fails before that releases it too.
 
 `resolveSpawnCli` finds the agent on the registered project's host, or uses local CLI detection for
 a local project. An unavailable host refuses the launch before local detection. The following
@@ -88,8 +89,9 @@ steps use the registered path for configuration and adapter path mapping.
    response carries a `checkoutError` the renderer toasts ("Staying on ..."); nothing else runs.
    Otherwise the handler checks out the target if needed, then fast-forwards it onto
    `origin/<target>` (`--ff-only`, failure ignored) whenever the fetch produced a remote start
-   point. A checkout failure falls back to the current branch with a `checkoutError`, and git's
-   own reason goes to the log rather than the toast. This runs
+   point. A checkout git did not finish falls back to the current branch with a `checkoutError`,
+   and git's own reason goes to the log rather than the toast. One where only the repository's
+   `post-checkout` hook failed keeps the target branch, with no `checkoutError`. This runs
    on a cold spawn only; a reattach never fetches or checks out
 2. Create a session directory at `.kangentic/sessions/<sessionId>/` for bridge files. It is named by the session, not by the tag: a restored terminal keeps its tag, and the project-open sweep running in the same cold open would delete last run's directory
 3. `await adapter.ensureTrust(projectRoot, cliTarget)` - trust pre-population, `kangentic` MCP enablement,
@@ -119,15 +121,21 @@ Terminal window both rely on that.
 
 ### Saved prompt delivery
 
-The board toolbar's Prompts menu sends the project and saved prompt IDs to the same start handler. Main reads that
+A prompt picked in the board toolbar's Prompts menu sends the project and saved prompt IDs to the same
+start handler, with the slot of the window the panel opened for it. A start with no panel to show it names no slot, and main picks one. Main reads that
 project's prompts from its board files, snapshots the text, and refuses a removed prompt before
 starting a PTY. A Command Terminal has no task, so the prompt's task template variables are
 dropped (`interpolatePromptWithoutTask`). The new conversation counts as used. Its slot cannot be
 replaced by an Earlier selection.
 
-The adapter puts the opening text on the command line when it can preserve it. A typed opening
+The adapter puts the opening text on the command line when it can preserve it. An opening too long
+for its command line, or one a `.cmd` shim would refuse, is typed in where the adapter's
+`firstPromptMayBeTyped` allows and refused otherwise
+([A prompt too long for its command line](spawn-flow.md#a-prompt-too-long-for-its-command-line)). A typed opening
 waits through queue promotion and for the agent's input to accept bracketed paste. It submits
 once. If the app cannot confirm delivery, it leaves the terminal open and reports uncertainty.
+The start answers only then, but it stops holding the slot once its terminal registers, so a branch
+switch meanwhile can start the next terminal there.
 Reattachment and restart carry the conversation ID. Only a new saved prompt selection carries
 the saved text.
 

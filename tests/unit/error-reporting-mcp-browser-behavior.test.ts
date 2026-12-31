@@ -171,6 +171,7 @@ function reportedTags(): Record<string, string> {
 /** Every tag a failed capture adds to its report, and no other driver error carries. */
 const CAPTURE_TAG_NAMES = [
   'surface', 'host_window', 'hold', 'host_hold', 'guest_hold', 'since_wake', 'display_server', 'cpu_speed_limit',
+  'document_commits', 'page_loading', 'page_answered',
 ] as const;
 
 beforeEach(() => {
@@ -426,10 +427,21 @@ describe('withGuest reports a driver failure', () => {
      * nothing useful, which the capture path already tolerates, so the real
      * `captureScreenshotWithBudget` runs the whole way to the 5 s bound.
      */
-    function uncompositedGuest(withHost: boolean, hostAnswers = true, guestAnswers = true, events?: EventEmitter) {
-      const sendCommand = (method: string): Promise<unknown> => (
-        method === 'Page.captureScreenshot' ? new Promise(() => undefined) : Promise.resolve({ result: {} })
-      );
+    function uncompositedGuest(
+      withHost: boolean,
+      hostAnswers = true,
+      guestAnswers = true,
+      events?: EventEmitter,
+      page: { loading?: boolean; blocksOnceCaptured?: boolean } = {},
+    ) {
+      let captured = false;
+      const sendCommand = (method: string): Promise<unknown> => {
+        if (method === 'Page.captureScreenshot') {
+          captured = true;
+          return new Promise(() => undefined);
+        }
+        return captured && page.blocksOnceCaptured ? new Promise(() => undefined) : Promise.resolve({ result: {} });
+      };
       // A renderer whose compositor stopped, or that the OS did not run, never answers the hold's own calls.
       const neverAnswers = (): Promise<unknown> => new Promise(() => undefined);
       const hostCapturePage = hostAnswers ? async () => ({}) : neverAnswers;
@@ -441,6 +453,7 @@ describe('withGuest reports a driver failure', () => {
         // A test that commits documents passes an emitter; the rest keep the no-op stubs.
         on: events ? events.on.bind(events) : () => undefined,
         off: events ? events.off.bind(events) : () => undefined,
+        isLoadingMainFrame: () => page.loading === true,
         debugger: { sendCommand },
         ...(withHost ? { hostWebContents: host } : {}),
       };
@@ -557,6 +570,120 @@ describe('withGuest reports a driver failure', () => {
         expect(reportHandledError).toHaveBeenCalledTimes(1);
         expect(reportedTags()).toMatchObject({ error_name: 'ScreenshotNotComposited', document_commits: expected });
       });
+    });
+
+    // DESKTOP-83 on 0.75.0: a page still loading has no frame to give, so the guest's hold never
+    // answers while the host's does. The agent is told to wait, and nothing here failed.
+    describe('counts a page still loading (page_loading)', () => {
+      async function timeOutParkedCapture(
+        page: { loading: boolean; blocksOnceCaptured?: boolean },
+        sides: { hostAnswers: boolean; guestAnswers: boolean },
+        window = { isMinimized: () => false, isVisible: () => true },
+      ): Promise<DriverResult<unknown>> {
+        browserPaneRegistry.detachAll();
+        browserPaneRegistry.register({
+          handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null, visibility: 'parked',
+        });
+        vi.mocked(webContents.fromId).mockReturnValue(
+          uncompositedGuest(true, sides.hostAnswers, sides.guestAnswers, undefined, page) as never,
+        );
+        vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(window as never);
+        return captureUntilTimeout();
+      }
+
+      it.each([
+        { guestHold: 'none', guestAnswers: false },
+        { guestHold: 'settled', guestAnswers: true },
+      ])('counts it once per run, sends nothing, and tells the agent to wait, with the guest side $guestHold', async ({ guestAnswers }) => {
+        const result = await timeOutParkedCapture({ loading: true }, { hostAnswers: true, guestAnswers });
+        await timeOutParkedCapture({ loading: true }, { hostAnswers: true, guestAnswers });
+        await vi.advanceTimersByTimeAsync(PAST_ANY_GAP_WAIT_MS);
+
+        expect(result.ok ? '' : result.error.detail).toMatch(/still loading.*kangentic_browser_wait/);
+        expect(reportHandledError).not.toHaveBeenCalled();
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'page_loading', surface: 'parked' }]);
+      });
+
+      it('still reports the same timeout of a page that had finished loading', async () => {
+        await timeOutParkedCapture({ loading: false }, { hostAnswers: true, guestAnswers: false });
+
+        expect(unavailableCaptureEvents()).toEqual([]);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportedTags()).toMatchObject({
+          error_name: 'ScreenshotNotComposited', surface: 'parked', host_hold: 'settled', guest_hold: 'none', page_loading: 'no',
+        });
+      });
+
+      // A page cannot stop Kangentic's own window from drawing, so this is a fault in the hold.
+      it('still reports a loading page whose host side never answered', async () => {
+        await timeOutParkedCapture({ loading: true }, { hostAnswers: false, guestAnswers: false });
+
+        expect(unavailableCaptureEvents()).toEqual([]);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportedTags()).toMatchObject({ hold: 'armed', host_hold: 'none', page_loading: 'yes' });
+      });
+
+      // A page that answers nothing is stuck, so its loading does not explain the timeout.
+      it('still reports a loading page that does not answer either, and never counts it', async () => {
+        await timeOutParkedCapture({ loading: true, blocksOnceCaptured: true }, { hostAnswers: true, guestAnswers: false });
+        await vi.advanceTimersByTimeAsync(PAST_ANY_GAP_WAIT_MS);
+
+        expect(unavailableCaptureEvents()).toEqual([]);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportedTags()).toMatchObject({
+          error_name: 'ScreenshotNotComposited', host_hold: 'settled', page_loading: 'yes', page_answered: 'no',
+        });
+      });
+
+      it('still reports a loading page in a host hidden outright, where no page can draw', async () => {
+        await timeOutParkedCapture(
+          { loading: true }, { hostAnswers: true, guestAnswers: true }, { isMinimized: () => false, isVisible: () => false },
+        );
+
+        expect(unavailableCaptureEvents()).toEqual([]);
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect(reportedTags()).toMatchObject({ hold: 'skipped_hidden', page_loading: 'yes' });
+      });
+
+      it('counts a loading lane, which has no host side to answer', async () => {
+        browserPaneRegistry.detachAll();
+        browserPaneRegistry.register({
+          handle: 'lane_s', kind: 'lane', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null,
+        });
+        vi.mocked(webContents.fromId).mockReturnValue(uncompositedGuest(false, true, true, undefined, { loading: true }) as never);
+
+        await captureUntilTimeout();
+
+        expect(reportHandledError).not.toHaveBeenCalled();
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'page_loading', surface: 'lane' }]);
+      });
+
+      it('names the machine, not the page, when the CPU was held under half speed too', async () => {
+        noteCpuSpeedLimit(30);
+
+        await timeOutParkedCapture({ loading: true }, { hostAnswers: true, guestAnswers: false });
+
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'cpu_limited', surface: 'parked' }]);
+      });
+    });
+
+    // DESKTOP-8A: neither the report nor the agent's answer could say what the page was doing.
+    it.each([
+      { label: 'a page that does not answer', page: { blocksOnceCaptured: true }, page_loading: 'no', page_answered: 'no', says: /did not answer.*kangentic_browser_wait/ },
+      { label: 'an idle page', page: {}, page_loading: 'no', page_answered: 'yes', says: /^The Browser pane drew no frame/ },
+    ])('tags $label, and tells the agent', async ({ page, page_loading, page_answered, says }) => {
+      browserPaneRegistry.detachAll();
+      browserPaneRegistry.register({
+        handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null, visibility: 'hidden',
+      });
+      vi.mocked(webContents.fromId).mockReturnValue(uncompositedGuest(true, true, true, undefined, page) as never);
+      vi.mocked(BrowserWindow.fromWebContents).mockReturnValue({ isMinimized: () => false, isVisible: () => true } as never);
+
+      const result = await captureUntilTimeout();
+
+      expect(result.ok ? '' : result.error.detail).toMatch(says);
+      expect(reportHandledError).toHaveBeenCalledTimes(1);
+      expect(reportedTags()).toMatchObject({ error_name: 'ScreenshotNotComposited', surface: 'hidden', page_loading, page_answered });
     });
 
     // DESKTOP-46's 0.62.0 event ran while the OS throttled the CPU, and no report
@@ -690,6 +817,8 @@ describe('withGuest reports a driver failure', () => {
             guestHold: 'settled',
             cpuSpeedLimit,
             documentCommits: 'none',
+            pageLoading: 'no',
+            pageAnswered: 'yes',
           });
         }
 
@@ -753,12 +882,12 @@ describe('withGuest reports a driver failure', () => {
       let appFocused: boolean;
       const hostTail = {};
 
-      async function timeOutParkedCapture(): Promise<DriverResult<unknown>> {
+      async function timeOutParkedCapture(page: { loading?: boolean } = {}): Promise<DriverResult<unknown>> {
         browserPaneRegistry.detachAll();
         browserPaneRegistry.register({
           handle: 'pane_s', ownerSessionId: 's', taskId: 't', projectId: 'p', webContentsId: 7, url: null, visibility: 'parked',
         });
-        vi.mocked(webContents.fromId).mockReturnValue(uncompositedGuest(true) as never);
+        vi.mocked(webContents.fromId).mockReturnValue(uncompositedGuest(true, true, true, undefined, page) as never);
         vi.mocked(BrowserWindow.fromWebContents).mockReturnValue({ isMinimized: () => false, isVisible: () => true } as never);
         return captureUntilTimeout();
       }
@@ -782,6 +911,18 @@ describe('withGuest reports a driver failure', () => {
         hostGap = 'yes';
 
         await timeOutParkedCapture();
+
+        expect(reportHandledError).not.toHaveBeenCalled();
+        expect(unavailableCaptureEvents()).toEqual([{ shape: 'not_scheduled', surface: 'parked' }]);
+      });
+
+      // The machine is named ahead of the page: a retry would meet the same machine.
+      it('counts a loading page with a gap line as not_scheduled, not page_loading', async () => {
+        // In front, so only the gap line can count it as not_scheduled.
+        appFocused = true;
+        hostGap = 'yes';
+
+        await timeOutParkedCapture({ loading: true });
 
         expect(reportHandledError).not.toHaveBeenCalled();
         expect(unavailableCaptureEvents()).toEqual([{ shape: 'not_scheduled', surface: 'parked' }]);
@@ -1125,11 +1266,15 @@ describe('withGuest reports a driver failure', () => {
     // The error's name is in the reported set, so it still reports. What the guard
     // decides is whether its fields may become tags. A hold settlement outside the
     // fixed set (page or user text) must never ride into a tag.
-    const WELL_FORMED_TIMEOUT = { hold: 'armed', hostState: 'visible', hostHold: 'settled', guestHold: 'settled', cpuSpeedLimit: 'unknown', documentCommits: 'none' };
+    const WELL_FORMED_TIMEOUT = { hold: 'armed', hostState: 'visible', hostHold: 'settled', guestHold: 'settled', cpuSpeedLimit: 'unknown', documentCommits: 'none', pageLoading: 'no', pageAnswered: 'yes' };
     const WRONG_TIMEOUT_SHAPES: { label: string; fields: Record<string, unknown> }[] = [
       { label: 'a cpuSpeedLimit outside its set', fields: { ...WELL_FORMED_TIMEOUT, cpuSpeedLimit: 'bogus' } },
       { label: 'a documentCommits outside its set', fields: { ...WELL_FORMED_TIMEOUT, documentCommits: 'bogus' } },
       { label: 'no documentCommits', fields: { ...WELL_FORMED_TIMEOUT, documentCommits: undefined } },
+      { label: 'a pageLoading outside its set', fields: { ...WELL_FORMED_TIMEOUT, pageLoading: 'bogus' } },
+      { label: 'no pageLoading', fields: { ...WELL_FORMED_TIMEOUT, pageLoading: undefined } },
+      { label: 'a pageAnswered outside its set', fields: { ...WELL_FORMED_TIMEOUT, pageAnswered: 'bogus' } },
+      { label: 'no pageAnswered', fields: { ...WELL_FORMED_TIMEOUT, pageAnswered: undefined } },
       { label: 'no cpuSpeedLimit', fields: { ...WELL_FORMED_TIMEOUT, cpuSpeedLimit: undefined } },
       { label: 'a hostHold outside its set', fields: { ...WELL_FORMED_TIMEOUT, hostHold: 'bogus' } },
       { label: 'a guestHold outside its set', fields: { ...WELL_FORMED_TIMEOUT, guestHold: 'bogus' } },

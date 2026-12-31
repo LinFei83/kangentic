@@ -28,7 +28,7 @@ import { Tooltip } from '../../components/Tooltip';
 import { TaskWorkflowPanel } from '../../components/workflows/TaskWorkflowPanel';
 import { ArtifactsView, type ArtifactsViewMotion } from '../../components/artifacts/view/ArtifactsView';
 import { useDrawerMayHoldTaskSession } from '../../components/artifacts/view/ArtifactAgentDrawer';
-import { ArtifactsHeaderButton } from '../../components/dialogs/task-detail/ArtifactsHeaderButton';
+import { TaskArtifactsButton } from '../../components/dialogs/task-detail/ArtifactsHeaderButton';
 import { openTaskPopOut } from '../../components/dialogs/task-detail/open-task-pop-out';
 import { PopOutButton } from '../../pop-out/PopOutButton';
 import { scheduleWindowTerminalResize } from '../terminal/resize-coalescer';
@@ -40,7 +40,7 @@ import { popOutInstanceKey } from '../../../shared/pop-out/pop-out';
 import type { TerminalLinkBrowser } from '../../utils/terminal-links/link-targets';
 import { registerTaskLinkBrowser } from '../../utils/task-link-browser';
 import { popOutLinkBrowser } from '../../utils/pop-out-link-browser';
-import { useIsAgentDrivingSession } from '../../stores/agent-drive-store';
+import { useAgentDriveVeil } from '../../hooks/useAgentDriveVeil';
 import { closeBrowserForTask } from '../../components/browser/close-browser';
 import { useConfigStore } from '../../stores/config-store';
 import { resolveShortcutCommand } from '../../utils/template-vars';
@@ -305,13 +305,13 @@ export function TaskDetailWindow({
   const artifactsOpen = useSessionStore((state) => state.artifactsOpenTasks.has(task.id));
   const toggleArtifactsOpen = useSessionStore((state) => state.toggleArtifactsOpen);
   // A browser exists for this task (showing, hidden, parked, or offscreen), and
-  // whether an agent is driving it right now: the pill's alive dot and the
+  // whether an agent is driving it (the run, not one call): the pill's badge and the
   // kebab's "Close browser" read these. Close is the user's discard, distinct
   // from the pill's hide; see components/browser/close-browser.ts.
   const browserAlive = useSessionStore(
     (s) => s.browserGuestTasks.has(task.id) || s.browserOffscreenTasks.has(task.id),
   );
-  // That browser's page stopped: the pill's dot turns red (task #1226).
+  // That browser's page stopped: the pill's badge turns red (task #1226).
   const browserCrash = useSessionStore((state) => state.browserCrashedTasks.get(task.id));
   // The edit form used to replace the body outright, which unmounted a live
   // Browser pane and destroyed its guest: the page's `sessionStorage` and
@@ -325,7 +325,8 @@ export function TaskDetailWindow({
   const paneGuestLive = useSessionStore((state) => state.browserGuestTasks.has(task.id));
   const bodyConcealed = isEditing && paneGuestLive;
   const browserSessionId = useSessionStore((s) => s._sessionByTaskId.get(task.id)?.id ?? null);
-  const browserDriving = useIsAgentDrivingSession(browserSessionId);
+  const offscreenDriving = useSessionStore((state) => state.browserOffscreenDrivenTasks.has(task.id));
+  const browserDriving = useAgentDriveVeil(browserSessionId, offscreenDriving).visible;
   // The TASK's project, not the open board's, for the same reason
   // `TaskDetailBody` derives `paneProjectId` that way: a retained window's
   // project is backgrounded while the host context reports whatever board is
@@ -447,6 +448,7 @@ export function TaskDetailWindow({
   const actions = useTaskActions({
     task,
     onClose: requestCloseFrozen,
+    ownsOsWindow,
     // A window that opened on its form closes on Cancel, however it was opened.
     initialEdit: openedOnForm,
     title,
@@ -1059,10 +1061,10 @@ export function TaskDetailWindow({
   useKeybinding('taskDetail.toggleShell', handleToggleShell, { capture: true, enabled: windowOwnsKeys && canShowShell && !isEditing });
   useKeybinding('taskDetail.toggleDescription', handleToggleDescription, { capture: true, enabled: windowOwnsKeys && canShowDescription && !isEditing });
   // Gated on `!isArchived`: `handleMoveTo`'s archived branch closes the window
-  // before unarchiving, which fights keeping it open, and an archived task is
-  // off the board anyway. `when` refuses a text field OTHER than xterm's
-  // helper textarea, so the field keeps the key (macOS Option+Shift+Arrow is
-  // word selection in the Browser URL bar / Changes search / note input).
+  // whatever `keepOpen` asks, and an archived task is off the board anyway.
+  // `when` refuses a text field OTHER than xterm's helper textarea, so the
+  // field keeps the key (macOS Option+Shift+Arrow is word selection in the
+  // Browser URL bar / Changes search / note input).
   const columnStepEnabled = windowOwnsKeys && !isEditing && !isArchived;
   const columnStepAllowed = (event: KeyboardEvent | PointerEvent) => !isTextFieldTarget(event.target);
   useKeybinding('taskDetail.moveColumnLeft', (event) => void stepColumn(event, 'left'), { capture: true, enabled: columnStepEnabled, when: columnStepAllowed });
@@ -1085,8 +1087,8 @@ export function TaskDetailWindow({
       if (event.key !== 'Escape') return;
       // A dialog over this window takes the key alone.
       if (isAnyOverlayOpen()) return;
-      // Esc never closes the Artifacts view (#1370 [27]): there it cancels a
-      // mark or leaves a live board, and one press too many must not close the window.
+      // Esc never closes the Artifacts view (#1370 [27]). There it undoes one thing (a mark, the
+      // lit tool, a live board), and one press too many must not close the window.
       if (artifactsShown) return;
       closeWithGuard();
     };
@@ -1162,6 +1164,7 @@ export function TaskDetailWindow({
       isQueued={sessionState.isQueued}
       isThinking={sessionState.isThinking}
       isIdle={sessionState.isIdle}
+      turnEnded={sessionState.turnEnded}
       isArchived={isArchived}
       isIsolated={currentSwimlane?.session_target === 'isolated'}
       toggling={actions.toggling}
@@ -1186,6 +1189,7 @@ export function TaskDetailWindow({
       onToggleBrowser={handleToggleBrowser}
       artifactsOpen={artifactsOpen && !formCoversArtifacts}
       onToggleArtifacts={handleToggleArtifacts}
+      artifactsProjectId={artifactsProjectId}
       browserAlive={browserAlive}
       browserCrash={browserCrash}
       browserDriving={browserDriving}
@@ -1229,7 +1233,7 @@ export function TaskDetailWindow({
           (what it waits for, its route) matters most. Its artifacts are here
           too, as on every task. The divider after them is the one the session
           header draws before its window controls. */}
-      {artifactsProjectId !== null && <ArtifactsHeaderButton open={artifactsShown} onToggle={handleToggleArtifacts} />}
+      {artifactsProjectId !== null && <TaskArtifactsButton projectId={artifactsProjectId} taskId={task.id} open={artifactsShown} onToggle={handleToggleArtifacts} />}
       {canShowWorkflow && (
         <HeaderActionButton
           icon={WorkflowIcon}
@@ -1418,6 +1422,7 @@ export function TaskDetailWindow({
               showing={!dormant}
               ownsKeys={windowOwnsKeys}
               onShowAgent={handleToggleArtifacts}
+              onCloseWindow={ownsOsWindow ? closeWithGuard : undefined}
               motion={artifactsMotion}
               onMotionEnd={finishArtifactsMotion}
             />

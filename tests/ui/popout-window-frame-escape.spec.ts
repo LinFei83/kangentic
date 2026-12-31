@@ -75,6 +75,19 @@ test.describe('PopOutWindowFrame: Escape-to-close guard chain', () => {
     await expect.poll(getWindowControlCalls).toEqual(['close']);
   });
 
+  test('a held Escape closes nothing past its first press (#1539)', async () => {
+    // The first press is something else's, as when it turns the canvas's tool off.
+    await page.evaluate(() => {
+      window.addEventListener('keydown', (event) => event.preventDefault(), { capture: true, once: true });
+    });
+    await page.keyboard.down('Escape');
+    await page.keyboard.down('Escape');
+    await page.keyboard.up('Escape');
+    // The close is synchronous, so one the held key leaked would show here as a second entry.
+    await page.keyboard.press('Escape');
+    expect(await getWindowControlCalls()).toEqual(['close']);
+  });
+
   test('Escape is ignored while a text input is focused (in-progress edit owns it)', async () => {
     await page.evaluate(() => {
       const input = document.createElement('input');

@@ -84,13 +84,12 @@ plus two 2s cycles, since another session's background shell kept the watcher en
 paused, and retried, and the retry got the same 30s. The task stayed paused with its prompt
 undelivered. A later retry on the same install ran its agent 14s after spawn.
 
-So every launch now waits the same way. Past the grace, a session is a candidate when it has
-evidence its agent ran (`hasAgentRunEvidence`: its SessionStart, its first alt-screen entry, any
-hook line or event, including the first-frame stand-in Kangentic makes for shell output, an id it
-reported), or `AGENT_START_CEILING_MS` (2 minutes, declared in
-`agent-output-tracker.ts`) has passed, or its output already names a cause
-(`launchFailureIdentifiedAt`). A launch that failed in words the classifier knows is still judged at
-the grace: a conversation the CLI could not find, a line the shell refused as too long, a missing
+So every launch now waits the same way. Past the grace, a session is a candidate when its agent
+made a sign of its own (`hasAgentOwnRunEvidence`: its SessionStart, its first alt-screen entry, a
+hook line or an event of its own, an id it reported), or its start bound has passed (`AGENT_START_CEILING_MS`, 2 minutes, declared in
+`agent-output-tracker.ts`, or later for a line that ran late, below), or its output already names a
+cause (`launchFailureIdentifiedAt`). A launch that failed in words the classifier knows is still
+judged at the grace: a conversation the CLI could not find, a line the shell refused as too long, a missing
 command path. `checkPendingLaunchOutput` reads the launch's own output once at the grace (a timer
 armed at spawn) and again on new output after it, one read at a time. After each read it waits 2s,
 or half the time the launch has spent past the grace if that is longer, so an agent with no hooks
@@ -101,16 +100,63 @@ failure line never judges this one. The launch report reads the same. It classif
 with `classifiedOutputOf` (the launch report's own classifier), and on an identified class stamps
 the session and calls `requestAgentAbsenceCheck`, so the sweep looks within seconds instead of at
 its 60s cadence. That also judges a failure such as DESKTOP-2H's `no_such_file`, which sat until
-the person paused it at 47s. At the ceiling the same timer asks the sweep to look once more. The
+the person paused it at 47s. At the start bound the same timer asks the sweep to look once more. The
 read reports nothing; the sweep reports once, when it judges. A retry gets the same bound. Each read
 keeps the class it found on the session (`launchOutputSeen`, with the tags that class adds from
 the same read: who wrote it for `other`, the screen for `startup_screen`),
 because a quit cannot read the host's ring and `abandonedLaunchTags` records that class in its place
 (Sentry DESKTOP-2N, whose quit events all said `not_read`).
 
-The cost is an adapter that shows nothing (no hooks, no alt screen): its agent exiting inside the
-first two minutes is counted until the ceiling, as a Command Terminal's always was. A launch that
-failed with no words the classifier knows waits the ceiling before its retry.
+**A stand-in is not a sign.** For an agent read from its terminal output, the PTY tracker makes two
+events of its own: a Prompt when output starts, and an idle after 3s of silence
+(`isSyntheticSessionEvent`). A shell's own output makes both. Through 0.75.0 the sweep counted them
+as the agent running, so on a slow Windows PowerShell an Antigravity launch printed at 5s, read as
+an agent that ran at 8s, and was ended at 33s with its line still waiting (Sentry DESKTOP-4Z). A
+stand-in does not count once the shell runs the line (`agentOutputAt`) either. It was made before
+the line, the shell's "command not found" sets that stamp too, and a `.ps1` shim leaves the tree
+empty for a while after it. Claude gets neither event, because the pty host sends none for an agent
+read from its hooks alone.
+
+`hasAgentLeft`, asked before a paste, still counts a stand-in, and looks for a missing process for 5s
+before it says the agent is gone. A slow shell can take longer, so the callers that act on that
+answer ask `isLaunchLinePending` first. They ask before the look, because the line can run during it. A
+Design agent's start whose line was pending waits for it up to the same bound (`awaitLateLaunchLine`),
+then waits for the input box again before it calls the agent exited. A message to a task's agent is
+refused as still starting rather than as just exited. A message to a Design agent already handed over
+is refused the same way, and its session is kept rather than started again.
+
+That wait does not reach two cases, by decision. On an SSH host and under WSL no process tree can say
+the agent is missing, and a shell that has printed nothing gives `hasAgentLeft` no evidence to judge.
+Both answer false, so a Design agent's start hands the session over with its line still pending, as it
+did before. Waiting whenever a line is pending would hold every healthy start to the bound on a shell
+whose clear is not recognized, since that shell never shows its line.
+
+The cost is an adapter that shows nothing of its own (no hooks, no alt screen): its agent exiting
+inside the first two minutes is counted until the start bound, as a Command Terminal's always was. A
+launch that failed with no words the classifier knows waits for that bound before its retry. At the
+bound, an adapter that does not report its start exits with no pause, even when its line never ran.
+An unset `agentOutputAt` is not proof there, because a shell whose clear is not recognized never sets
+it, and a pause could restart a conversation its user had ended.
+
+**A line the shell ran late gets a grace of its own.** On 0.74.0 a Windows PowerShell under a CPU
+limit of 50 to 74% ran the typed line 100s after the spawn (Sentry DESKTOP-2E). The launch was
+judged at 124s with nothing shown yet, because the ceiling counted from the spawn alone, and was
+paused and started again. The retry's line ran at 72s and its agent showed 9s later. Whether the
+first launch's Claude was still starting is not known: PowerShell runs a `.ps1` shim in its own
+process, so the tree is empty until the shim starts something. So the bound is now the later of the
+ceiling and `LATE_LINE_START_GRACE_MS` (60s) after the shell ran the line (`agentOutputAt`).
+`launchStartBoundMs` in `session-manager.ts` is the one place that works it out. The candidate test,
+the output read, the look at the ceiling and the timer below all ask it. The bound can move after a
+timer was armed, so each timer asks again as it fires and waits out what is left.
+
+The grace is 60s and not the 30s spawn grace for two reasons. The launch above had already been
+silent for 24s, so 30s would have given it 6s more, where 60s is over 6 times what its retry took.
+And the wait between output reads reaches 45s by the ceiling, so a shorter grace could end before
+a read owed at the ceiling was made. A read made after the ceiling waits longer still, so a cause
+printed late in the grace may be read only by the launch report. A line that ran in the first minute
+is judged at the ceiling as before, as is a line that never ran, and no launch waits past 3 minutes.
+The tracker stops looking for the line at the ceiling, so a line that runs later than that moves nothing. The cost is
+a late launch that failed in words nobody classified: its bare shell stays up to 60s longer.
 
 **Measured: the line is late, never lost.** `scripts/probe-powershell-slow-shell-typed-line.js`
 spawns `powershell.exe -NoLogo` through a real ConPTY with the app's console-list patch, types a
@@ -155,7 +201,7 @@ Because a terminal is ended rather than kept, being judged too early costs it ev
 start bound above is what protects it: with no evidence its agent ran (its first SessionStart,
 `agentStartObservedAt`, sticky across `/clear`, or its first alt-screen entry, which no shell
 emits) and no cause named, the sweep judges a tree-judged terminal only once
-`AGENT_START_CEILING_MS` has passed. The first-output latch is not evidence, because a pwsh preamble trips it. The bound began as
+its start bound (`launchStartBoundMs`) has passed. The first-output latch is not evidence, because a pwsh preamble trips it. The bound began as
 the Command Terminal's alone and now covers every launch, a task's and a workflow's own agent
 included. A workflow agent's retirement keeps an exited row, which the Workflows pane reads to
 start it over.
@@ -323,7 +369,9 @@ sets the variable only when the project's and the user's settings name no render
 fullscreen, and a user's own exported `CLAUDE_CODE_NO_FLICKER` or
 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` is passed on instead of it (the spawn environment would
 otherwise strip it with every inherited `CLAUDE_CODE_*` key). Inherited values are ignored when
-Kangentic itself runs inside a Claude session (`CLAUDECODE` set): they are that session's.
+Kangentic itself runs inside a Claude session (`CLAUDECODE` set): they are that session's. Either
+variable in the `env` block of Claude's settings beats what the spawn sets, and
+[The renderer](../../integrations/agents/claude-code.md#the-renderer) has the whole order.
 
 So Claude on Windows is closed, never typed into (`consoleCloseIsGraceful`, see [SessionManager.kill()
 and the young-session grace](suspend-and-cleanup.md#sessionmanagerkill-and-the-young-session-grace)), and the Esc sequence is its exit sequence where a console cannot
@@ -402,8 +450,9 @@ absence can be concluded) would close the whole class of structurally invisible 
 ## A session on an SSH host
 
 A session on an SSH host (#913) has no tree here at all. Its PTY handle carries no pid on this
-machine (`PtyHandle.pid` is null), so `getSessionRootPid` gives the watcher nothing,
-`registerSession` returns, and a `requestAgentAbsenceCheck` for that id goes nowhere. Before the
+machine (`PtyHandle.pid` is null), so `getSessionRootPid` answers null and the watcher keeps the
+session only to read its transcript and time limits. The sweep never looks at it, and a
+`requestAgentAbsenceCheck` for that id goes nowhere. Before the
 fix for DESKTOP-4Y, `canTreeJudgeAgent` still said yes for it, so the start bound asked the sweep to look and
 nothing ever did. A host resume whose conversation never took a turn printed Claude's "No
 conversation found", Claude exited, and the task kept a bare remote shell until a person or the idle
@@ -415,7 +464,7 @@ the unjudged-launch timer below, which also skips its report while the host's li
 hooks are held on the host, so a healthy agent looks evidence-less).
 
 A host launch of an adapter that reports its start is also judged on its output alone, from the
-grace on and up to the start ceiling, at the first read that finds a cause. The start bound still
+grace on and up to its start bound, at the first read that finds a cause. The start bound still
 reads its output (`judgesByIdentifiedOutput`), and when that output
 names a cause (`launchFailureIdentifiedAt`), `checkPendingLaunchOutput` calls
 `retireAgentlessSession` itself instead of asking the sweep. The sweep's own path runs from there:
@@ -498,11 +547,10 @@ that check cannot prove (a conversation whose evidence is gone, a WSL path), and
 rather than a restart.
 
 **It reports a launch that never started.** Nothing throws when a typed command never runs, so
-the sweep sees what nothing else does. `retireAgentlessSession` checks `launchNeverStarted`
+the sweep sees what nothing else does. `retireAgentlessSession` checks `launchShowedNoAgent`
 (`src/main/pty/agent-launch-report.ts`): an adapter that declares `reportsAgentStart`, on a session
-with none of the evidence in `hasAgentRunEvidence`. That is a SessionStart, an alt-screen entry, a
-SessionEnd signal, any other hook event, the first-frame stand-in Kangentic makes for shell output,
-or a session id the agent gave itself (from a hook, its
+with none of the evidence in `hasAgentOwnRunEvidence`. That is a SessionStart, an alt-screen entry, a
+SessionEnd signal, any other hook line or event of the agent's own, or a session id the agent gave itself (from a hook, its
 status line, its output or a file it wrote; an id a caller assigned at spawn proves nothing). The
 report is `stage: never_started`, one of the stages in
 [Error reporting](../../telemetry/error-reporting.md). Every session stamps
@@ -526,7 +574,11 @@ settled at the ceiling with its PTY exited on its own and no prompt seen, whatev
 Output that names a failure (`isIdentifiedFailureClass`), with no store `present`, goes to the same
 `no_conversation` report. Output that names nothing keeps the minute. A removed row skips the
 ceiling, but its window read can still show the shell's prompt back after the typed line, and that
-untouched, store-less exit goes to the same report (Sentry DESKTOP-36 on 0.69.0). A session whose launch
+untouched, store-less exit goes to the same report (Sentry DESKTOP-36 on 0.69.0). So does one someone
+typed into, or one up for minutes, when its own records prove it had no conversation: no store, no
+file found, no prompt seen, an opening prompt it was given, and status records that prove no turn ran
+(`neverHadConversation`, DESKTOP-36 on 0.74.0). A session whose records did read `working` keeps its capture report on every
+route. A session whose launch
 already reported a failure sends no capture report when its outcome is "never" and no id store
 holds an id. See
 [Error reporting](../../telemetry/error-reporting.md).
@@ -563,8 +615,8 @@ in usage analytics ([Error reporting](../../telemetry/error-reporting.md)). A ta
 way still pauses, so it keeps its Resume for after the user signs in.
 
 **A shell the sweep cannot judge gets a timer.** Where `canTreeJudgeAgent` is false (a WSL shell, a
-session on an SSH host, or the watcher off), a one-shot timer at the start ceiling, 120 s, reports
-`never_started` with `judge: timer` for a launch with no evidence, from an adapter that reports its
+session on an SSH host, or the watcher off), a timer at the start ceiling, 120 s, or at the
+later bound of a line the shell ran late, reports `never_started` with `judge: timer` for a launch with no evidence, from an adapter that reports its
 start. It only reports. Nothing here saw
 the agent gone, so it pauses nothing. It reports nothing for a host session whose link is down.
 
@@ -655,9 +707,16 @@ resume the CLI said found no conversation, which `markResumeMiss` left unmarked,
 (see "A failed resume is not marked" below), except on an SSH host (`host_retry`). A cause nobody identified retries, since it may be ours.
 The answer waits for the report's read of the output (`launchOutputRead`). The evidence is read
 after the pause, because a late hook can land while the session goes down, so no prompt runs twice
-and no second paid turn starts. The notice waits for that outcome. A retry is never retried, so a second failure stays paused and raises it.
+and no second paid turn starts. That test is wider than the sweep's: once the typed line ran, a
+stand-in counts as a sign too (`launchOwesAgentSign`), so a Droid with nothing but a stand-in pauses
+and is not retried. With no sign the line ran it retries, because no agent should have had the
+prompt. A shell whose clear is not recognized gives no such sign either, so a Droid that ran there
+with its start hook, its alt screen and its id all missing could get its prompt twice. The notice
+waits for that outcome. A retry is never retried, so a second failure stays paused and raises it.
 The first failure reports at once with `attempt: 1`, a second with `attempt: 2`, and a recovery
-sends one event of its own.
+sends one event of its own. So does the decision: every way out of `recoverFailedLaunch` sends one
+word for what became of the retry, as a `warning` (`LaunchRetryOutcome`,
+[Error reporting](../../telemetry/error-reporting.md)).
 
 **A person's gesture beats the retry.** The decision needs the output read and the retry takes the
 task lock itself, so it cannot be made under the lock. The listener holds a resume controller from

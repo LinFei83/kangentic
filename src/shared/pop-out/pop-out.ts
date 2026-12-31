@@ -471,6 +471,8 @@ export const POP_OUT_SURFACES: Readonly<Record<PopOutKind, PopOutSurfaceMeta>> =
       IPC.CONFIG_CHANGED,
       // A hosted task detail's Artifacts view moves to each new save (#1370).
       IPC.ARTIFACTS_CHANGED, IPC.ARTIFACTS_PUBLISH_ENDED, IPC.ARTIFACTS_BUILD_ENDED,
+      // A hosted task detail's workflow pane follows its task, whoever moves it (#1351).
+      IPC.WORKFLOW_CHANGED,
       ...DICTATION_CHANNELS,
       // This window can host a task detail (and therefore a live terminal) for a
       // project the board is not on, so it needs the per-session pushes a terminal
@@ -492,9 +494,9 @@ export const POP_OUT_SURFACES: Readonly<Record<PopOutKind, PopOutSurfaceMeta>> =
       // that hosts a terminal must declare this channel too.
       IPC.SESSION_PTY_RESIZED,
       IPC.TASK_SPAWN_PROGRESS,
-      // A hosted task detail's Browser pill lights its alive dot from the set of
+      // A hosted task detail's Browser button lights its badge from the set of
       // tasks holding their one browser surface OFFSCREEN, and only main can see
-      // those. Without this channel the pill in THIS window reads dark for a
+      // those. Without this channel the button in THIS window reads dark for a
       // browser that exists - which is the invisibility this whole mechanism was
       // built to remove, reappearing in one host.
       IPC.BROWSER_OFFSCREEN_SURFACES,
@@ -592,6 +594,8 @@ export const POP_OUT_SURFACES: Readonly<Record<PopOutKind, PopOutSurfaceMeta>> =
       IPC.ARTIFACTS_BUILD_ENDED,
       // The task row itself: its title, column, PR and session.
       IPC.MONITOR_CHANGED,
+      // The workflow pane follows the task, whoever moves it (#1351).
+      IPC.WORKFLOW_CHANGED,
       // A task detail's terminals, for the reasons the 'monitor' window gives.
       IPC.SESSION_ACTIVITY,
       IPC.SESSION_MESSAGE_TRAIL,

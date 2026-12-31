@@ -5,7 +5,7 @@
  */
 
 import { UserConfigurationError } from '../../shared/error-reporting/user-configuration-error';
-import { GIT_NO_SPACE, GIT_NOT_A_REPOSITORY, GIT_PERMISSION_DENIED, GIT_REF_LOCK } from './git-command-error';
+import { GIT_INVALID_PATH, GIT_NO_SPACE, GIT_NOT_A_REPOSITORY, GIT_PERMISSION_DENIED, GIT_REF_LOCK, GIT_SMUDGE_FILTER, GIT_XCODE_LICENSE } from './git-command-error';
 
 /**
  * What a start or a git read tells the user when the project's own folder is
@@ -180,14 +180,19 @@ export type WorktreeFailureCause =
   | 'project_folder_missing'
   | 'stale_directory'
   | 'worktree_setup_script'
+  | 'worktree_smudge_filter'
+  | 'worktree_invalid_path'
   | 'worktree_branch_checked_out'
   | 'worktree_branch_exists'
   | 'worktree_path_registered'
+  /** The folder is gone and somebody locked its worktree (`git worktree lock`), so no prune clears it. */
+  | 'worktree_path_locked'
   | 'worktree_path_exists'
   | 'worktree_invalid_reference'
   | 'worktree_invalid_branch_name'
   | 'worktree_ref_lock'
   | 'worktree_not_a_repository'
+  | 'worktree_xcode_license'
   | 'worktree_permission'
   | 'worktree_no_space'
   | 'worktree_other';
@@ -195,28 +200,34 @@ export type WorktreeFailureCause =
 /**
  * git's `fatal:` lines for each refusal, in the order they are tried. Each was
  * read off real git (`tests/unit/worktree-failure-cause-real-git.test.ts`
- * produces it), except `worktree_no_space`, which is the OS's ENOSPC text git
- * passes on: no test can fill a disk. Order matters where one line holds
+ * produces it), except two. `worktree_no_space` is the OS's ENOSPC text git
+ * passes on, since no test can fill a disk. `worktree_xcode_license` is Apple's
+ * text (`GIT_REFUSALS` says where it is from). Order matters where one line holds
  * another's words. A ref lock's line also says `Unable to create '...lock': File
  * exists`, and a missing worktree's says `already registered`, so both come
- * before the bare `already exists`.
+ * before the bare `already exists`. A smudge filter prints to the same stderr as git
+ * and can say any of these, so git's own line for it is tried first.
  *
  * The phrases are git's English. A git that prints another language matches
  * none of them and sends `worktree_other`, so the report loses detail and
  * never misnames a cause. The tests pin `LC_ALL=C` for that reason.
  *
- * The four that any git command can hit are `git-command-error.ts`'s, which
+ * The seven that any git command can hit are `git-command-error.ts`'s, which
  * names them for every other report.
  */
 const WORKTREE_REFUSALS: ReadonlyArray<readonly [WorktreeFailureCause, RegExp]> = [
+  ['worktree_smudge_filter', GIT_SMUDGE_FILTER],
+  ['worktree_invalid_path', GIT_INVALID_PATH],
   ['worktree_branch_checked_out', BRANCH_IN_ANOTHER_WORKTREE],
   ['worktree_ref_lock', GIT_REF_LOCK],
   ['worktree_path_registered', /is a missing but already registered worktree/],
+  ['worktree_path_locked', /is a missing but locked worktree/],
   ['worktree_branch_exists', /^fatal: a branch named '.*' already exists/m],
   ['worktree_path_exists', /^fatal: '.*' already exists/m],
   ['worktree_invalid_reference', /^fatal: invalid reference: /m],
   ['worktree_invalid_branch_name', /^fatal: '.*' is not a valid branch name/m],
   ['worktree_not_a_repository', GIT_NOT_A_REPOSITORY],
+  ['worktree_xcode_license', GIT_XCODE_LICENSE],
   ['worktree_permission', GIT_PERMISSION_DENIED],
   ['worktree_no_space', GIT_NO_SPACE],
 ];

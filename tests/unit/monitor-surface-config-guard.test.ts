@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DEFAULT_CONFIG } from '../../src/shared/types';
-import type { ArtifactPublishEndedEvent } from '../../src/shared/types';
+import type { ArtifactPublishEndedEvent, BrowserOffscreenSurface, WorkflowChangedEvent } from '../../src/shared/types';
 
 const monitorSubscribeMock = vi.fn();
 const monitorUnsubscribeMock = vi.fn();
@@ -70,10 +70,16 @@ const localArtifactsListMock = vi.fn();
 const localArtifactsOnPublishEndedMock = vi.fn();
 const localArtifactsOnBuildEndedMock = vi.fn(() => () => {});
 const localArtifactsPublishingMock = vi.fn();
+// A hosted task detail's workflow pane follows its task on the workflow push, which
+// this window hears itself (#1351).
+const workflowsOnChangedMock = vi.fn((_callback: (event: WorkflowChangedEvent) => void) => () => {});
+const workflowsListAllMock = vi.fn(async () => []);
+const workflowsGetMock = vi.fn(async () => ({ workflow: { id: 'workflow-1' }, tasks: [] }));
 
 (globalThis as Record<string, unknown>).window = {
   electronAPI: {
     localArtifacts: { onChanged: localArtifactsOnChangedMock, list: localArtifactsListMock, onPublishEnded: localArtifactsOnPublishEndedMock, onBuildEnded: localArtifactsOnBuildEndedMock, publishing: localArtifactsPublishingMock },
+    workflows: { onChanged: workflowsOnChangedMock, listAll: workflowsListAllMock, get: workflowsGetMock },
     agents: { list: agentsListMock, onListChanged: agentsOnListChangedMock },
     config: { get: configGetMock, getGlobal: configGetGlobalMock, set: configSetMock },
     monitor: {
@@ -112,6 +118,7 @@ vi.mock('../../src/renderer/pop-out/roots/PopOutMonitorRoot', () => ({
 import { useConfigStore } from '../../src/renderer/stores/config-store';
 import { useMonitorStore } from '../../src/renderer/stores/monitor-store';
 import { useLocalArtifactsStore } from '../../src/renderer/stores/local-artifacts-store';
+import { useWorkflowStore } from '../../src/renderer/stores/workflow-store';
 import { monitorSurface } from '../../src/renderer/pop-out/surfaces/monitor-surface';
 import { POP_OUT_SURFACES } from '../../src/shared/pop-out/pop-out';
 import { IPC } from '../../src/shared/ipc-channels';
@@ -242,8 +249,8 @@ describe('monitorSurface bootstrap: offscreen-surfaces wiring', () => {
   });
 
   it('subscribes to the push and forwards every update to setBrowserOffscreenTasks', () => {
-    let pushedCallback: ((taskIds: string[]) => void) | undefined;
-    onOffscreenSurfacesMock.mockImplementation((callback: (taskIds: string[]) => void) => {
+    let pushedCallback: ((surfaces: BrowserOffscreenSurface[]) => void) | undefined;
+    onOffscreenSurfacesMock.mockImplementation((callback: (surfaces: BrowserOffscreenSurface[]) => void) => {
       pushedCallback = callback;
       return vi.fn();
     });
@@ -253,8 +260,9 @@ describe('monitorSurface bootstrap: offscreen-surfaces wiring', () => {
     expect(onOffscreenSurfacesMock).toHaveBeenCalledTimes(1);
     expect(pushedCallback).toBeTypeOf('function');
 
-    pushedCallback?.(['task-a', 'task-b']);
-    expect(setBrowserOffscreenTasksMock).toHaveBeenCalledWith(['task-a', 'task-b']);
+    const surfaces = [{ taskId: 'task-a', driving: true }, { taskId: 'task-b', driving: false }];
+    pushedCallback?.(surfaces);
+    expect(setBrowserOffscreenTasksMock).toHaveBeenCalledWith(surfaces);
   });
 
   it('unsubscribes from the push when the bootstrap signal aborts', () => {
@@ -471,6 +479,114 @@ describe('monitorSurface bootstrap: queue snapshot wiring', () => {
     monitorSurface.hmrResync?.();
 
     expect(syncQueueSnapshotMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * A task detail hosted in this window follows its workflow from this window's own
+ * workflow store, and only while a workflow pane watches one: a list read covers
+ * every project's workflows on main's thread.
+ */
+describe('monitorSurface bootstrap: workflow wiring', () => {
+  let controller: AbortController;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    monitorSubscribeMock.mockResolvedValue({ rows: [], generatedAt: 'boot' });
+    monitorGetSnapshotMock.mockResolvedValue({ rows: [], generatedAt: 'boot' });
+    agentsListMock.mockResolvedValue([]);
+    localArtifactsPublishingMock.mockResolvedValue([]);
+    for (const subscribe of [
+      monitorOnChangedMock, sessionsOnActivityMock, sessionsOnFirstOutputMock, sessionsOnQueueChangedMock,
+      onOffscreenSurfacesMock, localArtifactsOnChangedMock, localArtifactsOnPublishEndedMock, agentsOnListChangedMock,
+    ]) subscribe.mockReturnValue(() => {});
+    resetStores();
+    useWorkflowStore.setState({ watchedDetails: {} });
+    controller = new AbortController();
+  });
+
+  afterEach(() => {
+    controller.abort();
+  });
+
+  // Lets a list read finish, so the next one is not folded into it.
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  function bootstrapAndTakePush(): (changed: WorkflowChangedEvent) => void {
+    monitorSurface.bootstrap({}, { signal: controller.signal });
+    const [push] = workflowsOnChangedMock.mock.calls[0];
+    return push;
+  }
+
+  async function watch(homeProjectId: string, workflowId: string): Promise<void> {
+    useWorkflowStore.getState().watchDetail(homeProjectId, workflowId);
+    await settle();
+    workflowsGetMock.mockClear();
+  }
+
+  it('declares WORKFLOW_CHANGED, so main broadcasts it to this window', () => {
+    expect(POP_OUT_SURFACES.monitor.channels).toContain(IPC.WORKFLOW_CHANGED);
+  });
+
+  it('reads no workflow list on mount', () => {
+    monitorSurface.bootstrap({}, { signal: controller.signal });
+
+    expect(workflowsListAllMock).not.toHaveBeenCalled();
+  });
+
+  it('reads nothing on a push for a workflow no pane watches, even while another is watched', async () => {
+    const push = bootstrapAndTakePush();
+
+    push({ projectId: 'project-a', workflowId: 'workflow-1' });
+    expect(workflowsListAllMock).not.toHaveBeenCalled();
+    expect(workflowsGetMock).not.toHaveBeenCalled();
+
+    await watch('project-a', 'workflow-1');
+    push({ projectId: 'project-b', workflowId: 'workflow-2' });
+
+    expect(workflowsListAllMock).not.toHaveBeenCalled();
+    expect(workflowsGetMock).not.toHaveBeenCalled();
+  });
+
+  it('reads a watched workflow and the list on its push', async () => {
+    const push = bootstrapAndTakePush();
+    await watch('project-a', 'workflow-1');
+
+    push({ projectId: 'project-a', workflowId: 'workflow-1' });
+
+    expect(workflowsGetMock.mock.calls).toEqual([['project-a', 'workflow-1']]);
+    expect(workflowsListAllMock).toHaveBeenCalledTimes(1);
+    await settle();
+  });
+
+  it('unsubscribes from the push when the bootstrap signal aborts', () => {
+    const unsubscribe = vi.fn();
+    workflowsOnChangedMock.mockReturnValueOnce(unsubscribe);
+
+    monitorSurface.bootstrap({}, { signal: controller.signal });
+    expect(unsubscribe).not.toHaveBeenCalled();
+    controller.abort();
+
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  // A push sent while a Fast Refresh applies reaches no listener.
+  it('hmrResync reads the list and every watched workflow again', async () => {
+    await watch('project-a', 'workflow-1');
+    await watch('project-b', 'workflow-2');
+
+    monitorSurface.hmrResync?.();
+
+    expect(workflowsGetMock.mock.calls).toEqual([['project-a', 'workflow-1'], ['project-b', 'workflow-2']]);
+    expect(workflowsListAllMock).toHaveBeenCalledTimes(1);
+    await settle();
+  });
+
+  it('hmrResync reads no workflow list while nothing is watched', () => {
+    monitorSurface.hmrResync?.();
+
+    expect(workflowsListAllMock).not.toHaveBeenCalled();
+    expect(workflowsGetMock).not.toHaveBeenCalled();
   });
 });
 

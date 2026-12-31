@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { slugify, computeAutoBranchName } from '../../shared/utils/slugify';
+import { slugify, computeAutoBranchName, hasAutoBranchShape } from '../../shared/utils/slugify';
 import { worktreeFolderFromPath } from './worktree-folder';
 import type { TaskRepository } from '../db/repositories/task-repository';
 import type { Task } from '../../shared/types';
@@ -27,6 +27,28 @@ export function taskWorktreePathFor(
   projectPath: string,
 ): string {
   return path.join(worktreesRootFor(projectPath), taskWorktreeFolderFor(task));
+}
+
+/**
+ * The folder a first creation takes when another installation's task has the plain number. It holds the task's
+ * id, so it is no other task's, and `worktree-task-lookup.ts` reads the id back out of it.
+ */
+export function numberTakenFolderFor(task: Pick<Task, 'id' | 'display_id'>): string {
+  return `${task.display_id}-${task.id.slice(0, 8)}`;
+}
+
+/**
+ * Whether a folder's name is one Kangentic gives a task's worktree: `<n>`, `<n>-<id8>`
+ * (`numberTakenFolderFor`), or `<slug>-<id8>` from before folders were numbers (`legacyAutoBranchNameFor`),
+ * where a custom branch's name kept its capitals. The orphan sweep leaves any other worktree alone, so a new
+ * shape joins here. A spare's name is `isSpareWorktreeFolder`'s, which the sweep asks first.
+ *
+ * The slug shape wants a letter in its id (`hasAutoBranchShape`), or a person's `spike-20261230` would read
+ * as Kangentic's. The 2% of ids that are all digits read as a person's.
+ */
+export function isKangenticWorktreeFolder(folderName: string): boolean {
+  if (/^\d+(-[0-9a-f]{8})?$/.test(folderName)) return true;
+  return /^[A-Za-z0-9-]+$/.test(folderName) && hasAutoBranchShape(folderName);
 }
 
 /**
@@ -79,8 +101,9 @@ export function legacyAutoBranchNameFor(task: Pick<Task, 'id' | 'title'>): strin
  *
  * Probing a set rather than recomputing one name is what makes cleanup correct
  * across the scheme change: a task may sit in a legacy title-derived directory,
- * in its pinned `worktree_folder`, or in the numeric directory a fresh creation
- * would choose.
+ * in its pinned `worktree_folder`, in the numeric directory a fresh creation would
+ * choose, or in the one it takes when that number is another installation's. The row
+ * names the last one only once its creation is recorded.
  */
 export function candidateWorktreePathsFor(
   task: WorktreeCandidateTask,
@@ -90,7 +113,7 @@ export function candidateWorktreePathsFor(
   const folderNames: string[] = [];
   if (task.worktree_folder) folderNames.push(task.worktree_folder);
   if (Number.isInteger(task.display_id) && task.display_id > 0) {
-    folderNames.push(String(task.display_id));
+    folderNames.push(String(task.display_id), numberTakenFolderFor(task));
   }
   folderNames.push(legacyAutoBranchNameFor(task));
 

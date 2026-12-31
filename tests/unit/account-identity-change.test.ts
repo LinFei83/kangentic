@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountService, type AccountServiceDependencies } from '../../src/main/accounts/account-service';
 import { IdentityReadError, type AccountIdentity, type FolderAccountSupport } from '../../src/main/accounts/account-support';
 import type { AgentAdapter } from '../../src/main/agent/agent-adapter';
@@ -34,10 +34,14 @@ let homes: Map<string, AccountIdentity | 'no-answer'>;
 let homeFiles: Map<string, { email: string; orgId: string | null }>;
 let identifyCalls: number;
 let idleWindows: RateLimitWindow[];
+/** What the folder accounts share with the default home. Empty unless a test needs a link that can fail. */
+let sharedEntries: FolderAccountSupport['sharedEntries'];
 /** True when the agent's CLI runs somewhere account folders do not reach (a WSL distro). */
 let remoteTarget: boolean;
 /** When set, every `identify` waits on it after taking its answer, so a test holds reads in flight. */
 let identifyGate: Promise<void> | null;
+/** When set, every `identify` throws it: a defect, not a read with no answer. */
+let identifyDefect: Error | null;
 /** True when the sessions' re-point handler throws. */
 let repointThrows: boolean;
 /** How many live sessions the re-point handler says it moved. */
@@ -70,11 +74,12 @@ function support(keptApart = true): FolderAccountSupport {
     defaultHome: () => path.join(root, 'home'),
     loginArgs: ['login'],
     loginEmailArgs: (email) => ['--email', email],
-    sharedEntries: [],
+    sharedEntries,
     identify: async (_cliPath, folder) => {
       identifyCalls += 1;
       const held = homeOf(folder);
       if (identifyGate) await identifyGate;
+      if (identifyDefect) throw identifyDefect;
       if (held === 'no-answer') throw new IdentityReadError('run-failed');
       return held ??{ signedIn: false, email: null, plan: null, hasSubscription: null };
     },
@@ -135,6 +140,21 @@ function listedFolder(email: string): { folder: AgentAccount; folderPath: string
   return { folder, folderPath };
 }
 
+/** Holds every `identify` started from now until the returned release is called. */
+function holdIdentify(): () => void {
+  let release: () => void = () => {};
+  identifyGate = new Promise<void>((resolve) => { release = resolve; });
+  return release;
+}
+
+/** Lets pending work run until `identify` has started `count` times. */
+async function waitForIdentifyCalls(count: number): Promise<void> {
+  for (let attempt = 0; attempt < 100 && identifyCalls < count; attempt += 1) {
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+  }
+  expect(identifyCalls).toBe(count);
+}
+
 function changeReports(): ReportArguments[] {
   return reports.filter(([problem]) => problem === 'identity-changed');
 }
@@ -154,8 +174,10 @@ beforeEach(() => {
   homeFiles = new Map();
   identifyCalls = 0;
   idleWindows = [sevenDay(5)];
+  sharedEntries = [];
   remoteTarget = false;
   identifyGate = null;
+  identifyDefect = null;
   repointThrows = false;
   repointCount = 0;
   clockMs = NOW_MS;
@@ -164,6 +186,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   database.close();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -505,6 +528,20 @@ describe('a home whose login was replaced by a new one', () => {
     expect(facts).not.toHaveProperty('listed_home_holds');
   });
 
+  // The kept row is set aside already. Marked `link-failed`, its old login would read as one to
+  // reconcile again on every pass.
+  it('leaves the kept row set aside when its folder cannot get the conversation link', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    sharedEntries = [{ name: 'projects', how: 'link-dir', conversationBearing: true }];
+    fs.mkdirSync(path.join(root, 'home', 'projects'), { recursive: true });
+    vi.spyOn(fs, 'symlinkSync').mockImplementation(() => { throw new Error('link refused'); });
+    homes.set('own', loginOf('c@example.com'));
+    await service().refreshIdentity(own.id);
+    expect(reports.map(([problem]) => problem)).toContain('folder-link-failed');
+    const kept = repository.listForAgent(AGENT).find((account) => account.email === 'a@example.com');
+    expect(kept?.status).toBe('replaced');
+  });
+
   // A user with one account sees no change: their row is whatever their CLI is signed in to.
   it('adds no row for a user with one account', async () => {
     const own = repository.insert({ agent: AGENT, kind: 'default', email: 'a@example.com', plan: 'Ultra' });
@@ -615,6 +652,8 @@ describe('signing a replaced login in again through Add account', () => {
     expect(listedEmails().filter((email) => email === 'b@example.com')).toHaveLength(1);
     expect(repository.getById(own.id)?.status).toBe('replaced');
     expect(repository.getById(folder.id)?.status).toBe('ok');
+    // The own row was already set aside, so its sessions run as another row and stay there.
+    expect(repoints).not.toContainEqual([own.id, created!.id]);
   });
 
   it('hands a replaced folder row the new folder that holds its login', async () => {
@@ -639,6 +678,89 @@ describe('signing a replaced login in again through Add account', () => {
     expect(repoints.slice(repointsBefore)).not.toContainEqual([folder.id, folder.id]);
     // The one read completeLogin made is not repeated by a second pass through refreshIdentity.
     expect(identifyCalls - identifyBefore).toBe(1);
+  });
+});
+
+// Add account for a login whose own row could not run removed the new row and named the old one,
+// so the sign-in the user had just finished ran nowhere.
+describe('signing in a login through Add account while its row cannot run', () => {
+  async function addAccount(accountService: AccountService, login: AccountIdentity): Promise<{ created: AgentAccount; result: Awaited<ReturnType<AccountService['completeLogin']>> }> {
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, login);
+    return { created, result: await accountService.completeLogin(created.id) };
+  }
+
+  it('hands a signed-out folder row the new folder, in its place on the list', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    homes.delete(folder.folderPath!);
+    const accountService = service();
+    await accountService.refreshIdentity(folder.id);
+    const { created, result } = await addAccount(accountService, loginOf('b@example.com'));
+    expect(result).toMatchObject({ account: { id: folder.id, status: 'ok', folderPath: created.folderPath }, duplicateOf: null });
+    expect(repository.listForAgent(AGENT).map((account) => account.id)).toEqual([own.id, folder.id]);
+  });
+
+  it('lists a set-aside row\'s login once when the new folder was read before its sign-in ended', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    homes.delete(folder.folderPath!);
+    repository.updateStatus(folder.id, 'replaced');
+    const accountService = service();
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, loginOf('b@example.com'));
+    await accountService.checkHomeIdentity(created.id);
+    const result = await accountService.completeLogin(created.id);
+    expect(result).toMatchObject({ account: { id: folder.id, status: 'ok', folderPath: created.folderPath }, duplicateOf: null });
+    expect(listedEmails()).toEqual(['a@example.com', 'b@example.com']);
+  });
+
+  it('keeps the login on the new row when the agent\'s own home is signed out of it', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    homes.delete('own');
+    const accountService = service();
+    await accountService.refreshIdentity(own.id);
+    repository.setRefusal(own.id, '2026-01-01T00:00:00.000Z', 'plan ended');
+    const { created, result } = await addAccount(accountService, loginOf('a@example.com'));
+    // The refusal was this login's, so its plan is still in doubt on the new row.
+    expect(result).toMatchObject({ account: { id: created.id, email: 'a@example.com', refusedAt: '2026-01-01T00:00:00.000Z' }, duplicateOf: null });
+    expect(listedEmails().filter((email) => email === 'a@example.com')).toHaveLength(1);
+    // Sessions still open in the agent's own home ran as this login.
+    expect(repoints).toContainEqual([own.id, created.id]);
+    // The own home then signs in to it again: the login keeps one row.
+    homes.set('own', loginOf('a@example.com'));
+    await accountService.refreshIdentity(own.id);
+    expect(listedEmails().filter((email) => email === 'a@example.com')).toHaveLength(1);
+  });
+
+  it('names the agent\'s own row when its home turns out to be signed in', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(own.id, 'signed-out');
+    const { created, result } = await addAccount(service(), loginOf('a@example.com'));
+    expect(result).toMatchObject({ account: null, duplicateOf: { id: own.id, status: 'ok' } });
+    expect(repository.getById(created.id)).toBeNull();
+  });
+
+  it('keeps the login on one row when the own home turns out to hold a login no row names', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(own.id, 'signed-out');
+    homes.set('own', loginOf('c@example.com'));
+    const { created, result } = await addAccount(service(), loginOf('a@example.com'));
+    expect(repository.getById(own.id)).toMatchObject({ email: 'c@example.com', status: 'ok' });
+    expect(result).toMatchObject({ account: { email: 'a@example.com', status: 'ok', folderPath: created.folderPath }, duplicateOf: null });
+    expect(listedEmails().sort()).toEqual(['a@example.com', 'b@example.com', 'c@example.com']);
+  });
+
+  it('leaves a removed own login off the list when the new folder holds it, until its home takes another', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    expect(accountService.remove(own.id)).toBe(true);
+    homes.delete('own');
+    await accountService.refreshIdentity(own.id);
+    const { created, result } = await addAccount(accountService, loginOf('a@example.com'));
+    expect(result.account?.id).toBe(created.id);
+    expect(repository.getById(own.id)?.hiddenAt).not.toBeNull();
+    homes.set('own', loginOf('c@example.com'));
+    await accountService.refreshIdentity(own.id);
+    expect(repository.getById(own.id)).toMatchObject({ email: 'c@example.com', status: 'ok', hiddenAt: null });
   });
 });
 
@@ -682,6 +804,21 @@ describe('signing in a row again', () => {
     expect(result.account?.id).toBe(own.id);
     expect(result.account?.status).toBe('replaced');
     expect(result.duplicateOf?.id).toBe(folder.id);
+  });
+});
+
+// Only a row that never named a login and reads signed out is treated as made for the sign-in.
+describe('signing in a set-aside row that has no email', () => {
+  it('keeps the row and names the listed row when it lands that login', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const keptFolder = path.join(root, 'config', 'accounts', AGENT, '3');
+    fs.mkdirSync(keptFolder, { recursive: true });
+    const nameless = repository.insert({ agent: AGENT, kind: 'folder', folderPath: keptFolder, status: 'replaced' });
+    homes.set(keptFolder, loginOf('b@example.com'));
+    const result = await service().completeLogin(nameless.id);
+    expect(result.account).toMatchObject({ id: nameless.id, status: 'replaced' });
+    expect(result.duplicateOf?.id).toBe(folder.id);
+    expect(repository.getById(nameless.id)).not.toBeNull();
   });
 });
 
@@ -941,6 +1078,87 @@ describe('the sign-in of a row made for it', () => {
   });
 });
 
+describe('the life of a row made by Add account', () => {
+  it('still hands the listed row the new folder when another read of the new row finishes during the closing read', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(folder.id, 'signed-out');
+    homes.delete(folder.folderPath!);
+    const accountService = service();
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, loginOf('b@example.com'));
+    await accountService.refreshIdentity(created.id);
+    expect(repository.getById(created.id)?.status).toBe('replaced');
+
+    // Only the read `completeLogin` makes is held; the second one runs to its end first.
+    const release = holdIdentify();
+    const callsBefore = identifyCalls;
+    const completion = accountService.completeLogin(created.id);
+    await waitForIdentifyCalls(callsBefore + 1);
+    identifyGate = null;
+    await accountService.refreshIdentity(created.id);
+    release();
+
+    expect(await completion).toMatchObject({ account: { id: folder.id, email: 'b@example.com', status: 'ok', folderPath: created.folderPath }, duplicateOf: null });
+    expect(repository.getById(created.id)).toBeNull();
+  });
+
+  // The closing read ends the sign-in even with no answer. The row then recovers with no Sign in,
+  // and the listed row, which could not run, is left set aside with no login.
+  it('takes the listed login at the next check when its closing read had no answer', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(folder.id, 'signed-out');
+    homes.delete(folder.folderPath!);
+    const accountService = service();
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, loginOf('b@example.com'));
+    homeFiles.set(created.folderPath!, { email: 'b@example.com', orgId: null });
+    await accountService.refreshIdentity(created.id);
+    homes.set(created.folderPath!, 'no-answer');
+    await accountService.completeLogin(created.id);
+    expect(repository.getById(created.id)).toMatchObject({ email: null, status: 'replaced' });
+
+    homes.set(created.folderPath!, loginOf('b@example.com'));
+    await accountService.checkHomeIdentity(created.id);
+    expect(repository.getById(created.id)).toMatchObject({ email: 'b@example.com', status: 'ok' });
+    expect(repository.getById(folder.id)).toMatchObject({ email: null, status: 'replaced' });
+  });
+
+  it('is no longer new once its sign-in ended, so a later signed-out Sign in keeps it', async () => {
+    ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, loginOf('c@example.com'));
+    await accountService.completeLogin(created.id);
+    homes.delete(created.folderPath!);
+    const result = await accountService.completeLogin(created.id);
+    expect(result.account).toMatchObject({ id: created.id, status: 'signed-out' });
+    expect(repository.getById(created.id)).toMatchObject({ email: 'c@example.com', status: 'signed-out' });
+  });
+
+  it('leaves no row behind when its folder cannot be prepared', async () => {
+    const accountService = service();
+    vi.spyOn(accountService, 'refreshFolder').mockRejectedValueOnce(new Error('folder unreadable'));
+    await expect(accountService.createFolderAccount(AGENT)).rejects.toThrow('folder unreadable');
+    expect(repository.listForAgent(AGENT).map((account) => account.kind)).toEqual(['default']);
+  });
+
+  it('names the signed-in row when a signed-out row listed before it names the same login', async () => {
+    repository.insert({ agent: AGENT, kind: 'default', email: 'a@example.com', plan: 'Ultra' });
+    const signedOutFolder = path.join(root, 'config', 'accounts', AGENT, '2');
+    const signedInFolder = path.join(root, 'config', 'accounts', AGENT, '3');
+    fs.mkdirSync(signedOutFolder, { recursive: true });
+    fs.mkdirSync(signedInFolder, { recursive: true });
+    const signedOut = repository.insert({ agent: AGENT, kind: 'folder', folderPath: signedOutFolder, email: 'b@example.com', status: 'signed-out' });
+    const signedIn = repository.insert({ agent: AGENT, kind: 'folder', folderPath: signedInFolder, email: 'b@example.com', plan: 'Ultra' });
+    const accountService = service();
+    const created = (await accountService.createFolderAccount(AGENT))!;
+    homes.set(created.folderPath!, loginOf('b@example.com'));
+    const result = await accountService.completeLogin(created.id);
+    expect(result).toMatchObject({ account: null, duplicateOf: { id: signedIn.id } });
+    expect(repository.getById(signedOut.id)?.folderPath).toBe(signedOutFolder);
+  });
+});
+
 describe('a re-point that throws', () => {
   it('leaves the list right and reports the repoint stage', async () => {
     const { own } = ownAndFolder('a@example.com', 'b@example.com');
@@ -1002,5 +1220,344 @@ describe('a removed own login', () => {
     expect(repository.getById(created!.id)).toBeNull();
     expect(repository.getById(own.id)?.hiddenAt).toBeNull();
     expect(listedEmails()).toEqual(['a@example.com', 'b@example.com']);
+  });
+});
+
+// Sentry DESKTOP-8D: the agent's own home took a login that a signed-out folder row listed. The own
+// row was set aside for a row that could not run, so every account read Not signed in while the own
+// home was signed in, and no later read changed it.
+describe('a home that takes a login listed on a row that cannot run', () => {
+  /** The spawn problems reported, without the change reports. */
+  function spawnReports(): ReportArguments[] {
+    return reports.filter(([problem]) => problem === 'spawn-account-unresolved');
+  }
+
+  /** The own row holds and runs `b`, listed once, and the folder row is set aside naming `a`. */
+  async function expectOwnRunsB(accountService: AccountService, own: AgentAccount, folder: AgentAccount): Promise<void> {
+    expect(repository.getById(own.id)).toMatchObject({ email: 'b@example.com', status: 'ok' });
+    expect(repository.getById(folder.id)).toMatchObject({ email: 'a@example.com', status: 'replaced' });
+    expect(listedEmails().filter((email) => email === 'b@example.com')).toHaveLength(1);
+    expect(repository.listForAgent(AGENT)).toHaveLength(2);
+    expect((await accountService.resolveForSpawn(AGENT))?.id).toBe(own.id);
+    expect(spawnReports()).toEqual([]);
+  }
+
+  it('runs the login on the own row when the folder was read signed out first', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    homes.delete(folder.folderPath!);
+    expect((await accountService.refreshIdentity(folder.id))?.status).toBe('signed-out');
+    homes.set('own', loginOf('b@example.com'));
+    await accountService.refreshIdentity(own.id);
+    await expectOwnRunsB(accountService, own, folder);
+    // The old login's reading does not follow the new one.
+    expect(repository.getById(own.id)?.lastUsage).toBeNull();
+    expect(changeReports().map(([, , facts]) => facts?.change)).toEqual(['merged']);
+    expect(JSON.stringify(changeReports())).not.toContain('example.com');
+  });
+
+  it('runs the login on the own row when the folder signs out after the own home took it', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    homes.set('own', loginOf('b@example.com'));
+    expect((await accountService.refreshIdentity(own.id))?.status).toBe('replaced');
+    homes.delete(folder.folderPath!);
+    await accountService.refreshIdentity(folder.id);
+    await accountService.refreshIdentity(own.id);
+    await expectOwnRunsB(accountService, own, folder);
+  });
+
+  /** A database an earlier version left in the end state: nothing it lists can run. */
+  function storedEndState(): { own: AgentAccount; folder: AgentAccount } {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(own.id, 'replaced');
+    repository.updateStatus(folder.id, 'signed-out');
+    homes.set('own', loginOf('b@example.com'));
+    homes.delete(folder.folderPath!);
+    return { own, folder };
+  }
+
+  it('recovers a stored end state on the cheap check of the own home', async () => {
+    const { own, folder } = storedEndState();
+    const accountService = service();
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(1);
+    await expectOwnRunsB(accountService, own, folder);
+  });
+
+  it('recovers a stored end state at a spawn that comes before any read', async () => {
+    const { own, folder } = storedEndState();
+    const accountService = service();
+    expect(await accountService.resolveForSpawn(AGENT)).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
+    await expectOwnRunsB(accountService, own, folder);
+  });
+
+  it('gives a spawn the own login, and keeps running it, when the CLI cannot confirm the home\'s record', async () => {
+    const { own } = storedEndState();
+    homeFiles.set('own', { email: 'b@example.com', orgId: null });
+    homes.set('own', 'no-answer');
+    expect(await service().resolveForSpawn(AGENT)).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
+    expect(repository.getById(own.id)?.status).toBe('replaced');
+    expect(spawnReports()).toHaveLength(1);
+  });
+
+  /** The stored end state where the home's file names `b` and the CLI cannot confirm it. */
+  function unconfirmedEndState(): { own: AgentAccount; folder: AgentAccount } {
+    const rows = storedEndState();
+    homeFiles.set('own', { email: 'b@example.com', orgId: null });
+    homes.set('own', 'no-answer');
+    return rows;
+  }
+
+  it('asks the CLI again about a row still set aside only a minute after the last run ended', async () => {
+    const { own } = unconfirmedEndState();
+    const accountService = service();
+    const release = holdIdentify();
+    const first = accountService.checkHomeIdentity(own.id);
+    await waitForIdentifyCalls(1);
+    // The run itself takes 50 s. The minute starts when it ends.
+    clockMs += 50_000;
+    release();
+    await first;
+    identifyGate = null;
+
+    clockMs += 20_000;
+    await accountService.checkHomeIdentity(own.id);
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(1);
+
+    clockMs += 40_000;
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(2);
+  });
+
+  it('shares one CLI run between two spawns that find no account to run on', async () => {
+    const { own } = unconfirmedEndState();
+    const accountService = service();
+    const release = holdIdentify();
+    const first = accountService.resolveForSpawn(AGENT);
+    const second = accountService.resolveForSpawn(AGENT);
+    await waitForIdentifyCalls(1);
+    // Room for the second spawn to reach the same check while the first run is still held.
+    for (let turn = 0; turn < 20; turn += 1) {
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+    }
+    expect(identifyCalls).toBe(1);
+    release();
+    expect((await Promise.all([first, second])).map((resolved) => resolved?.id)).toEqual([own.id, own.id]);
+    expect(identifyCalls).toBe(1);
+  });
+
+  it('asks at once, inside the minute, when the question changes', async () => {
+    const { own, folder } = unconfirmedEndState();
+    const accountService = service();
+    await accountService.checkHomeIdentity(own.id);
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(1);
+    // The listed row cannot run for another reason now.
+    repository.updateStatus(folder.id, 'link-failed');
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(2);
+    // The home's file now records another organization for the login.
+    homeFiles.set('own', { email: 'b@example.com', orgId: 'org-b' });
+    await accountService.checkHomeIdentity(own.id);
+    expect(identifyCalls).toBe(3);
+  });
+
+  it('still gives a spawn the own login when the check throws, and reports both the throw and the rows', async () => {
+    const { own } = storedEndState();
+    identifyDefect = new Error('adapter defect');
+    expect(await service().resolveForSpawn(AGENT)).toEqual({ id: own.id, agent: AGENT, kind: 'default', env: {} });
+    const facts = spawnReports().map(([, , reportFacts]) => reportFacts);
+    // `reason` keys the report latch, so the two must differ or the second is dropped.
+    expect(facts.map((entry) => entry?.reason)).toEqual(['own-home-check-threw', undefined]);
+    expect(facts[1]).toMatchObject({ status_replaced: 1, status_signed_out: 1, status_ok: 0 });
+  });
+
+  // The shared run is dropped when it throws. Kept, every later check of the same question would
+  // get the same rejection and the row would stay set aside.
+  it('asks again at once after a check that threw, and takes the login then', async () => {
+    const { own, folder } = storedEndState();
+    const accountService = service();
+    identifyDefect = new Error('adapter defect');
+    await expect(accountService.checkHomeIdentity(own.id)).rejects.toThrow('adapter defect');
+    identifyDefect = null;
+    await accountService.checkHomeIdentity(own.id);
+    await expectOwnRunsB(accountService, own, folder);
+  });
+
+  it('keeps one row for the login when the folder signs back in to it', async () => {
+    const { own, folder } = storedEndState();
+    const accountService = service();
+    await accountService.refreshIdentity(own.id);
+    homes.set(folder.folderPath!, loginOf('b@example.com'));
+    for (let pass = 0; pass < 2; pass += 1) {
+      await accountService.refreshIdentity(folder.id);
+      await accountService.refreshIdentity(own.id);
+      await expectOwnRunsB(accountService, own, folder);
+    }
+    expect(repoints.at(-1)).toEqual([folder.id, own.id]);
+  });
+
+  it('gives the replaced login its row back once a home holds it again', async () => {
+    const { own, folder } = storedEndState();
+    const accountService = service();
+    await accountService.refreshIdentity(own.id);
+    homes.set(folder.folderPath!, loginOf('a@example.com'));
+    await accountService.refreshIdentity(folder.id);
+    expect(repository.getById(folder.id)).toMatchObject({ email: 'a@example.com', status: 'ok' });
+    expect(repository.getById(own.id)).toMatchObject({ email: 'b@example.com', status: 'ok' });
+  });
+
+  it('moves the live sessions of both homes to the row that took the login', async () => {
+    const { own, folder } = storedEndState();
+    await service().refreshIdentity(own.id);
+    expect(repoints).toContainEqual([own.id, own.id]);
+    expect(repoints).toContainEqual([folder.id, own.id]);
+  });
+
+  it('leaves the sessions of a row that was already set aside where they run', async () => {
+    const { own } = ownAndFolder('a@example.com', 'b@example.com');
+    const keptFolder = path.join(root, 'config', 'accounts', AGENT, '3');
+    fs.mkdirSync(keptFolder, { recursive: true });
+    const setAside = repository.insert({ agent: AGENT, kind: 'folder', folderPath: keptFolder, email: 'c@example.com', plan: 'Ultra', status: 'replaced' });
+    homes.set('own', loginOf('c@example.com'));
+    await service().refreshIdentity(own.id);
+    expect(repoints.map(([homeAccountId]) => homeAccountId)).not.toContain(setAside.id);
+  });
+
+  it('carries a refusal of the login to the row that takes it, so its plan is still in doubt', async () => {
+    const { own, folder } = storedEndState();
+    repository.setRefusal(folder.id, '2026-01-01T00:00:00.000Z', 'plan ended');
+    repository.setRefusal(own.id, '2026-02-02T00:00:00.000Z', 'the old login\'s refusal');
+    await service().refreshIdentity(own.id);
+    expect(repository.getById(own.id)).toMatchObject({
+      email: 'b@example.com',
+      status: 'no-subscription',
+      refusedAt: '2026-01-01T00:00:00.000Z',
+      refusalText: 'plan ended',
+    });
+    expect(repository.getById(folder.id)?.refusedAt).toBeNull();
+  });
+
+  it('takes the login of a row whose links fail, and settles however often both are read', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    sharedEntries = [{ name: 'projects', how: 'link-dir', conversationBearing: true }];
+    fs.mkdirSync(path.join(root, 'home', 'projects'), { recursive: true });
+    fs.writeFileSync(path.join(folder.folderPath!, 'projects'), 'a file where the link must go');
+    const accountService = service();
+    expect((await accountService.refreshIdentity(folder.id))?.status).toBe('link-failed');
+    homes.set('own', loginOf('b@example.com'));
+    await accountService.refreshIdentity(own.id);
+    for (let pass = 0; pass < 2; pass += 1) {
+      await accountService.refreshIdentity(folder.id);
+      await accountService.refreshIdentity(own.id);
+      await expectOwnRunsB(accountService, own, folder);
+    }
+    expect(changeReports()).toHaveLength(1);
+  });
+
+  it('gives a login with no plan nothing, and never swaps two rows that both cannot run', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const noPlan: AccountIdentity = { ...loginOf('b@example.com'), hasSubscription: false };
+    homes.set('own', noPlan);
+    homes.delete(folder.folderPath!);
+    const accountService = service();
+    for (let pass = 0; pass < 3; pass += 1) {
+      // Past the minute a set-aside row waits, so every pass's cheap check asks the CLI again.
+      clockMs += 61_000;
+      await accountService.refreshIdentity(folder.id);
+      await accountService.refreshIdentity(own.id);
+      const callsBefore = identifyCalls;
+      await accountService.checkHomeIdentity(own.id);
+      expect(identifyCalls).toBe(callsBefore + 1);
+      expect(repository.getById(own.id)).toMatchObject({ email: 'a@example.com', status: 'replaced' });
+      expect(repository.getById(folder.id)).toMatchObject({ email: 'b@example.com', status: 'signed-out' });
+    }
+    expect(changeReports()).toHaveLength(1);
+  });
+
+  it('leaves the login on a listed row that is signed in with no plan', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(folder.id, 'no-subscription');
+    homes.set('own', loginOf('b@example.com'));
+    const accountService = service();
+    await accountService.refreshIdentity(own.id);
+    await accountService.refreshIdentity(own.id);
+    expect(repository.getById(own.id)).toMatchObject({ email: 'a@example.com', status: 'replaced' });
+    expect(repository.getById(folder.id)).toMatchObject({ email: 'b@example.com', status: 'no-subscription' });
+  });
+
+  it('names the login on an own row that had no email yet, and leaves the listed row nameless', async () => {
+    const own = repository.insert({ agent: AGENT, kind: 'default' });
+    const { folder } = listedFolder('b@example.com');
+    repository.updateStatus(folder.id, 'signed-out');
+    homes.set('own', loginOf('b@example.com'));
+    await service().refreshIdentity(own.id);
+    expect(repository.getById(own.id)).toMatchObject({ email: 'b@example.com', status: 'ok' });
+    expect(repository.getById(folder.id)).toMatchObject({ email: null, status: 'replaced' });
+  });
+
+  it('sets a new folder row aside while its sign-in runs, whatever the listed row\'s status', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    repository.updateStatus(folder.id, 'signed-out');
+    homes.delete(folder.folderPath!);
+    const accountService = service();
+    const created = await accountService.createFolderAccount(AGENT);
+    homes.set(created!.folderPath!, loginOf('b@example.com'));
+    // The login watch can read the folder more than once while the terminal is open.
+    for (let read = 0; read < 2; read += 1) {
+      await accountService.refreshIdentity(created!.id);
+      // While its sign-in runs the row may take no listed login, so the cheap check asks nothing.
+      const callsBefore = identifyCalls;
+      await accountService.checkHomeIdentity(created!.id);
+      expect(identifyCalls).toBe(callsBefore);
+      expect(repository.getById(created!.id)).toMatchObject({ email: null, status: 'replaced' });
+      expect(repository.getById(folder.id)?.email).toBe('b@example.com');
+    }
+    // The sign-in then ends: the row that lists the login takes the folder it is signed in to.
+    const result = await accountService.completeLogin(created!.id);
+    expect(result).toMatchObject({ account: { id: folder.id, status: 'ok', folderPath: created!.folderPath }, duplicateOf: null });
+    expect(repository.getById(created!.id)).toBeNull();
+  });
+
+  it('frees a folder row set aside with no email once the row that took its login signs out', async () => {
+    const { folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const keptFolder = path.join(root, 'config', 'accounts', AGENT, '3');
+    fs.mkdirSync(keptFolder, { recursive: true });
+    const nameless = repository.insert({ agent: AGENT, kind: 'folder', folderPath: keptFolder, status: 'replaced' });
+    homes.set(keptFolder, loginOf('b@example.com'));
+    const accountService = service();
+    await accountService.refreshIdentity(nameless.id);
+    expect(repository.getById(nameless.id)).toMatchObject({ email: null, status: 'replaced' });
+    homes.delete(folder.folderPath!);
+    await accountService.refreshIdentity(folder.id);
+    await accountService.checkHomeIdentity(nameless.id);
+    expect(repository.getById(nameless.id)).toMatchObject({ email: 'b@example.com', status: 'ok' });
+    expect(listedEmails().filter((email) => email === 'b@example.com')).toHaveLength(1);
+  });
+
+  it('lists a removed own login again when it is handed a login the user did not remove', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    expect(accountService.remove(own.id)).toBe(true);
+    homes.delete('own');
+    await accountService.refreshIdentity(own.id);
+    homes.set(folder.folderPath!, loginOf('a@example.com'));
+    await accountService.refreshIdentity(folder.id);
+    expect(repository.getById(folder.id)).toMatchObject({ email: 'a@example.com', status: 'ok' });
+    expect(repository.getById(own.id)).toMatchObject({ email: 'b@example.com', status: 'replaced', hiddenAt: null });
+  });
+
+  it('keeps no row for the removed login when the own home takes the listed one', async () => {
+    const { own, folder } = ownAndFolder('a@example.com', 'b@example.com');
+    const accountService = service();
+    expect(accountService.remove(own.id)).toBe(true);
+    homes.delete(folder.folderPath!);
+    await accountService.refreshIdentity(folder.id);
+    homes.set('own', loginOf('b@example.com'));
+    await accountService.refreshIdentity(own.id);
+    expect(repository.getById(own.id)).toMatchObject({ email: 'b@example.com', status: 'ok', hiddenAt: null });
+    expect(listedEmails()).not.toContain('a@example.com');
   });
 });

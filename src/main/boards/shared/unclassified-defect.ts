@@ -18,6 +18,9 @@
  * on whether the report was sent. The reporter latches once per key per run, and a later poll
  * that failed the same way must keep the link just as the first one did.
  *
+ * One `SyntaxError` is not a defect: a `gh` or `az` that printed nothing at all
+ * (`isEmptyCliAnswer`). Those two clients throw it as transient first, unreported.
+ *
  * A non-zero exit with the provider's own refusal stays what it was, an expected outcome.
  * Reported as the PR subsystem's (`pr`), since every such read is one, with `provider` and the
  * read as `stage`: fixed words, never a repository, a branch, a number or the output. For a
@@ -29,72 +32,10 @@
 import { isRuntimeDefect } from '../../../shared/error-reporting/handled-error-copy';
 import { prReporter } from '../../pr/pr-report';
 import { ranForBucket } from '../../analytics/handled-report';
+import { classifyCliOutputShape, cliOutputLengthBucket } from '../../shared/cli-output-shape';
 import type { PRLookupCaller } from '../../pr/shared/pr-connector';
 
 export type PrReadProvider = 'github' | 'azure_devops' | 'gitlab' | 'bitbucket';
-
-/** Why a CLI's output did not parse, as one fixed word. */
-export type CliOutputShape =
-  | 'empty'
-  | 'ansi_escape'
-  | 'leading_text'
-  | 'truncated_json'
-  | 'trailing_text'
-  | 'other';
-
-export type CliOutputLengthBucket = '0' | '<100' | '<10k' | '10k+';
-
-/**
- * Where a JSON value that opens at `start` closes: the index just past its closing bracket,
- * or -1 when the output ends first. Reads strings so a bracket inside one does not count.
- */
-function jsonValueEnd(output: string, start: number): number {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = start; index < output.length; index += 1) {
-    const character = output[index];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (character === '\\') escaped = true;
-      else if (character === '"') inString = false;
-      continue;
-    }
-    if (character === '"') inString = true;
-    else if (character === '[' || character === '{') depth += 1;
-    else if (character === ']' || character === '}') {
-      depth -= 1;
-      if (depth === 0) return index + 1;
-    }
-  }
-  return -1;
-}
-
-/**
- * The shape of output that `JSON.parse` refused. Read on this machine; only the word leaves.
- * `ansi_escape` comes first because gh colors its `--json` output when it believes it writes
- * to a terminal (`GH_FORCE_TTY`, `CLICOLOR_FORCE`), and that output opens with an escape.
- */
-export function classifyCliOutputShape(output: string): CliOutputShape {
-  const trimmed = output.trim();
-  if (trimmed === '') return 'empty';
-  if (output.includes('\u001b[')) return 'ansi_escape';
-  const start = output.search(/\S/);
-  const opening = output[start];
-  if (opening !== '[' && opening !== '{') return 'leading_text';
-  const end = jsonValueEnd(output, start);
-  if (end === -1) return 'truncated_json';
-  if (output.slice(end).trim() !== '') return 'trailing_text';
-  return 'other';
-}
-
-/** The length of output that `JSON.parse` refused, as a range: never the length itself. */
-export function cliOutputLengthBucket(output: string): CliOutputLengthBucket {
-  if (output.length === 0) return '0';
-  if (output.length < 100) return '<100';
-  if (output.length < 10_000) return '<10k';
-  return '10k+';
-}
 
 /**
  * A failed exec with its message cut to the CLI's own stderr, for a classifier
@@ -135,6 +76,17 @@ export function startPrReadRun(caller?: PRLookupCaller): () => PrReadRun {
 
 /** A pass the app runs on its own, which keeps the link and shows nobody anything. */
 const BACKGROUND_CALLERS: ReadonlySet<PRLookupCaller> = new Set(['refresh_poll', 'link_pass']);
+
+/**
+ * True for a CLI that exited cleanly and printed nothing, where the read wanted JSON (Sentry
+ * DESKTOP-8N). That is no answer, not one that cannot be read, so the caller throws its
+ * provider's transient error and reports nothing. Asked first in each client's failure path,
+ * before `reportUnclassifiedDefect` would take the `SyntaxError` of the empty parse. A failed
+ * exec never matches: it has no `output`.
+ */
+export function isEmptyCliAnswer(error: unknown, output: string | undefined): boolean {
+  return error instanceof SyntaxError && output !== undefined && output.trim() === '';
+}
 
 /**
  * Reports an error the CLI never said, and returns whether `error` is one. True means the

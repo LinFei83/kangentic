@@ -655,6 +655,11 @@ msgstr "Агент"
 msgid "Agent default"
 msgstr "Агент по умолчанию"
 
+#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "Управляет агент"
+
 #: src/renderer/components/dialogs/AdvancedOverridesSection.tsx
 #, fuzzy
 msgid "Agent Override"
@@ -1416,6 +1421,11 @@ msgstr "Не удалось включить рабочее дерево"
 #, fuzzy
 msgid "Couldn't fetch {baseBranch}"
 msgstr "Не удалось получить {baseBranch}"
+
+#: src/renderer/components/dialogs/task-detail/useTaskActions.ts
+#, fuzzy
+msgid "Couldn't move task"
+msgstr "Не удалось переместить задачу"
 
 #: src/renderer/components/dialogs/attachment-utils.ts
 #, fuzzy
@@ -2207,11 +2217,6 @@ msgstr "Блокнот Jupyter"
 #, fuzzy
 msgid "Keep editing"
 msgstr "Продолжить редактирование"
-
-#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "Остаётся активным, пока вы его не закроете"
 
 #: src/renderer/components/dialogs/task-detail/completed/SummaryTab.tsx
 #, fuzzy
@@ -3016,6 +3021,10 @@ msgstr "Приоритет"
 #, fuzzy
 msgid "Profile"
 msgstr "Профиль"
+
+#: src/renderer/components/dialogs/board-manager/ProfileBar.tsx
+msgid "Profiles haven't loaded yet"
+msgstr ""
 
 #: src/renderer/components/dialogs/WorktreePlacementControl.tsx
 #, fuzzy
@@ -4104,6 +4113,16 @@ msgstr "К выполнению"
 #, fuzzy
 msgid "Toggle artifacts"
 msgstr "Показать или скрыть артефакты"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer waiting"
+msgstr "Показать или скрыть артефакты, Дизайнер ожидает"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer working"
+msgstr "Показать или скрыть артефакты, Дизайнер работает"
 
 #: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
 #, fuzzy

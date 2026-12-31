@@ -44,6 +44,51 @@ body {
   background-size: 22px 22px;
 }
 
+/* The dots in the accent while the Designer works (#1526), over the gray ones and behind the boards.
+   The app draws the edge around this page, and its own overview's dots, with the same numbers
+   (`.kng-designer-sign` in index.css). They take the canvas's place, so they pan with it. */
+.designer-dots {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 500ms ease-out;
+  background-position: inherit;
+}
+
+.designer-dots[data-working] {
+  opacity: 1;
+  transition-duration: 200ms;
+}
+
+.designer-dots[data-at-once] {
+  transition: none;
+}
+
+.designer-dots::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--viewer-working, var(--viewer-accent)) 60%, transparent) 1px, transparent 1.5px);
+  background-size: 22px 22px;
+  background-position: inherit;
+}
+
+.designer-dots[data-breathes]::before {
+  animation: designer-breathe 5000ms ease-in-out infinite;
+}
+
+@keyframes designer-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+/* The web build's switch, which can change while the page is open. The app sends its own as `data-at-once`. */
+@media (prefers-reduced-motion: reduce) {
+  .designer-dots { transition: none; }
+  .designer-dots[data-breathes]::before { animation: none; }
+}
+
 /* A card's picture is its page and nothing else. */
 :root[data-still] .board-frame {
   border: 0;
@@ -61,7 +106,8 @@ body {
 /* The boards around the pictured one, and its own title row. Still laid out and drawn, since a
    Publish reads every board out of this same page. */
 :root[data-still] .board:not([data-still-board]),
-:root[data-still] .board-header {
+:root[data-still] .board-header,
+:root[data-still] .board-side-tab {
   opacity: 0;
 }
 
@@ -97,12 +143,16 @@ body {
 }
 
 .board-header {
-  /* Over the frame's edge (z-index 3), since the Copy and Play tab slides down over the page on a
-     board panned past its top. Nothing else in the header reaches the frame. */
+  /* Over the frame's edge (z-index 3): the title, its chips and the tab of buttons sit on that
+     edge. On a board wider than the view it spans the part on screen (#1505 B7); it never follows
+     the view down, so it never hangs over the page (#1508 B7). viewer.ts places it
+     (`holdHeaderInView`). */
   position: relative;
   z-index: 4;
+  box-sizing: border-box;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
+  /* HEADER_PART_GAP in view-math.ts. */
   gap: 8px;
   height: 28px;
   margin-bottom: 8px;
@@ -113,14 +163,17 @@ body {
 }
 
 /* The board's title. Plain text, like a heading, since a chip or a box beside Play reads as a
-   button. It gives way before Play does: a long title ends in an ellipsis, and Play keeps its
+   button. Once the tab's words are gone, a long title ends in an ellipsis, and the tab keeps its
    place at the right. */
 .board-title {
-  /* Sized to its text, so a Wireframe chip sits right after it; Copy and Play keep the right
-     edge with their own auto margin. */
+  /* Sized to its text, so a chip sits right after it. The tab hangs over the header's right end,
+     and viewer.ts pads the header by the tab's width so the title stops short of it. */
   flex: 0 1 auto;
   min-width: 0;
   margin: 0;
+  /* On the frame's edge, level with the tab, whose bottom meets the frame across the margin. */
+  margin-bottom: calc(-8px / var(--header-scale, 1));
+  line-height: 20px;
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
@@ -129,9 +182,10 @@ body {
 }
 
 /* A wireframe board's fidelity (#1488), in the view's chrome and never in the drawing. Muted,
-   small and dashed, so it reads as a label of the title and not as a button like Copy and Play. */
+   small and dashed, so it reads as a label of the title and not as a button like the tab's. */
 .board-fidelity {
   flex: none;
+  margin-bottom: calc(-6px / var(--header-scale, 1));
   padding: 1px 6px;
   border: 1px dashed var(--viewer-border);
   border-radius: 4px;
@@ -145,6 +199,7 @@ body {
    like the Wireframe chip, never a button. */
 .board-status {
   flex: none;
+  margin-bottom: calc(-6px / var(--header-scale, 1));
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -174,6 +229,13 @@ body {
   color: var(--viewer-resolved);
 }
 
+/* In a narrow header the chip keeps its mark alone (#1538 G1). Its word is still read out. */
+.board-status[data-icon-only] {
+  position: relative;
+  padding: 4px;
+  gap: 0;
+}
+
 .board-status svg {
   flex: none;
   width: 10px;
@@ -185,27 +247,71 @@ body {
   stroke-linejoin: round;
 }
 
-/* Copy and Play as one tab on the frame's top right edge (#1489 B1): the canvas's own color and
+/* Fit, Copy and Play as one tab on the frame's top right edge (#1489 B1): the canvas's own color and
    muted words, so it reads as part of the board and not as a control floating over the drawing.
    Its bottom meets the frame's top across the header's margin, which is in board pixels, so the
-   offset is divided by the header's scale. viewer.ts keeps it on screen (`pinActionsInView`). */
+   offset is divided by the header's scale. It moves only with its header (#1505 B7). A board taller
+   than it is wide carries it in `.board-side-tab` instead (#1508 B7). */
 .board-actions {
   position: absolute;
   right: 0;
   bottom: calc(-8px / var(--header-scale, 1));
   display: flex;
-  height: 20px;
+  box-sizing: border-box;
+  height: 28px;
   border: 1px solid var(--viewer-border);
   border-bottom: 0;
-  border-radius: 5px 5px 0 0;
+  border-radius: 6px 6px 0 0;
   background: var(--viewer-background);
   overflow: hidden;
+  /* The tab's edges and hairlines keep this cursor too, whatever tool is on. */
+  cursor: pointer;
 }
 
-/* Pinned below the band it sits over the page, so it takes a bottom edge of its own there. */
-.board-actions[data-pinned='true'] {
-  border-bottom: 1px solid var(--viewer-border);
-  border-radius: 5px;
+/* viewer.ts reads the widths of a header's parts with nothing cut short. */
+.board[data-measure] .board-header {
+  width: max-content !important;
+  padding-right: 0 !important;
+}
+
+/* A board taller than it is wide holds the tab here: the top tab turned on its side, at the
+   frame's right edge, over the canvas beside the board (#1508 B7). It starts level with the frame's
+   top, which is the header's 36px below the board's (BOARD_HEADER_HEIGHT in view-math.ts), and
+   viewer.ts moves it down with the view (`heldSideTab`) and hides it when the view does not reach
+   it. Zoomed out it keeps its size on screen, as the header does. */
+.board-side-tab {
+  position: absolute;
+  left: 100%;
+  top: 36px;
+  z-index: 4;
+  transform: scale(var(--header-scale, 1));
+  transform-origin: left top;
+}
+
+.board-side-tab[data-hidden='true'] {
+  visibility: hidden;
+}
+
+/* Open on the side that meets the frame, so the frame's edge runs along it, as it does under the
+   top tab. One row per action, icon and word, with a hairline between them. */
+.board-side-tab > .board-actions {
+  position: static;
+  flex-direction: column;
+  height: auto;
+  min-width: 58px;
+  border: 1px solid var(--viewer-border);
+  border-left: 0;
+  border-radius: 0 6px 6px 0;
+}
+
+.board-side-tab .board-action {
+  height: 28px;
+  justify-content: flex-start;
+}
+
+.board-side-tab .board-action + .board-action {
+  border-left: 0;
+  border-top: 1px solid var(--viewer-border);
 }
 
 .board-action {
@@ -214,13 +320,44 @@ body {
   align-items: center;
   gap: 5px;
   height: 100%;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 0;
   background: transparent;
   color: var(--viewer-muted);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+/* The word over itself in the weight a lit button takes, so lighting one never changes its width. */
+.board-action .board-word {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.board-action .board-word::after {
+  content: attr(data-word);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: 600;
+}
+
+/* In a narrow header all three words go together (#1538 G1). Unseen, each still names its button. */
+.board-actions[data-icons] .board-action {
+  position: relative;
+  padding: 0 8px;
+}
+
+.board-actions[data-icons] .board-word,
+.board-status[data-icon-only] .board-word {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 .board-action + .board-action {
@@ -237,8 +374,9 @@ body {
 }
 
 .board-action svg {
-  width: 11px;
-  height: 11px;
+  flex: none;
+  width: 12px;
+  height: 12px;
   fill: currentColor;
 }
 
@@ -250,15 +388,23 @@ body {
   stroke-linejoin: round;
 }
 
-/* Live says so in its own words, and the frame's edge turns the accent below. No stripe. */
-.board[data-live='true'] .board-action:not(.board-copy) {
-  color: var(--viewer-accent);
+/* Play on the live board, filled with the accent (#1538 A1). */
+.board-play[aria-pressed='true'],
+.board-play[aria-pressed='true']:hover {
+  background: var(--viewer-accent);
+  color: var(--viewer-background);
+  font-weight: 600;
 }
 
-.board-action kbd {
-  font: inherit;
-  font-size: 11px;
-  color: var(--viewer-muted);
+.board-play[aria-pressed='true']:focus-visible {
+  outline-color: var(--viewer-background);
+  outline-offset: -3px;
+}
+
+/* Fit while the view is fitted to its board, as the zoom control lights a fit (#1538 E1). */
+.board-fit[aria-pressed='true'] {
+  background: var(--viewer-border);
+  color: var(--viewer-foreground);
 }
 
 /* The box keeps a transparent 1px border so the page sits where it always did; the edge
@@ -289,7 +435,7 @@ body {
 
 .board[data-live='true'] .board-frame::after {
   border-color: var(--viewer-accent);
-  border-width: calc(2px * var(--header-scale, 1));
+  border-width: calc(3px * var(--header-scale, 1));
 }
 
 .board-frame iframe {
@@ -457,7 +603,7 @@ body {
   100% { transform: scale(2.4); opacity: 0; }
 }
 
-/* Play's tip, drawn like the app's Tooltip: the theme inverted, over everything, taking no pointer.
+/* The tip of a tab's button, drawn like the app's Tooltip: the theme inverted, over everything, taking no pointer.
    On the page and not on the board, so a zoom never scales it. viewer.ts places it. */
 .viewer-tip {
   position: fixed;
@@ -474,6 +620,16 @@ body {
   line-height: 16px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.35);
   pointer-events: none;
+}
+
+.viewer-tip kbd {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font: inherit;
+  font-size: 11px;
+  opacity: 0.8;
 }
 
 .page {

@@ -264,6 +264,11 @@ msgstr "{count}분 세션"
 msgid "{days}d"
 msgstr "{days}일"
 
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{entryName} inside it can't be deleted."
+msgstr "이 폴더 안의 {entryName}을(를) 삭제할 수 없습니다."
+
 #: src/renderer/lib/account-toasts.ts
 #, fuzzy
 msgid "{failed, plural, one {# running session could not move.} other {# running sessions could not move.}}"
@@ -288,6 +293,11 @@ msgstr "{failedCount, plural, other {{taskCount, plural, other {작업 #개}}의
 #, fuzzy
 msgid "{failedCount, plural, one {Couldn't stop # process from {taskCount, plural, other {# tasks}}.} other {Couldn't stop # processes from {taskCount, plural, other {# tasks}}.}}"
 msgstr "{failedCount, plural, other {{taskCount, plural, other {작업 #개}}의 프로세스 #개를 중지할 수 없습니다.}}"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "{folderPath} is still on disk."
+msgstr "{folderPath}이(가) 아직 디스크에 있습니다."
 
 #: src/renderer/utils/format-session.ts
 #, fuzzy
@@ -632,7 +642,7 @@ msgstr "주의"
 msgid "Change not saved to disk"
 msgstr "변경 내용이 디스크에 저장되지 않음"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Check the terminal to see if the opening message arrived."
 msgstr "터미널에서 첫 메시지가 도착했는지 확인하세요."
@@ -821,7 +831,7 @@ msgstr "작업 대기 위치를 변경할 수 없음"
 msgid "Couldn't check account"
 msgstr "계정을 확인할 수 없음"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 msgid "Couldn't check out branch"
 msgstr "분기를 체크아웃할 수 없음"
 
@@ -834,6 +844,11 @@ msgstr "작업을 완료할 수 없음"
 #, fuzzy
 msgid "Couldn't create the workflow"
 msgstr "워크플로를 만들 수 없음"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete project folder"
+msgstr "프로젝트 폴더를 삭제할 수 없음"
 
 #: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/stores/board-store/task-slice.ts
@@ -851,6 +866,11 @@ msgstr "작업을 삭제할 수 없음"
 #, fuzzy
 msgid "Couldn't delete the workflow"
 msgstr "워크플로를 삭제할 수 없음"
+
+#: src/renderer/utils/project-folder-toast.ts
+#, fuzzy
+msgid "Couldn't delete worktree folder"
+msgstr "worktree 폴더를 삭제할 수 없음"
 
 #: src/renderer/components/NameFromPromptButton.tsx
 #, fuzzy
@@ -1023,7 +1043,7 @@ msgstr "워크플로 에이전트를 재개할 수 없음"
 msgid "Couldn't run again"
 msgstr "다시 실행할 수 없음"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Couldn't run the prompt"
 msgstr "프롬프트를 실행할 수 없음"
@@ -1819,7 +1839,7 @@ msgstr "프로젝트를 사용할 수 없음"
 msgid "Projects"
 msgstr "프로젝트"
 
-#: src/renderer/hooks/useCommandBar.ts
+#: src/renderer/utils/board-prompt-start.ts
 #, fuzzy
 msgid "Prompt delivery uncertain"
 msgstr "프롬프트 전달 여부 불확실"
@@ -2098,6 +2118,11 @@ msgstr "아직 준비 중: {taskTitle}"
 msgid "Still running: {tasks}."
 msgstr "아직 실행 중: {tasks}."
 
+#: src/renderer/utils/board-prompt-start.ts
+#, fuzzy
+msgid "Stop a terminal first."
+msgstr "먼저 터미널을 하나 중지하세요."
+
 #: src/renderer/App.tsx
 #, fuzzy
 msgid "Stop script failed"
@@ -2308,6 +2333,7 @@ msgstr "이 호스트는 다른 Kangentic 설치({ownerName})에서 사용 중�
 msgid "This project is no longer in Kangentic."
 msgstr "이 프로젝트는 더 이상 Kangentic에 없습니다."
 
+#: src/renderer/stores/board-store/archived-tasks-slice.ts
 #: src/renderer/window-manager/components/WindowContent.tsx
 #, fuzzy
 msgid "This task is no longer available."

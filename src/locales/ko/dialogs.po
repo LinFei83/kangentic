@@ -655,6 +655,11 @@ msgstr "에이전트"
 msgid "Agent default"
 msgstr "에이전트 기본값"
 
+#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "에이전트가 조작 중"
+
 #: src/renderer/components/dialogs/AdvancedOverridesSection.tsx
 #, fuzzy
 msgid "Agent Override"
@@ -1416,6 +1421,11 @@ msgstr "작업 트리를 활성화할 수 없음"
 #, fuzzy
 msgid "Couldn't fetch {baseBranch}"
 msgstr "{baseBranch}을(를) 가져올 수 없음"
+
+#: src/renderer/components/dialogs/task-detail/useTaskActions.ts
+#, fuzzy
+msgid "Couldn't move task"
+msgstr "작업을 이동할 수 없음"
 
 #: src/renderer/components/dialogs/attachment-utils.ts
 #, fuzzy
@@ -2207,11 +2217,6 @@ msgstr "Jupyter Notebook"
 #, fuzzy
 msgid "Keep editing"
 msgstr "계속 편집"
-
-#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "닫을 때까지 유지됨"
 
 #: src/renderer/components/dialogs/task-detail/completed/SummaryTab.tsx
 #, fuzzy
@@ -3016,6 +3021,10 @@ msgstr "우선순위"
 #, fuzzy
 msgid "Profile"
 msgstr "프로필"
+
+#: src/renderer/components/dialogs/board-manager/ProfileBar.tsx
+msgid "Profiles haven't loaded yet"
+msgstr ""
 
 #: src/renderer/components/dialogs/WorktreePlacementControl.tsx
 #, fuzzy
@@ -4104,6 +4113,16 @@ msgstr "할 일"
 #, fuzzy
 msgid "Toggle artifacts"
 msgstr "아티팩트 표시/숨기기"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer waiting"
+msgstr "아티팩트 표시/숨기기, 디자이너 대기 중"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer working"
+msgstr "아티팩트 표시/숨기기, 디자이너 작업 중"
 
 #: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
 #, fuzzy

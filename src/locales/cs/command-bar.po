@@ -42,6 +42,11 @@ msgstr "Tuto konverzaci má otevřenou terminál."
 msgid "Add terminal"
 msgstr "Přidat terminál"
 
+#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "Agent ovládá prohlížeč"
+
 #: src/renderer/components/command-bar/useCommandTerminalRename.ts
 #, fuzzy
 msgid "Available once the terminal starts"
@@ -233,11 +238,6 @@ msgstr "Zmizí ze sekce Dříve a už ji nebude možné prohledávat. Agent si z
 #, fuzzy
 msgid "Its process may still be running."
 msgstr "Jeho proces možná stále běží."
-
-#: src/renderer/components/command-bar/CommandTerminalWindow.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "Zůstane aktivní, dokud ho nezavřete"
 
 #: src/renderer/components/command-bar/CommandTerminalPanel.tsx
 #, fuzzy

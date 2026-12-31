@@ -17,7 +17,7 @@
 
 import type { spawn } from 'node:child_process';
 import * as nodePty from 'node-pty';
-import type { ActivityState, AgentParser, ExitSequenceStep, StreamOutputParser } from '../../../shared/types';
+import type { ActivityState, AgentParser, ExitSequenceStep, ProgramStatusFacts, StreamOutputParser } from '../../../shared/types';
 import type { FromPtyHostPortMessage, ScrollbackInvokeResult, ToPtyHostPortMessage } from '../../../shared/pty/pty-port-protocol';
 import { createWriteQueue, type WriteQueue } from '../write-queue';
 import { PromptDraftLedger, type WriteOrigin } from '../prompt-draft-ledger';
@@ -232,6 +232,8 @@ interface HostSession {
   agent: AgentParser | undefined;
   agentResolved: boolean;
   streamParser?: StreamOutputParser;
+  /** The parser's status facts main was last sent, compared by identity. */
+  programStatusSent?: ProgramStatusFacts;
   agentSessionIdKnown: boolean;
   scanner: SessionIdScanner | null;
   activity: ActivityState | undefined;
@@ -782,7 +784,14 @@ export class PtyHostCore {
     const before = this.promptDrafts.get(sessionId);
     this.promptDrafts.record(sessionId, data, origin);
     const after = this.promptDrafts.get(sessionId);
-    if (after !== before) this.deps.emit({ type: 'promptDraft', sessionId, draft: after });
+    if (after === before) return;
+    if (after !== null) {
+      this.deps.emit({ type: 'promptDraft', sessionId, draft: after });
+      return;
+    }
+    // Alt+Enter (Esc, Enter) starts a new line in the prompt and sends nothing.
+    const sent = data.includes('\r') && !data.includes('\x1b\r');
+    this.deps.emit({ type: 'promptDraft', sessionId, draft: null, sent });
   }
 
   /**
@@ -807,7 +816,7 @@ export class PtyHostCore {
   private clearDraft(sessionId: string): void {
     if (this.promptDrafts.get(sessionId) === null) return;
     this.promptDrafts.clear(sessionId);
-    this.deps.emit({ type: 'promptDraft', sessionId, draft: null });
+    this.deps.emit({ type: 'promptDraft', sessionId, draft: null, sent: false });
   }
 
   /** Stop a PTY's queued writes: what is still queued is dropped. */
@@ -1761,6 +1770,11 @@ export class PtyHostCore {
           ...(result.usage ? { usage: result.usage } : {}),
           ...(result.events && result.events.length > 0 ? { events: result.events } : {}),
         });
+      }
+      const statusFacts = session.streamParser.statusFacts?.();
+      if (statusFacts && statusFacts !== session.programStatusSent) {
+        session.programStatusSent = statusFacts;
+        this.deps.emit({ type: 'programStatus', sessionId, facts: statusFacts });
       }
     }
 

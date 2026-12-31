@@ -32,11 +32,13 @@ sources:
   - resource: src/renderer/pop-out/surfaces/command-terminal-surface.tsx
   - resource: src/renderer/hooks/useCommandBar.ts
   - resource: src/main/pty/terminal-input-content.ts
+  - resource: src/renderer/components/board/CommandTerminalSplitButton.tsx
+    title: The toolbar's control, with the Prompts chevron joined to it
   - resource: src/renderer/components/board/CommandTerminalButton.tsx
   - resource: src/renderer/components/board/ViewToggle.tsx
     title: The toolbar that holds the button
   - resource: src/renderer/components/board/toolbar-collapse.ts
-    title: The toolbar ladder, where the button leaves the row
+    title: The toolbar ladder, whose last step tightens the button and its chevron
   - resource: src/renderer/components/layout/app-chrome.ts
     title: The app rail's edge, where the panel's layer starts
   - resource: src/renderer/components/layout/AppRail.tsx
@@ -294,9 +296,10 @@ pop-out and footprint resizers still serve them.
 Each window owns a durable slot id (`slot-1`, `slot-2`, ...) as its `anchor`. The
 `transientSessions` map in `transient-session-slice.ts` tracks them keyed by
 `transientKey(projectId, slot)` (`${projectId}::${slot}`), and the value carries `projectId` and
-`slot` so consumers can filter by project. There is no singleton pointer. The map is preserved
-across HMR via `import.meta.hot.data`; on a hard reload `syncSessions()` re-pairs surviving
-transient PTYs to their slots, read off each row's `commandTerminalSlot`.
+`slot` so consumers can filter by project. There is no singleton pointer. The map is part of the
+session store, whose instance is pinned in `import.meta.hot.data`, so it survives a hot update. On a
+hard reload `syncSessions()` re-pairs surviving transient PTYs to their slots, read off each row's
+`commandTerminalSlot`.
 
 ### Main owns the cap and the slots
 
@@ -307,7 +310,8 @@ could pick a slot a phone terminal already held. `startCommandTerminal`
 and the bridge's `command-terminal` verb run, now allocates the lowest free slot and refuses a
 fifth terminal. The occupied set is the project's non-exited Command Terminal rows
 (`isCommandTerminalSession`, so a workflow's own agent never takes a slot) plus a
-module-level reservation map filled synchronously on entry and released in a `finally`, so two
+module-level reservation map filled synchronously on entry and released once, when the terminal's
+row registers or when the start fails before that, so two
 starts in flight together cannot both pass the cap or share a slot across the spawn's awaits. A
 window that asks for a slot already taken gets a `CommandTerminalSlotTakenError`, and its start moves
 to the next free slot. The toast is left for when no slot is free. A start is routed by the project
@@ -350,7 +354,8 @@ first SessionStart, or its first alt-screen entry, which no shell emits. A shell
 agent command (a heavy profile, a cold machine) used to be ended 30 seconds in, before its agent
 ran. Without either signal the sweep judges the terminal after a two-minute ceiling anyway. That
 covers a launch that failed and an agent with neither hooks nor an alt screen, at the cost of
-leaving those up to two minutes longer than before.
+leaving those up to two minutes longer than before. A line the shell ran late gets 60 seconds
+past the moment it ran, so that wait can reach three minutes.
 
 The window's launch overlay waits for the same kind of evidence. It used to lift on the adapter's
 first-output latch or on the session's usage, and both arrive before the agent runs: the startup
@@ -902,7 +907,9 @@ slow fetch, so an unattended start keeps the desktop's steps and makes each one 
 - it never checks out under another live session in the project folder (a sibling terminal, or a
   task with no worktree), comparing resolved paths, case-folded on Windows. A task in its own
   worktree does not count: a worktree has its own HEAD;
-- every failure falls back to the branch already checked out, as the dirty-tree stay-put does.
+- every failure falls back to the branch already checked out, as the dirty-tree stay-put does. A
+  checkout where only the repository's `post-checkout` hook failed is not one, and stays on the
+  target branch.
 
 It needs no project open on the desktop. A terminal a phone starts in the project the desktop has
 open gets its window when the panel next opens, or at once when the panel is up and empty
@@ -1043,8 +1050,8 @@ since the border alone tells the tiles apart and the motion only added noise.
 
 ## Browser pane
 
-Each terminal has its own Browser pane, the task window's at parity: the Globe pill with its alive
-dot, `commandTerminal.toggleBrowser` (Mod+Shift+B), the terminal and the pane split 50/50 on a seam
+Each terminal has its own Browser pane, the task window's at parity: the Globe pill with its
+badge, `commandTerminal.toggleBrowser` (Mod+Shift+B), the terminal and the pane split 50/50 on a seam
 that drags from a quarter to three quarters (`useTaskSplitResize`), Browser and Changes on the same
 side and exclusive (opening one holds or closes the other), Show/Hide and Close browser in the kebab
 and the Running row's menu, the green `BrowserAliveGlobe` after a Running row's name and on a strip
@@ -1085,6 +1092,28 @@ flag and stops there. A hidden panel stays hidden: the host already keeps the pa
 panel, which put a window over what the user was doing for the same reason a task window was
 (`decision-log.md`, decision 44). The detached window runs the same bridge for its own project, and
 the main window leaves that project's panes to it.
+
+**A hidden pane is held, and the board's reaper leaves that hold alone.** An `own-work` open
+mounts the pane held (decision 46), and the Globe pill, its shortcut and Changes or the shell
+opening over the pane hold it too (`toggleBrowserOpen`). The hold lives in `browserHeldTasks`, the
+set a task's hold uses, under the slot's owner key. The parked window reaper
+(`window-parking.ts`) releases a held key whose task has no running session, and an owner key
+names no task, so until 2026-12-23 it released every Command Terminal hold in the tick it was set.
+The host then mounted nothing. An agent's own-work `open_pane` waited out its 10 s and answered
+`pane-open-timeout` with no page requested (3 of 3 calls), and hiding a pane with the pill
+unmounted it and lost the page. The detached window never showed the bug. The reaper mounts with the
+board's bridges, and that window has none. The one own-work test ran in that window, so it passed.
+`sweepHiddenPanes` now skips a Command Terminal's key. It does not
+ask whether the slot has a live terminal: a branch switch and a resume in place leave the slot
+empty for a moment, and the host keeps the page through that gap. The hold ends when
+the pane is shown, and when anything closes it: the terminal's end (below), an agent's
+`close_pane`, Close browser, a page that closes itself, and the idle sweep. Close browser reaches
+every window once the page has loaded. The main window keeps its own hold while the panel is
+detached, and a page closed in the detached window used to come back when that window closed, so
+main now sends the close to both. A page still loading has no registered guest to name, so closing
+it then sends main nothing, and it closes in that window alone.
+A first start that fails is the one end main never sees, so the window drops the slot's flags as it closes
+(`dropBrowserOfFailedStart`), unless another terminal holds the slot.
 
 **It ends with the terminal, and its layout survives a restart.** Main's
 `ipc/helpers/command-terminal-browser.ts` listens on `session-removed` and, for a Command Terminal,
@@ -1187,8 +1216,9 @@ The last Stop still hides the panel, and so does a first start that fails.
 ## The controls that open it, and saved prompts
 
 Two controls open and hide the panel (`useCommandBar().open` / `close`), and neither starts a
-terminal. The board and Backlog toolbars hold a labeled Command Terminal button at their right end,
-beside Prompts (`CommandTerminalButton`, `board-command-terminal`). The app rail holds a Terminal item
+terminal. The board and Backlog toolbars hold a labeled Command Terminal button at their right end
+(`CommandTerminalButton`, `board-command-terminal`), joined to a chevron that opens the saved prompts
+(`CommandTerminalSplitButton`). The app rail holds a Terminal item
 under Find (`AppRail.tsx`, `app-rail-command-terminal`). Both read one hook,
 `useCommandTerminalControl`, for the tone, the count, the opening spinner and the tip.
 
@@ -1201,17 +1231,38 @@ cannot hide the panel it opened. The rail's item does that: the panel's layer st
 edge, so the item stays in reach even when the panel is maximized. It is lit while the panel is
 open, as Find is while its search box is, and Projects stays lit, since the board is still the page.
 
-The button is also the one control the toolbar can drop. Its ladder (`toolbar-collapse.ts`) hides the
-button's word at the first step, and removes the button at the last one, when the search field would
-fall under its 152px room. That happens at the 964px window floor with the project panel at its 400px
-maximum, not at the panel's default width. Nothing is lost there, because the rail's item is always on
-screen.
+The toolbar's ladder (`toolbar-collapse.ts`) hides the button's word at the first step and tightens
+the button and its chevron from 62px to 50 at the last one, when the search field would fall under
+its 152px room. That happens at the 964px window floor with the project panel at 400px, which is both its
+maximum and its default: always on the Backlog, and on the board once the Backlog switch carries a
+count. Until task #1523 the button left the row there, since the rail's
+item does the same thing. Prompts was then a labeled button of its own beside it. Joined, the pair
+stays, because nothing else on screen opens the prompts, and the search gives up 8px for it.
 
-A saved prompt starts a fresh session in the current project from
-the board toolbar's **Prompts** menu (`PromptsButton`). A running terminal's own menu has a
-Prompts flyout that sends to its agent instead. Main resolves the saved prompt by project and ID
-when it reserves the Command Terminal slot. The renderer reveals that slot after the session starts. The same path
-works when the panel is in its own window.
+A saved prompt starts a fresh session in the current project from the chevron's **Prompts** menu
+(`PromptsButton`). A running terminal's own menu has a Prompts flyout that sends to its agent
+instead. Main resolves the saved prompt by project and ID inside the start, after it reserves the slot.
+
+The panel opens on the pick, not on the answer. `launchBoardPrompt` used to await the whole start
+behind a spinner on the button, and a prompt that has to be typed in answers only once it is
+delivered, so a slow start left the board looking idle. Now it queues a one-shot launch in the
+session store and opens the panel. The layer takes the launch once the running terminals have their
+windows, hands the prompt to the next free slot, and that slot's window makes the start under the
+launch overlay. A prompt picked while another still waits for the panel queues behind it, and each
+gets a terminal of its own. The window pairs with its terminal from the status push while the start is still
+unanswered, so the overlay lifts when the agent is on screen. A start whose slot was taken moves to
+the next one with its prompt, or runs in the background when the panel has gone meanwhile.
+
+The answer to a typed prompt can come long after its terminal ended or a branch switch replaced it.
+The window then tells the store to leave its rows alone, so the late answer brings nothing back.
+
+A full project, counting the prompts still waiting, opens nothing: a toast says the prompt could not
+run and to stop a terminal first.
+
+A picked prompt runs exactly once. If the panel does not come up (a project switch, a page that
+spans projects, a hide), `useCommandBar` takes every waiting launch back and starts it in the background, in
+the project it was picked in. A panel in its own window starts it in the background too: the window
+comes forward on the pick, and again on the new terminal.
 
 Until the panel, a second **New terminal** button sat beside the title bar's button
 while the layer was open, so the title bar shifted as the panel opened and closed. It moved into
@@ -1248,13 +1299,10 @@ page only while it is in the app: one in a window of its own leaves the board sh
 the least cross-project of the four, opening on the open project, but its Projects picker names
 the project in scope, so the title bar is not the only place that says which.
 
-A count badge on the toolbar button's corner shows how many terminals run in the open project, and is
-absent at zero. It is outlined (`CountBadge variant="outline"`) and takes the tone of the most
-urgent terminal. The rail's solid badge means unread, and a terminal at rest waits on nobody, so
-the count must not read as that badge, and the rail's item carries no count at all. It is the 16px
-`sm` size with a bold 11px digit and a
-full-strength ring. It first shipped to the preview at the solid badge's 14px with a 60 percent
-ring, and the owner could not make the digit out.
+Neither control draws how many terminals run. The rail's solid badge means unread, and a terminal at
+rest waits on nobody. The toolbar button had an outlined count on its corner until task #1523, when
+the owner dropped it: the glyph's tone says whether a terminal needs them, and the number is in the
+tooltip and on the project's sidebar row.
 
 The pages the rail opens (Agent Monitor, Knowledge Graph, Usage Stats, Workflows, Announcements) open and
 close in place, with no motion and no close button. The rail is how you leave them: Projects, a

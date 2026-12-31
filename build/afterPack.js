@@ -18,6 +18,7 @@ const {
   PTY_HOST_PROBE_DEPENDENCIES,
 } = require('./verify-unpacked-worker');
 const { verifyNoSourceMaps } = require('./verify-no-source-maps');
+const { readBuildOrigin } = require('./verify-build-origin');
 const { installSpawnHelper } = require('./install-spawn-helper');
 const { stageMsvcRuntime, verifyMsvcRuntimeBesideBinding } = require('./msvc-runtime');
 // The targets the local embedding model has no build for, shared with the app
@@ -215,7 +216,12 @@ module.exports = async function afterPack(context) {
 
   // First, since it only reads the asar header, and a package that fails it should
   // not spend the load probes below. Throws on any .map, which fails the package.
-  verifyNoSourceMaps({ asarPath: path.join(frameworkDir, resourcesDirName, 'app.asar') });
+  const asarPath = path.join(frameworkDir, resourcesDirName, 'app.asar');
+  verifyNoSourceMaps({ asarPath });
+  // Either origin passes here. It throws when the marker cannot be read, so package-smoke.yml
+  // finds that before a release does: on a pull request its path filter matches, or in its
+  // nightly run on main. The release legs require `official` (scripts/verify-official-build.js).
+  console.log(`[afterPack] build origin: ${readBuildOrigin(asarPath)}`);
 
   // Strip cross-platform prebuilds and PDB debug symbols from node-pty
   const archMap = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64' };
@@ -339,8 +345,8 @@ module.exports = async function afterPack(context) {
   // this config does not set, so an Electron upgrade that adds one fails the
   // build instead of shipping the new fuse at whatever default it came with.
   // Every fuse is therefore set explicitly, the last three at the defaults read
-  // off Electron 45.7.0's own wire (`electron-fuses read`). The nine fuses and
-  // their defaults are unchanged from 44.5.1 through 45.7.0.
+  // off Electron 45.8.2's own wire (`electron-fuses read`). The nine fuses and
+  // their defaults are unchanged from 44.5.1 through 45.8.2.
   await flipFusesWhenBinaryIdle(electronBinaryPath, {
     version: FuseVersion.V1,
     strictlyRequireAllFuses: true,

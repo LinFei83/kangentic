@@ -20,7 +20,8 @@
  * The built viewer comes from scripts/build-artifact-viewer.js into a temp
  * folder, so no `npm run build` is needed and no source path is loaded in the page.
  */
-import { test, expect, type Frame, type Page, type Route } from '@playwright/test';
+import { test, expect, type Frame, type Locator, type Page, type Route } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +30,9 @@ import { MOUSE_BACK_BUTTON, type ViewerEvent, type ViewerShowResult, type Viewer
 import { MAX_ZOOM, MIN_ZOOM } from '../../src/artifact-viewer/view-math';
 import { boardHeightReporter } from '../../src/artifact-viewer/board-height-reporter';
 import { convertFile } from '../../src/main/artifacts/local/file-originals';
+import { DESIGNER_BREATH_MS, DESIGNER_FADE_OUT_MS } from '../../src/shared/artifacts/designer-sign';
 import { HOLD_LOOPS_SCRIPT } from '../../src/main/artifacts/local/board-frames';
+import { clickScript, wheelScript } from '../../src/main/artifacts/local/motion-steps';
 import { PAGE_HEIGHT, PAGE_WIDTH, pictureSize } from '../../src/main/artifacts/local/picture-size';
 
 const { buildArtifactViewer } = require('../../scripts/build-artifact-viewer.js') as {
@@ -197,6 +200,76 @@ async function postFromFrame(frame: Frame, message: unknown): Promise<void> {
   await frame.evaluate((payload) => { window.parent.postMessage(payload, '*'); }, message);
 }
 
+/** A board page that says its height, so a version of them lays out. */
+function boardPage(text: string): string {
+  return `<!doctype html><html><body style="margin:0"><p>${text}</p>${boardHeightReporter('*')}</body></html>`;
+}
+
+const KEPT_ONE = { file: 'board-one.html', title: 'Board one', width: BOARD_WIDTH };
+const KEPT_TWO = { file: 'board-two.html', title: 'Board two', width: BOARD_WIDTH };
+const KEPT_PAGES = { 'board-one.html': boardPage('one'), 'board-two.html': boardPage('two'), 'kit/styles.css': 'p{margin:0}' };
+
+/** One version's manifest and files, and whether the server answers for its digest. */
+interface ServedVersion {
+  boards: object[];
+  files: Record<string, string>;
+  digest: boolean;
+}
+
+/**
+ * Open the viewer over `versions`, asking for digests (`keep=1`). The returned list takes every board
+ * page the server answers. A route a test adds later wins over this one, to hold a single file back.
+ */
+async function openKeepingViewer(page: Page, versions: Record<number, ServedVersion>): Promise<string[]> {
+  const loaded: string[] = [];
+  await page.route(isArtifactHost, async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.startsWith('/viewer/')) {
+      const file = path.join(viewerDir, path.basename(pathname));
+      return route.fulfill({ status: 200, contentType: CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream', body: fs.readFileSync(file) });
+    }
+    const digest = new RegExp(`^/d/${TOKEN}/v(\\d+)$`).exec(pathname);
+    if (digest) {
+      const version = versions[Number(digest[1])];
+      if (!version.digest) return route.fulfill({ status: 404, body: '' });
+      const files: Record<string, string> = { 'canvas.json': createHash('sha256').update(JSON.stringify(version.boards)).digest('hex') };
+      for (const [file, text] of Object.entries(version.files)) files[file] = createHash('sha256').update(text).digest('hex');
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ files }) });
+    }
+    const artifactFile = new RegExp(`^/a/${TOKEN}/v(\\d+)/(.+)$`).exec(pathname);
+    if (!artifactFile) return route.fulfill({ status: 404, body: '' });
+    const version = versions[Number(artifactFile[1])];
+    if (artifactFile[2] === 'canvas.json') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ boards: version.boards }) });
+    if (artifactFile[2].endsWith('.html')) loaded.push(`v${artifactFile[1]}/${artifactFile[2]}`);
+    return route.fulfill({ status: 200, contentType: CONTENT_TYPES[path.extname(artifactFile[2])] ?? 'text/plain', body: version.files[artifactFile[2]] });
+  });
+  await gotoViewer(page, `?a=${TOKEN}&keep=1`);
+  return loaded;
+}
+
+/** Show a version, wait until it is the only one on screen, and say which board pages it loaded. */
+async function showSettled(page: Page, loaded: string[], version: number, labels?: Record<string, string>): Promise<string[]> {
+  loaded.length = 0;
+  expect((await showVersion(page, { version, kind: 'canvas', labels })).ok).toBe(true);
+  await expect(page.locator('html')).toHaveAttribute('data-viewer-state', 'laid-out');
+  await expect(page.locator('section.board[data-leaving]')).toHaveCount(0);
+  return [...loaded].sort();
+}
+
+/** What a script inside the page reads and keeps across one `evaluate` and the next. */
+interface ViewerPageWindow {
+  __kngViewer: { show(request: unknown): Promise<unknown>; setMarks(marks: unknown): void; next(): Promise<unknown> };
+  savedFrames: Element[];
+}
+
+/** Each board's frame in the page's order: its title, and whether it is one saved before. */
+async function framesAgainstSaved(page: Page): Promise<Array<{ title: string; same: boolean }>> {
+  return page.evaluate(() => {
+    const { savedFrames } = window as unknown as ViewerPageWindow;
+    return [...document.querySelectorAll<HTMLIFrameElement>('section.board iframe')].map((frame) => ({ title: frame.title, same: savedFrames.includes(frame) }));
+  });
+}
+
 test.describe('Canvas viewer page', () => {
   test('a version shown at a revision loads its boards from that revision\'s address', async ({ page }) => {
     test.setTimeout(30_000);
@@ -300,7 +373,7 @@ test.describe('Canvas viewer page', () => {
     const boards = page.locator('section.board');
     const motion = page.frames().find((frame) => frame.url().endsWith('/motion.html'));
     if (!motion) throw new Error('no motion board');
-    const play = boards.nth(0).locator('.board-action:not(.board-copy)');
+    const play = boards.nth(0).locator('.board-play');
 
     await test.step('a decision with a pick reads Resolved, one without reads Open, and a board with no options reads neither', async () => {
       await expect(boards.nth(0).locator('.board-status')).toHaveCount(0);
@@ -409,8 +482,7 @@ test.describe('Canvas viewer page', () => {
     await test.step('after Play, everything still moves, and a hover reaches the board', async () => {
       await play.click();
       await expect(boards.nth(0)).toHaveAttribute('data-live', 'true');
-      // Live, Play shows how to leave, so it has no tip.
-      await expect(play).not.toHaveAttribute('aria-description', /./);
+      await expect(play).toHaveAccessibleDescription('Leave this board');
       // With Draw lit, the shield is back over a playing page, so the pointer goes to the canvas. A hover needs the tool off.
       await callViewer(page, 'setTool', ['none']);
       await expect(boards.nth(0).locator('.board-shield')).toBeHidden();
@@ -491,12 +563,20 @@ test.describe('Canvas viewer page', () => {
   });
 
   test('a board says it is as tall as what it shows, not as what a box on it crops', async ({ page }) => {
+    // Resolves with the first height this board's own frame says. A board also posts its color, and two frames
+    // after its load that it has drawn, so either from the board before can reach this board's listener.
     const reported = (body: string): Promise<number> => page.evaluate((srcdoc) => new Promise<number>((resolve) => {
-      addEventListener('message', (event) => resolve((event.data as { kngBoardHeight: number }).kngBoardHeight), { once: true });
       const frame = document.createElement('iframe');
       frame.width = '400';
       frame.height = '250';
       frame.srcdoc = srcdoc;
+      const onMessage = (event: MessageEvent) => {
+        const height = (event.data as { kngBoardHeight?: unknown } | null)?.kngBoardHeight;
+        if (event.source !== frame.contentWindow || typeof height !== 'number') return;
+        removeEventListener('message', onMessage);
+        resolve(height);
+      };
+      addEventListener('message', onMessage);
       document.body.replaceChildren(frame);
     }), `<!doctype html><body style="margin:0">${body}${boardHeightReporter('*')}</body>`);
     const tall = (style = '') => `<div style="height:900px;${style}"></div>`;
@@ -690,7 +770,7 @@ test.describe('Canvas viewer page', () => {
     }
   });
 
-  test('a board wider than the view keeps its Play on screen, and Play makes it live', async ({ page }) => {
+  test('a board wider than the view holds its header in view, title at the left and Play at the right, and Play makes it live (#1505)', async ({ page }) => {
     test.setTimeout(30_000);
     await page.setViewportSize({ width: 800, height: 600 });
     // A link's Original: one board as wide as the page it copied.
@@ -699,8 +779,7 @@ test.describe('Canvas viewer page', () => {
     await gotoViewer(page, `?a=${TOKEN}`);
     expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
     await takeEvents(page);
-    // Copy shares the class and sits beside Play, so Play is the one that is not Copy.
-    const play = page.locator('.board-action:not(.board-copy)');
+    const play = page.locator('.board-play');
     await expect(play).toBeVisible();
 
     const inView = async () => {
@@ -709,15 +788,41 @@ test.describe('Canvas viewer page', () => {
       return box.x >= 0 && box.x + box.width <= 800;
     };
     await expect.poll(inView).toBe(true);
+    const title = page.locator('.board-title');
+    const headerBox = async () => {
+      const box = await page.locator('.board-header').boundingBox();
+      if (!box) throw new Error('the header has no box');
+      return box;
+    };
 
-    // Panned left by most of the board, Play stays on the board, inside the view.
+    // At rest the board's right edge is past the view, so the header ends 12px inside it, Play last.
+    await callViewer(page, 'setView', [{ x: 0, y: 0, zoom: 1 }]);
+    await expect.poll(async () => {
+      const box = await headerBox();
+      return Math.abs(box.x + box.width - (800 - 12));
+    }).toBeLessThanOrEqual(2);
+
+    // Panned left by most of the board, the strip moves as one: the title 24px in from the view's
+    // left, and Play still on the board, inside the view.
     await callViewer(page, 'setView', [{ x: -900, y: 0, zoom: 1 }]);
+    await expect.poll(async () => Math.abs(((await title.boundingBox())?.x ?? -1) - 24)).toBeLessThanOrEqual(2);
     await expect.poll(inView).toBe(true);
+
+    // Zoomed out and still wider than the view, the header is drawn up by the zoom, and both ends
+    // keep the same screen room: its width is set inside that scale and its shift outside it.
+    await callViewer(page, 'setView', [{ x: 0, y: 40, zoom: 0.75 }]);
+    await expect.poll(async () => {
+      const box = await headerBox();
+      return Math.abs(box.x + box.width - (800 - 12));
+    }).toBeLessThanOrEqual(2);
+    await callViewer(page, 'setView', [{ x: -400, y: 40, zoom: 0.75 }]);
+    await expect.poll(async () => Math.abs(((await title.boundingBox())?.x ?? -1) - 24)).toBeLessThanOrEqual(2);
     await callViewer(page, 'setView', [{ x: 0, y: 0, zoom: 1 }]);
 
-    // Zoomed out, the board shrinks and Play does not, at the board's right edge.
+    // Zoomed out, the board shrinks and Play does not, at the board's right edge, and the header,
+    // drawn up by the zoom, still ends at the frame's top at the frame's width.
     const atFull = await play.boundingBox();
-    await callViewer(page, 'setView', [{ x: 0, y: 0, zoom: 0.5 }]);
+    await callViewer(page, 'setView', [{ x: 0, y: 40, zoom: 0.5 }]);
     await expect.poll(async () => Math.abs(((await play.boundingBox())?.height ?? 0) - (atFull?.height ?? 0))).toBeLessThan(2);
     await expect.poll(inView).toBe(true);
     const header = await page.locator('.board-header').boundingBox();
@@ -730,48 +835,223 @@ test.describe('Canvas viewer page', () => {
     await expect.poll(() => takeEvents(page)).toContainEqual({ type: 'live', board: 0 });
   });
 
-  test('Copy and Play are a tab on the frame\'s top right edge that stays under the keep-out band on a tall board (#1489)', async ({ page }) => {
+  test('a board taller than it is wide holds its buttons in a side tab at its frame\'s right, and its header scrolls away (#1508 B7)', async ({ page }) => {
     test.setTimeout(30_000);
     await page.setViewportSize({ width: 1000, height: 700 });
     await serveViewer(page);
     await gotoViewer(page, `?a=${TOKEN}`);
     const insets = { top: 38, bottom: 52 };
     expect((await showVersion(page, { version: 1, kind: 'canvas', insets })).ok).toBe(true);
-    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 4000 });
+    await takeEvents(page);
     const board = page.locator('section.board').first();
-    const tab = board.locator('.board-actions');
+    const header = board.locator('.board-header');
+    const sideTab = board.locator('.board-side-tab');
     const boxes = async () => {
-      const tabBox = await tab.boundingBox();
+      const headerBox = await header.boundingBox();
+      const tabBox = await sideTab.boundingBox();
       const frameBox = await board.locator('.board-frame').boundingBox();
-      if (!tabBox || !frameBox) throw new Error('the board has no box');
-      return { tab: tabBox, frame: frameBox };
+      if (!headerBox || !tabBox || !frameBox) throw new Error('the board has no box');
+      return { header: headerBox, tab: tabBox, frame: frameBox };
     };
 
-    await test.step('at rest it sits on the frame: its bottom on the frame\'s top, its right on the frame\'s right', async () => {
-      await callViewer(page, 'setView', [{ x: 40, y: 38, zoom: 1 }]);
-      await expect.poll(async () => {
-        const { tab: tabBox, frame } = await boxes();
-        return Math.abs(tabBox.y + tabBox.height - frame.y) <= 2 && Math.abs(tabBox.x + tabBox.width - (frame.x + frame.width)) <= 2;
-      }).toBe(true);
-      await expect(tab).toHaveAttribute('data-pinned', 'false');
+    await test.step('a board wider than it is tall keeps the tab on its header', async () => {
+      await expect(header.locator('.board-actions')).toHaveCount(1);
+      await expect(sideTab).toHaveAttribute('data-hidden', 'true');
     });
 
-    await test.step('panned down the board, it stays at the band, 62px down, inside the frame', async () => {
+    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 4000 });
+
+    await test.step('taller than wide, the tab moves to the frame\'s right, level with its top', async () => {
+      await expect(sideTab.locator('.board-actions')).toHaveCount(1);
+      await expect(header.locator('.board-actions')).toHaveCount(0);
+      await callViewer(page, 'setView', [{ x: 40, y: 38, zoom: 1 }]);
+      await expect(sideTab).toHaveAttribute('data-hidden', 'false');
+      await expect.poll(async () => {
+        const { tab, frame } = await boxes();
+        return Math.abs(tab.x - (frame.x + frame.width)) <= 2 && Math.abs(tab.y - frame.y) <= 2;
+      }).toBe(true);
+    });
+
+    await test.step('panned down the board, the tab is held 4px under the band and the header scrolls away', async () => {
       await callViewer(page, 'setView', [{ x: 40, y: -1500, zoom: 1 }]);
-      await expect(tab).toHaveAttribute('data-pinned', 'true');
-      const { tab: tabBox, frame } = await boxes();
-      expect(Math.abs(tabBox.y - (insets.top + 24))).toBeLessThanOrEqual(2);
-      expect(tabBox.y).toBeGreaterThan(frame.y);
-      // Still pressable where it sits.
-      await tab.locator('.board-action:not(.board-copy)').click();
+      await expect.poll(async () => Math.abs((await boxes()).tab.y - (insets.top + 24 + 4))).toBeLessThanOrEqual(2);
+      const { header: headerBox } = await boxes();
+      expect(headerBox.y + headerBox.height).toBeLessThan(0);
+      // Still pressable where it is held.
+      await sideTab.locator('.board-play').click();
       await expect.poll(() => takeEvents(page)).toContainEqual({ type: 'live', board: 0 });
     });
 
     await test.step('past the frame\'s bottom it stops with the frame', async () => {
       await callViewer(page, 'setView', [{ x: 40, y: -3990, zoom: 1 }]);
-      const { tab: tabBox, frame } = await boxes();
-      expect(tabBox.y + tabBox.height).toBeLessThanOrEqual(frame.y + frame.height + 2);
+      await expect.poll(async () => {
+        const { tab, frame } = await boxes();
+        return tab.y + tab.height - (frame.y + frame.height);
+      }).toBeLessThanOrEqual(2);
     });
+
+    await test.step('zoomed in until the view no longer reaches right of the board, it hides', async () => {
+      await callViewer(page, 'setView', [{ x: -100, y: 0, zoom: 2.5 }]);
+      await expect(sideTab).toHaveAttribute('data-hidden', 'true');
+      await expect(sideTab).toBeHidden();
+    });
+  });
+
+  test('a motion check\'s click and wheel reach a prototype\'s own listeners, and a wheel nobody takes scrolls its box (#1508)', async ({ page }) => {
+    await page.setContent(`<!doctype html><html><body style="margin:0">
+      <div role="group"><button id="b2" aria-pressed="true">B2</button><button id="b7" aria-pressed="false">B7</button></div>
+      <div id="view" style="height:200px;overflow:auto"><div style="height:2000px">page</div></div>
+      <div id="taken" style="height:100px"></div>
+      <script>
+        const log = [];
+        window.__log = log;
+        for (const button of document.querySelectorAll('[aria-pressed]')) {
+          button.addEventListener('pointerdown', () => log.push('pointerdown'));
+          button.addEventListener('click', (event) => {
+            log.push('click');
+            window.__clickAt = [event.clientX, event.clientY];
+            for (const other of document.querySelectorAll('[aria-pressed]')) other.setAttribute('aria-pressed', String(other === button));
+          });
+        }
+        document.getElementById('taken').addEventListener('wheel', (event) => { event.preventDefault(); log.push('wheel ' + event.deltaY); }, { passive: false });
+      </script></body></html>`);
+
+    await test.step('a click presses the element at its center, as the prototype\'s own buttons read it', async () => {
+      expect(await page.evaluate(clickScript('#b7'))).toBe('ok');
+      await expect(page.locator('#b7')).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('#b2')).toHaveAttribute('aria-pressed', 'false');
+      const box = await page.locator('#b7').boundingBox();
+      const log = await page.evaluate(() => (window as unknown as { __log: string[] }).__log);
+      expect(log).toEqual(['pointerdown', 'click']);
+      const [clickX, clickY] = await page.evaluate(() => (window as unknown as { __clickAt: number[] }).__clickAt);
+      expect(Math.abs(clickX - ((box?.x ?? 0) + (box?.width ?? 0) / 2))).toBeLessThanOrEqual(1);
+      expect(Math.abs(clickY - ((box?.y ?? 0) + (box?.height ?? 0) / 2))).toBeLessThanOrEqual(1);
+    });
+
+    await test.step('a wheel nobody takes scrolls the nearest box that scrolls, and one a listener takes scrolls nothing', async () => {
+      expect(await page.evaluate(wheelScript({ selector: '#view > div', deltaX: 0, deltaY: 300, shiftKey: false }))).toBe('ok');
+      expect(await page.locator('#view').evaluate((view) => view.scrollTop)).toBe(300);
+      expect(await page.evaluate(wheelScript({ selector: '#taken', deltaX: 0, deltaY: 120, shiftKey: false }))).toBe('ok');
+      expect(await page.evaluate(() => (window as unknown as { __log: string[] }).__log.at(-1))).toBe('wheel 120');
+      expect(await page.locator('#view').evaluate((view) => view.scrollTop)).toBe(300);
+    });
+
+    await test.step('a selector that finds nothing, or is not one, says which', async () => {
+      expect(await page.evaluate(clickScript('#nothing'))).toBe('missing');
+      expect(await page.evaluate(clickScript('[['))).toBe('invalid');
+      expect(await page.evaluate(wheelScript({ selector: '#nothing', deltaX: 0, deltaY: 10, shiftKey: false }))).toBe('missing');
+    });
+  });
+
+  test('a motion check\'s wheel turns sideways with shift or deltaX, scrolls the box under the center with no selector, and names a bad selector (#1508)', async ({ page }) => {
+    await page.setContent(`<!doctype html><html><body style="margin:0;overflow:hidden">
+      <div id="center" style="position:fixed;inset:0;overflow:auto"><div style="width:4000px;height:4000px">page</div></div>
+    </body></html>`);
+    const scrollOf = () => page.locator('#center').evaluate((box) => ({ left: box.scrollLeft, top: box.scrollTop }));
+
+    await test.step('shift with only deltaY scrolls a horizontal box sideways', async () => {
+      expect(await page.evaluate(wheelScript({ selector: '#center > div', deltaX: 0, deltaY: 250, shiftKey: true }))).toBe('ok');
+      await expect.poll(scrollOf).toEqual({ left: 250, top: 0 });
+    });
+
+    await test.step('an explicit deltaX scrolls a horizontal box', async () => {
+      expect(await page.evaluate(wheelScript({ selector: '#center > div', deltaX: 100, deltaY: 0, shiftKey: false }))).toBe('ok');
+      await expect.poll(scrollOf).toEqual({ left: 350, top: 0 });
+    });
+
+    await test.step('with no selector, the box under the page\'s center scrolls', async () => {
+      expect(await page.evaluate(wheelScript({ deltaX: 0, deltaY: 200, shiftKey: false }))).toBe('ok');
+      await expect.poll(scrollOf).toEqual({ left: 350, top: 200 });
+    });
+
+    await test.step('a selector that is not one says invalid', async () => {
+      expect(await page.evaluate(wheelScript({ selector: '[[', deltaX: 0, deltaY: 10, shiftKey: false }))).toBe('invalid');
+    });
+  });
+
+  test('a board that grows tall and shrinks again moves its tab to the side and back, and rescues focus when the side tab hides (#1508 B7)', async ({ page }) => {
+    test.setTimeout(30_000);
+    await page.setViewportSize({ width: 1000, height: 700 });
+    await serveViewer(page);
+    await gotoViewer(page, `?a=${TOKEN}`);
+    expect((await showVersion(page, { version: 1, kind: 'canvas', insets: { top: 38, bottom: 52 } })).ok).toBe(true);
+    const board = page.locator('section.board').first();
+    const header = board.locator('.board-header');
+    const sideTab = board.locator('.board-side-tab');
+    const playInTab = (tab: Locator) => tab.locator('.board-play');
+    const focusedInside = (selector: string) => page.evaluate((scope) => document.activeElement?.closest(scope) !== null && document.activeElement?.closest(scope) !== undefined, selector);
+
+    await expect(board).toHaveAttribute('data-tab', 'top');
+    // A view that reaches right of the board, so the side tab shows once the tab moves there.
+    await callViewer(page, 'setView', [{ x: 40, y: 38, zoom: 1 }]);
+
+    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 4000 });
+
+    await test.step('tall: the tab is on the side, shown', async () => {
+      await expect(board).toHaveAttribute('data-tab', 'side');
+      await expect(sideTab).toHaveAttribute('data-hidden', 'false');
+      await expect(sideTab.locator('.board-actions')).toHaveCount(1);
+      await expect(header.locator('.board-actions')).toHaveCount(0);
+    });
+
+    await test.step('hidden by zooming in, focus leaves the side tab for the canvas', async () => {
+      await playInTab(sideTab).focus();
+      await expect.poll(() => focusedInside('.board-side-tab')).toBe(true);
+      await callViewer(page, 'setView', [{ x: -100, y: 0, zoom: 2.5 }]);
+      await expect(sideTab).toHaveAttribute('data-hidden', 'true');
+      await expect.poll(() => focusedInside('.board-side-tab')).toBe(false);
+      await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? '')).toBe('canvas');
+    });
+
+    await test.step('shrunk wider than tall again, the tab is back in the header', async () => {
+      await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 300, kngOwnChange: true });
+      await expect(board).toHaveAttribute('data-tab', 'top');
+      await expect(header.locator('.board-actions')).toHaveCount(1);
+      await expect(sideTab.locator('.board-actions')).toHaveCount(0);
+    });
+  });
+
+  // Moving a node drops its focus. holdHeaderInView focuses the moved button again only after the
+  // side tab's visibility is settled, and its hide rescue looks only inside the side tab, so a
+  // tab that just moved back to the header keeps its focus.
+  test('a focused Copy or Play keeps its focus when the tab moves between the header and the side (#1508 B7)', async ({ page }) => {
+    test.setTimeout(30_000);
+    await page.setViewportSize({ width: 1000, height: 700 });
+    await serveViewer(page);
+    await gotoViewer(page, `?a=${TOKEN}`);
+    expect((await showVersion(page, { version: 1, kind: 'canvas', insets: { top: 38, bottom: 52 } })).ok).toBe(true);
+    const board = page.locator('section.board').first();
+    const activeIsPlayWithin = (scope: string) => page.evaluate((selector) => {
+      const active = document.activeElement;
+      return active !== null && active.classList.contains('board-action') && active.closest(selector) !== null;
+    }, scope);
+
+    await callViewer(page, 'setView', [{ x: 40, y: 38, zoom: 1 }]);
+    await board.locator('.board-header .board-play').focus();
+    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 4000 });
+    await expect(board).toHaveAttribute('data-tab', 'side');
+    await expect.poll(() => activeIsPlayWithin('.board-side-tab')).toBe(true);
+
+    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 300, kngOwnChange: true });
+    await expect(board).toHaveAttribute('data-tab', 'top');
+    await expect.poll(() => activeIsPlayWithin('.board-header')).toBe(true);
+  });
+
+  test('a board wider than it is tall but taller than the view keeps its top tab, and lets it scroll away (#1508 B7)', async ({ page }) => {
+    test.setTimeout(30_000);
+    await page.setViewportSize({ width: 800, height: 500 });
+    const wideManifest = JSON.stringify({ boards: [{ file: 'board-one.html', title: 'Checkout', width: 1280 }] });
+    await serveViewer(page, (_version, route) => route.fulfill({ status: 200, contentType: 'application/json', body: wideManifest }));
+    await gotoViewer(page, `?a=${TOKEN}`);
+    expect((await showVersion(page, { version: 1, kind: 'canvas', insets: { top: 38, bottom: 52 } })).ok).toBe(true);
+    await postFromFrame(await boardFrame(page, 0), { kngBoardHeight: 1100 });
+    const header = page.locator('.board-header');
+    await expect(header.locator('.board-actions')).toHaveCount(1);
+    await callViewer(page, 'setView', [{ x: 0, y: -600, zoom: 1 }]);
+    await expect.poll(async () => {
+      const box = await header.boundingBox();
+      return box ? box.y + box.height : Number.POSITIVE_INFINITY;
+    }).toBeLessThan(0);
   });
 
   test('a lit tool marks a board that is playing, and turning it off hands the page its input (#1489)', async ({ page }) => {
@@ -865,6 +1145,88 @@ test.describe('Canvas viewer page', () => {
     await callViewer(page, 'setTheme', ['dark', { muted: 'not a color', border: 'rgb(1, 2, 3)' }]);
     await expect.poll(() => rootValue('--viewer-border')).toBe('rgb(1, 2, 3)');
     expect(await rootValue('--viewer-muted')).toBe('rgb(110, 120, 130)');
+
+    await test.step('the accent in the page\'s address is there from its first paint (#1526)', async () => {
+      await gotoViewer(page, `?a=${TOKEN}&accent=${encodeURIComponent('rgb(4, 5, 6)')}`);
+      await expect.poll(() => rootValue('--viewer-working')).toBe('rgb(4, 5, 6)');
+    });
+  });
+
+  test('the canvas\'s dots take the accent while the Designer works, pan with the canvas, and rest once it stops (#1526)', async ({ page }) => {
+    await page.setViewportSize({ width: 600, height: 400 });
+    await openViewer(page);
+    await callViewer(page, 'reset', [true]);
+    await callViewer(page, 'setTheme', ['dark', { accent: 'rgb(1, 2, 3)' }]);
+    const dots = page.locator('#designer-dots');
+    const look = () => dots.evaluate((element) => ({
+      opacity: Number(getComputedStyle(element).opacity),
+      moving: element.getAnimations({ subtree: true }).map((animation) => animation.constructor.name),
+    }));
+    expect(await look()).toEqual({ opacity: 0, moving: [] });
+
+    // The first word after a load is what the page was reloaded into, not news.
+    await callViewer(page, 'setDesignerWorking', [true, false]);
+    expect(await look()).toEqual({ opacity: 1, moving: ['CSSAnimation'] });
+    expect(await dots.evaluate((element) => getComputedStyle(element, '::before').backgroundImage)).toContain('0.0039');
+    // In step with the app's edge, which is another page: both breathe from whole breaths on the wall clock.
+    const offBeat = await dots.evaluate((element, breathMs) => {
+      const startTime = element.getAnimations({ subtree: true }).find((animation) => animation instanceof CSSAnimation)?.startTime;
+      if (typeof startTime !== 'number') return Number.POSITIVE_INFINITY;
+      const past = (performance.timeOrigin + startTime) % breathMs;
+      return Math.min(past, breathMs - past);
+    }, DESIGNER_BREATH_MS);
+    expect(offBeat).toBeLessThan(5);
+
+    // Until its boards are seen, a canvas holds its dots still.
+    await expect(page.locator('#layer')).toHaveCSS('opacity', '1');
+    const places = () => page.evaluate(() => ({
+      gray: getComputedStyle(document.getElementById('canvas') as HTMLElement).backgroundPosition,
+      accent: getComputedStyle(document.getElementById('designer-dots') as HTMLElement, '::before').backgroundPosition,
+    }));
+    const before = await places();
+    await callViewer(page, 'zoomBy', [1.3]);
+    await callViewer(page, 'setView', [{ x: -37, y: -53, zoom: 1.3 }]);
+    await expect.poll(async () => (await places()).gray).not.toBe(before.gray);
+    const after = await places();
+    expect(after.accent).toBe(after.gray);
+
+    // The breath runs on under the fade out, or the fade would jump. Read in the page, inside the 500ms.
+    const goingOut = await page.evaluate(async () => {
+      const viewer = (window as unknown as { __kngViewer: { setDesignerWorking: (working: boolean, motionOff: boolean) => void } }).__kngViewer;
+      viewer.setDesignerWorking(false, false);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const animations = document.getElementById('designer-dots')?.getAnimations({ subtree: true }) ?? [];
+      return animations.map((animation) => animation.constructor.name).sort();
+    });
+    expect(goingOut).toEqual(['CSSAnimation', 'CSSTransition']);
+    await expect.poll(look).toEqual({ opacity: 0, moving: [] });
+
+    await test.step('a turn that starts again inside the fade out keeps its breath', async () => {
+      await callViewer(page, 'setDesignerWorking', [true, false]);
+      await expect.poll(look).toEqual({ opacity: 1, moving: ['CSSAnimation'] });
+      await page.evaluate(async (fadeOutMs) => {
+        const viewer = (window as unknown as { __kngViewer: { setDesignerWorking: (working: boolean, motionOff: boolean) => void } }).__kngViewer;
+        viewer.setDesignerWorking(false, false);
+        viewer.setDesignerWorking(true, false);
+        // Nothing to poll for, since the fade's timer must not fire. A longer timer set after it fires after it.
+        await new Promise((resolve) => setTimeout(resolve, fadeOutMs + 100));
+      }, DESIGNER_FADE_OUT_MS);
+      expect(await look()).toEqual({ opacity: 1, moving: ['CSSAnimation'] });
+    });
+
+    // The web build's reduced motion, which the page hears from its own stylesheet.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await callViewer(page, 'setDesignerWorking', [true, false]);
+    await expect(dots).toHaveAttribute('data-breathes', '');
+    expect(await look()).toEqual({ opacity: 1, moving: [] });
+    await callViewer(page, 'setDesignerWorking', [false, false]);
+    expect(await look()).toEqual({ opacity: 0, moving: [] });
+    await page.emulateMedia({ reducedMotion: null });
+    // The app's Animations off, which it sends with each word.
+    await callViewer(page, 'setDesignerWorking', [true, true]);
+    expect(await look()).toEqual({ opacity: 1, moving: [] });
+    await callViewer(page, 'setDesignerWorking', [false, true]);
+    expect(await look()).toEqual({ opacity: 0, moving: [] });
   });
 
   test('an Escape sent by the live board leaves live, and one from a still board does nothing', async ({ page }) => {
@@ -872,6 +1234,7 @@ test.describe('Canvas viewer page', () => {
     await openViewer(page);
     const firstBoard = await boardFrame(page, 0);
     const secondBoard = await boardFrame(page, 1);
+    await callViewer(page, 'setTool', ['none']);
     await takeEvents(page);
 
     await callViewer(page, 'setLive', [0]);
@@ -881,6 +1244,119 @@ test.describe('Canvas viewer page', () => {
     await postFromFrame(secondBoard, { kngGesture: { kind: 'escape' } });
     await postFromFrame(firstBoard, { kngGesture: { kind: 'escape' } });
     await expect.poll(() => takeEvents(page)).toEqual([{ type: 'live', board: null }]);
+  });
+
+  test('Escape undoes one thing: a drag, then the lit tool, which the view turns off, then the live board (#1539)', async ({ page }) => {
+    test.setTimeout(30_000);
+    await page.setViewportSize({ width: 600, height: 400 });
+    await openViewer(page);
+    await callViewer(page, 'reset', [true]);
+    const board = page.locator('section.board').first();
+    const liveFrame = await boardFrame(page, 0);
+    const box = await board.locator('.board-frame').boundingBox();
+    if (!box) throw new Error('no board');
+    const spot = { x: box.x + box.width / 2, y: box.y + 60 };
+    const ESCAPE_EVENTS = ['escape', 'live', 'viewKey', 'stroke', 'box', 'pick'];
+    const seen: ViewerEvent[] = [];
+    /** What Escape and the drags said since the last look. An Enter's own event closes the list, so nothing is still on its way. */
+    const said = async () => {
+      seen.length = 0;
+      await page.keyboard.press('Control+Enter');
+      await expect.poll(async () => {
+        seen.push(...await takeEvents(page));
+        return seen.some((event) => event.type === 'send');
+      }).toBe(true);
+      return seen.filter((event) => ESCAPE_EVENTS.includes(event.type)).map((event) => event.type);
+    };
+    await callViewer(page, 'setTool', ['none']);
+    await callViewer(page, 'setLive', [0]);
+    await page.locator('#canvas').focus();
+    await said();
+
+    for (const tool of ['draw', 'select']) {
+      await test.step(`with ${tool} lit, Escape on the canvas or in the live page asks the view and leaves the board live`, async () => {
+        await callViewer(page, 'setTool', [tool]);
+        await page.keyboard.press('Escape');
+        expect(await said()).toEqual(['escape']);
+        expect(seen.filter((event) => event.type === 'escape')).toStrictEqual([{ type: 'escape' }]);
+        // The board's own is marked, since its page can forge one.
+        await postFromFrame(liveFrame, { kngGesture: { kind: 'escape' } });
+        const fromBoard: ViewerEvent[] = [];
+        await expect.poll(async () => {
+          fromBoard.push(...(await takeEvents(page)).filter((event) => event.type === 'escape'));
+          return fromBoard;
+        }).toStrictEqual([{ type: 'escape', fromBoard: true }]);
+        await expect(board).toHaveAttribute('data-live', 'true');
+      });
+
+      await test.step(`Escape in the middle of a ${tool} drag drops it, and the next drag marks`, async () => {
+        await page.mouse.move(spot.x, spot.y);
+        await page.mouse.down();
+        await page.mouse.move(spot.x + 60, spot.y + 40, { steps: 6 });
+        const drawn = board.locator(tool === 'draw' ? '.mark-stroke' : '.mark-box-drag');
+        await expect(drawn).toHaveCount(1);
+        await page.keyboard.press('Escape');
+        await expect(drawn).toHaveCount(0);
+        // The rest of the same drag draws nothing.
+        await page.mouse.move(spot.x + 90, spot.y + 60, { steps: 4 });
+        await expect(drawn).toHaveCount(0);
+        await page.mouse.up();
+        expect(await said()).toEqual([]);
+        await expect(page.locator('#canvas')).toHaveAttribute('data-tool', tool);
+
+        await page.mouse.move(spot.x, spot.y);
+        await page.mouse.down();
+        await page.mouse.move(spot.x + 60, spot.y + 40, { steps: 6 });
+        await page.mouse.up();
+        expect(await said()).toEqual([tool === 'draw' ? 'stroke' : 'box']);
+        await callViewer(page, 'setMarks', [[]]);
+      });
+    }
+
+    await test.step('held down it is one press, on the canvas and with the tool off in between', async () => {
+      await page.keyboard.down('Escape');
+      await callViewer(page, 'setTool', ['none']);
+      await page.keyboard.down('Escape');
+      await page.keyboard.down('Escape');
+      await page.keyboard.up('Escape');
+      expect(await said()).toEqual(['escape']);
+      await expect(board).toHaveAttribute('data-live', 'true');
+    });
+
+    await test.step('the Timeline takes it before a live board', async () => {
+      await callViewer(page, 'setViewOnly', [true]);
+      await page.keyboard.press('Escape');
+      await callViewer(page, 'setViewOnly', [false]);
+      expect(await said()).toEqual(['viewKey']);
+      await expect(board).toHaveAttribute('data-live', 'true');
+    });
+
+    await test.step('no tool lit: it stills the board, and the next one is the view\'s', async () => {
+      await page.keyboard.press('Escape');
+      await expect(board).toHaveAttribute('data-live', 'false');
+      await page.keyboard.press('Escape');
+      expect(await said()).toEqual(['live', 'escape']);
+    });
+
+    await test.step('stilled from inside its page, the board hands the keyboard back, so the next Escape is heard', async () => {
+      await callViewer(page, 'setLive', [0]);
+      await page.mouse.click(spot.x, spot.y);
+      expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('IFRAME');
+      await postFromFrame(liveFrame, { kngGesture: { kind: 'escape' } });
+      await expect(board).toHaveAttribute('data-live', 'false');
+      await said();
+      await page.keyboard.press('Escape');
+      expect(await said()).toEqual(['escape']);
+    });
+
+    await test.step('a canvas that takes no marks has no lit tool, so it stills the board at once', async () => {
+      await callViewer(page, 'setTool', ['draw']);
+      await callViewer(page, 'setMarking', [false]);
+      await callViewer(page, 'setLive', [0]);
+      await page.locator('#canvas').focus();
+      await page.keyboard.press('Escape');
+      await expect(board).toHaveAttribute('data-live', 'false');
+    });
   });
 
   test('the mouse back button on the canvas, or sent by the live board, asks to go back', async ({ page }) => {
@@ -1103,6 +1579,282 @@ test.describe('Canvas viewer page', () => {
     }, far);
     expect(grown.afterReport).toEqual(grown.atShow);
     await expect.poll(async () => (await currentView(page)).y).toBe(far.y);
+  });
+
+  test('a version change keeps the boards it did not change, and loads the rest (#1527)', async ({ page }) => {
+    test.setTimeout(60_000);
+    const redrawn = { ...KEPT_PAGES, 'board-two.html': boardPage('two, redrawn') };
+    const relinked = { ...redrawn, 'kit/styles.css': 'p{margin:1px}' };
+    const loaded = await openKeepingViewer(page, {
+      1: { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true },
+      2: { boards: [KEPT_ONE, KEPT_TWO], files: redrawn, digest: true },
+      3: { boards: [KEPT_TWO, KEPT_ONE], files: redrawn, digest: true },
+      4: { boards: [KEPT_TWO, KEPT_ONE], files: redrawn, digest: true },
+      5: { boards: [KEPT_TWO, KEPT_ONE], files: relinked, digest: true },
+      6: { boards: [KEPT_TWO, KEPT_ONE], files: relinked, digest: false },
+    });
+    const step = (version: number, labels?: Record<string, string>): Promise<string[]> => showSettled(page, loaded, version, labels);
+    /** Mark every board's page, so a page that loaded again is one without its mark. */
+    const markPages = async (): Promise<void> => {
+      for (const frame of page.frames().filter((candidate) => candidate.url().endsWith('.html') && candidate.url().includes('/a/'))) {
+        await frame.evaluate(() => { (window as unknown as { kept: boolean }).kept = true; });
+      }
+    };
+    /** Each board on screen in the page's order: its title, and whether its page is one that was marked. */
+    const boardsShown = async (): Promise<Array<{ title: string | null; kept: boolean }>> => {
+      const shown: Array<{ title: string | null; kept: boolean }> = [];
+      for (const board of await page.locator('section.board').all()) {
+        const frame = await (await board.locator('iframe').elementHandle())?.contentFrame();
+        const kept = frame ? await frame.evaluate(() => (window as unknown as { kept?: boolean }).kept === true) : false;
+        shown.push({ title: await board.locator('.board-title').textContent(), kept });
+      }
+      return shown;
+    };
+
+    await test.step('only the board whose page changed loads', async () => {
+      expect(await step(1)).toEqual(['v1/board-one.html', 'v1/board-two.html']);
+      await markPages();
+      expect(await step(2)).toEqual(['v2/board-two.html']);
+      expect(await boardsShown()).toEqual([{ title: 'Board one', kept: true }, { title: 'Board two', kept: false }]);
+    });
+
+    await test.step('boards that changed places keep their pages, in the new order on the canvas and in the page', async () => {
+      await markPages();
+      loaded.length = 0;
+      const stillLeaving = await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        await viewerWindow.__kngViewer.show({ version: 3, kind: 'canvas' });
+        // Read what the show itself queued. The boards have not moved yet.
+        await viewerWindow.__kngViewer.next();
+        return document.querySelectorAll('section.board[data-leaving]').length;
+      });
+      expect(stillLeaving).toBe(2);
+      // Nothing loads, so no height report follows. The view is said once more as the boards move,
+      // which is when the renderer reads again where its marks are.
+      await expect.poll(async () => (await takeEvents(page)).map((event) => event.type)).toContain('view');
+      await expect(page.locator('section.board[data-leaving]')).toHaveCount(0);
+      expect(loaded).toEqual([]);
+      expect(await boardsShown()).toEqual([{ title: 'Board two', kept: true }, { title: 'Board one', kept: true }]);
+      const tops = await page.locator('section.board').evaluateAll((boards) => boards.map((board) => Number.parseFloat((board as HTMLElement).style.top)));
+      expect(tops[0]).toBeLessThan(tops[1]);
+      // Play still acts on the board it sits on, at its new place.
+      await page.locator('section.board').nth(1).locator('.board-play').click();
+      await expect(page.locator('section.board').nth(1)).toHaveAttribute('data-live', 'true');
+      await expect(page.locator('section.board').nth(0)).toHaveAttribute('data-live', 'false');
+    });
+
+    await test.step('a board that was played loads again, so nothing done in it carries over', async () => {
+      await page.locator('section.board').nth(1).locator('.board-play').click();
+      await expect(page.locator('section.board').nth(1)).toHaveAttribute('data-live', 'false');
+      expect(await step(4)).toEqual(['v4/board-one.html']);
+      expect(await boardsShown()).toEqual([{ title: 'Board two', kept: true }, { title: 'Board one', kept: false }]);
+    });
+
+    await test.step('a changed file the boards link, or a version with no digest, loads every board', async () => {
+      await markPages();
+      expect(await step(5)).toEqual(['v5/board-one.html', 'v5/board-two.html']);
+      await markPages();
+      expect(await step(6)).toEqual(['v6/board-one.html', 'v6/board-two.html']);
+      // The version on screen has no digest now, so nothing is known to be the same.
+      await markPages();
+      expect(await step(5)).toEqual(['v5/board-one.html', 'v5/board-two.html']);
+      expect(await boardsShown()).toEqual([{ title: 'Board two', kept: false }, { title: 'Board one', kept: false }]);
+    });
+
+    // Last, since the labels stay with the page. A board draws its own once, so new ones need a new board.
+    await test.step('a changed label set loads every board of an unchanged version', async () => {
+      expect(await step(5)).toEqual([]);
+      await markPages();
+      const labels = { play: 'Abspielen', fit: 'Einpassen', fitTip: 'Auf dieses Board zoomen', leaveTip: 'Board verlassen' };
+      expect(await step(5, labels)).toEqual(['v5/board-one.html', 'v5/board-two.html']);
+      expect(await boardsShown()).toEqual([{ title: 'Board two', kept: false }, { title: 'Board one', kept: false }]);
+      await expect(page.locator('section.board .board-play')).toHaveText(['Abspielen', 'Abspielen']);
+      // Every label the app translates has to be taken, or it stays in English.
+      await expect(page.locator('section.board .board-fit')).toHaveText(['Einpassen', 'Einpassen']);
+      const first = page.locator('section.board').first();
+      await expect(first.locator('.board-fit')).toHaveAccessibleDescription(labels.fitTip);
+      await first.locator('.board-play').click();
+      await expect(first.locator('.board-play')).toHaveAccessibleDescription(labels.leaveTip);
+    });
+  });
+
+  test('a digest that never answers does not hold a first show, and holds a version change only for its bound (#1527)', async ({ page }) => {
+    test.setTimeout(30_000);
+    // Paused below, so a first show that set any wait on the digest would never come back.
+    await page.clock.install();
+    const unchanged = { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true };
+    const loaded = await openKeepingViewer(page, { 1: unchanged, 2: unchanged });
+    const digestsAsked: string[] = [];
+    await page.route((url) => isArtifactHost(url) && url.pathname.startsWith('/d/'), (route) => {
+      digestsAsked.push(new URL(route.request().url()).pathname);
+    });
+    await page.clock.pauseAt(Date.now() + 60_000);
+
+    await test.step('a first open mounts and draws its boards', async () => {
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await expect(page.locator('section.board')).toHaveCount(2);
+      await page.clock.resume();
+      await expect(page.locator('html')).toHaveAttribute('data-viewer-state', 'laid-out');
+      expect([...loaded].sort()).toEqual(['v1/board-one.html', 'v1/board-two.html']);
+    });
+
+    await test.step('a version change waits for the digests a while, then loads every board', async () => {
+      const startedAt = Date.now();
+      expect(await showSettled(page, loaded, 2)).toEqual(['v2/board-one.html', 'v2/board-two.html']);
+      // The bound is 500 ms. Only a floor is timed, which a slow runner cannot break.
+      expect(Date.now() - startedAt).toBeGreaterThan(450);
+      expect(digestsAsked).toEqual([`/d/${TOKEN}/v1`, `/d/${TOKEN}/v2`]);
+    });
+  });
+
+  test('a version change over boards still loading or still showing keeps only what loaded, where it was drawn (#1527)', async ({ page }) => {
+    test.setTimeout(60_000);
+    const changed = { ...KEPT_PAGES, 'board-two.html': boardPage('two, redrawn') };
+    const movedPages = { ...KEPT_PAGES, 'board-two.html': boardPage('two, moved') };
+    const pageVersion = (text: string): ServedVersion => ({ boards: [], files: { 'index.html': boardPage(text) }, digest: true });
+    const loaded = await openKeepingViewer(page, {
+      1: { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true },
+      2: { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true },
+      3: { boards: [KEPT_ONE, KEPT_TWO], files: changed, digest: true },
+      4: { boards: [KEPT_TWO, KEPT_ONE], files: movedPages, digest: true },
+      5: { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true },
+      6: { boards: [KEPT_ONE, KEPT_TWO], files: KEPT_PAGES, digest: true },
+      7: pageVersion('seven'),
+      8: pageVersion('eight'),
+      9: pageVersion('nine'),
+    });
+    const holdPage = (file: string, answer: (route: Route) => Promise<void> = async () => {}) =>
+      page.route((url) => isArtifactHost(url) && url.pathname === `/a/${TOKEN}/${file}`, answer);
+    const boards = page.locator('section.board');
+    const leaving = page.locator('section.board[data-leaving]');
+    const expectAllSeen = async (): Promise<void> => {
+      await expect(leaving).toHaveCount(0);
+      await expect(page.locator('#layer')).toHaveJSProperty('style.opacity', '');
+      for (const board of await boards.all()) await expect(board).toHaveCSS('opacity', '1');
+    };
+    const boardTop = (title: string): Promise<number> =>
+      boards.filter({ hasText: title }).evaluate((board) => Number.parseFloat((board as HTMLElement).style.top));
+
+    await test.step('a board that had not finished loading loads again, and the loaded one beside it stays', async () => {
+      await holdPage('v1/board-two.html');
+      await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        await viewerWindow.__kngViewer.show({ version: 1, kind: 'canvas' });
+        viewerWindow.savedFrames = [...document.querySelectorAll('section.board iframe')];
+        // Added after the viewer's own listeners, so the viewer has heard this load and height too.
+        const boardOne = viewerWindow.savedFrames[0] as HTMLIFrameElement;
+        await Promise.all([
+          new Promise((resolve) => boardOne.addEventListener('load', resolve, { once: true })),
+          new Promise<void>((resolve) => window.addEventListener('message', (event) => {
+            if (event.source === boardOne.contentWindow && typeof event.data?.kngBoardHeight === 'number') resolve();
+          })),
+        ]);
+      });
+      expect(await showSettled(page, loaded, 2)).toEqual(['v2/board-two.html']);
+      expect(await framesAgainstSaved(page)).toEqual([{ title: 'Board one', same: true }, { title: 'Board two', same: false }]);
+    });
+
+    await test.step('back to the version on screen while the next one loads keeps its frames', async () => {
+      await holdPage('v3/board-two.html');
+      loaded.length = 0;
+      // In one turn: the viewer holds the version before for 1.5 s at most.
+      const during = await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        viewerWindow.savedFrames = [...document.querySelectorAll('section.board iframe')];
+        await viewerWindow.__kngViewer.show({ version: 3, kind: 'canvas' });
+        const arriving = [...document.querySelectorAll('section.board:not([data-leaving]) iframe')].map((frame) => frame.getAttribute('title'));
+        const held = document.querySelectorAll('section.board[data-leaving]').length;
+        await viewerWindow.__kngViewer.show({ version: 2, kind: 'canvas' });
+        return { arriving, held };
+      });
+      expect(during).toEqual({ arriving: ['Board two'], held: 2 });
+      await expectAllSeen();
+      expect(await framesAgainstSaved(page)).toEqual([{ title: 'Board one', same: true }, { title: 'Board two', same: true }]);
+      expect(loaded).toEqual([]);
+      expect(await boardTop('Board one')).toBeLessThan(await boardTop('Board two'));
+    });
+
+    // A page says its height when it changes and not again, so one said while it leaves is the only one.
+    await test.step('a height said by a board of the version before is its height when a later show keeps it', async () => {
+      await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        viewerWindow.savedFrames = [...document.querySelectorAll('section.board iframe')];
+        // In one turn, as above. Version 3 keeps Board one, so only Board two is of the version before alone.
+        await viewerWindow.__kngViewer.show({ version: 3, kind: 'canvas' });
+        const before = document.querySelector<HTMLIFrameElement>('section.board[data-leaving] iframe[title="Board two"]');
+        if (!before) throw new Error('Board two of version 2 is not leaving');
+        window.dispatchEvent(new MessageEvent('message', { data: { kngBoardHeight: 600, kngOwnChange: true }, source: before.contentWindow }));
+        await viewerWindow.__kngViewer.show({ version: 2, kind: 'canvas' });
+      });
+      await expectAllSeen();
+      expect(await framesAgainstSaved(page)).toEqual([{ title: 'Board one', same: true }, { title: 'Board two', same: true }]);
+      await expect(page.locator('section.board iframe[title="Board two"]')).toHaveJSProperty('style.height', '600px');
+    });
+
+    await test.step('a kept board holds its place and marks until the next version is drawn, then copies as its new number', async () => {
+      let release = () => {};
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      await holdPage('v4/board-two.html', async (route) => {
+        await released;
+        await route.fulfill({ status: 200, contentType: CONTENT_TYPES['.html'], body: movedPages['board-two.html'] });
+      });
+      const topBefore = await boardTop('Board one');
+      await callViewer(page, 'setMarks', [[{ number: 1, board: 0, rects: [{ x: 10, y: 10, width: 80, height: 20 }] }]]);
+      const during = await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        await viewerWindow.__kngViewer.show({ version: 4, kind: 'canvas' });
+        // The next version's marks, where its boards are: Board one is its second.
+        viewerWindow.__kngViewer.setMarks([{ number: 2, board: 1, rects: [{ x: 10, y: 10, width: 80, height: 20 }] }]);
+        const kept = [...document.querySelectorAll<HTMLElement>('section.board[data-leaving]')]
+          .find((board) => board.querySelector('.board-title')?.textContent === 'Board one');
+        return {
+          top: Number.parseFloat(kept?.style.top ?? ''),
+          title: kept?.querySelector('.board-title')?.textContent,
+          marks: [...(kept?.querySelectorAll('.mark-badge') ?? [])].map((badge) => badge.textContent),
+        };
+      });
+      expect(during).toEqual({ top: topBefore, title: 'Board one', marks: ['1'] });
+      release();
+      await expectAllSeen();
+      await expect.poll(() => boardTop('Board one')).toBeGreaterThan(await boardTop('Board two'));
+      await expect(boards.filter({ hasText: 'Board one' }).locator('.mark-badge')).toHaveText(['2']);
+
+      await takeEvents(page);
+      await boards.filter({ hasText: 'Board one' }).locator('.board-copy').click();
+      const copies: ViewerEvent[] = [];
+      await expect.poll(async () => {
+        copies.push(...(await takeEvents(page)).filter((event) => event.type === 'copyBoard'));
+        return copies;
+      }).toEqual([{ type: 'copyBoard', board: 1 }]);
+    });
+
+    // A frame fires `load` for a refused page too, so a blank one would stay through every later version.
+    await test.step('a board whose page the server could not give loads again', async () => {
+      await holdPage('v5/board-two.html', (route) => route.fulfill({ status: 404, body: '' }));
+      const refused = page.waitForResponse((response) => response.url().endsWith('/v5/board-two.html'));
+      expect((await showVersion(page, { version: 5, kind: 'canvas' })).ok).toBe(true);
+      expect((await refused).status()).toBe(404);
+      await expect(leaving).toHaveCount(0);
+      expect(await showSettled(page, loaded, 6)).toEqual(['v6/board-two.html']);
+    });
+
+    // A page version has no manifest to read, so the wait for digests is all that stands between
+    // the two shows.
+    await test.step('a show still waiting for its digests gives way to a newer one, and never mounts over it', async () => {
+      expect((await showVersion(page, { version: 7, kind: 'page' })).ok).toBe(true);
+      await expect(page.locator('html')).toHaveAttribute('data-viewer-state', 'laid-out');
+      await expectAllSeen();
+      await page.route((url) => isArtifactHost(url) && url.pathname === `/d/${TOKEN}/v8`, () => {});
+      const results = await page.evaluate(async () => {
+        const viewerWindow = window as unknown as ViewerPageWindow;
+        const older = viewerWindow.__kngViewer.show({ version: 8, kind: 'page' });
+        const newer = viewerWindow.__kngViewer.show({ version: 9, kind: 'page' });
+        return { newer: await newer, older: await older };
+      });
+      expect(results).toMatchObject({ newer: { ok: true }, older: { ok: false } });
+      await expectAllSeen();
+      await expect(page.locator('section.board iframe')).toHaveAttribute('src', /\/v9\/index\.html$/);
+    });
   });
 
   test('a new version on a canvas nobody moved stays put until its boards are drawn, then keeps the fit it opened in', async ({ page }) => {
@@ -2006,7 +2758,8 @@ test.describe('Canvas viewer page', () => {
       const step = () => {
         const style = getComputedStyle(layer);
         seen.dots.push(getComputedStyle(canvas).backgroundPosition.split(' ').map(Number.parseFloat).join(' '));
-        if (layer.childElementCount > 0 && style.opacity !== '0') seen.zooms.push(new DOMMatrix(style.transform).a);
+        // The boards wait at a faint opacity, not 0, so they are seen only at full opacity.
+        if (layer.childElementCount > 0 && style.opacity === '1') seen.zooms.push(new DOMMatrix(style.transform).a);
         requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
@@ -2049,6 +2802,149 @@ test.describe('Canvas viewer page', () => {
       await expect.poll(async () => (await seen()).told).toEqual([1.5]);
       await expect.poll(async () => (await seen()).zooms.length).toBeGreaterThan(0);
       expect([...new Set((await seen()).zooms)]).toEqual([1.5]);
+    });
+  });
+
+  test('boards wait at a faint opacity, never 0, and are seen once the boards in view say they drew (#1507)', async ({ page }) => {
+    test.setTimeout(30_000);
+    await page.setViewportSize({ width: 1000, height: 900 });
+    await serveViewer(page);
+    /** Held until the test lets the boards load. `mode` picks the page each board is served. */
+    const waiting: Array<() => void> = [];
+    /**
+     * `plain` never says it drew. `reporter` is the page the artifact server serves. `delayed` says it
+     * drew a known 40 ms after its load. `first-only` is `delayed` for board one and `plain` for board two.
+     */
+    let mode: 'plain' | 'reporter' | 'delayed' | 'first-only' = 'plain';
+    const PAINT_DELAY_MS = 40;
+    const delayedPainter = `<script>window.addEventListener('load', () => setTimeout(() => window.parent.postMessage({ kngBoardPainted: true }, '*'), ${PAINT_DELAY_MS}))</script>`;
+    await page.route(/\/v\d+\/board-.*\.html$/, async (route) => {
+      await new Promise<void>((resolve) => { waiting.push(resolve); });
+      const isFirstBoard = route.request().url().includes('board-one');
+      let body = BOARD_HTML;
+      if (mode === 'reporter') body = `<!doctype html><html><body><p>A board</p>${boardHeightReporter('*')}</body></html>`;
+      if (mode === 'delayed' || (mode === 'first-only' && isFirstBoard)) body = `<!doctype html><html><body><p>A board</p>${delayedPainter}</body></html>`;
+      await route.fulfill({ status: 200, contentType: CONTENT_TYPES['.html'], body });
+    });
+    /** When each board loaded, each said it drew, and the boards were seen, on the page's clock. */
+    const watch = () => page.evaluate(() => {
+      const times = { loads: [] as number[], painted: [] as number[], seen: null as number | null };
+      (window as unknown as { __times: typeof times }).__times = times;
+      const layer = document.getElementById('layer') as HTMLElement;
+      new MutationObserver(() => {
+        for (const frame of layer.querySelectorAll('iframe')) {
+          if (frame.dataset.watched !== undefined) continue;
+          frame.dataset.watched = '';
+          frame.addEventListener('load', () => times.loads.push(performance.now()));
+        }
+        if (times.seen === null && layer.childElementCount > 0 && layer.style.opacity === '') times.seen = performance.now();
+      }).observe(layer, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
+      window.addEventListener('message', (event) => {
+        if ((event.data as { kngBoardPainted?: unknown } | null)?.kngBoardPainted === true) times.painted.push(performance.now());
+      });
+    });
+    const times = () => page.evaluate(() => (window as unknown as { __times: { loads: number[]; painted: number[]; seen: number | null } }).__times);
+    const heldOpacity = () => page.locator('#layer').evaluate((element) => Number(getComputedStyle(element).opacity));
+    /** Whether each board's frame touches the window, which is what the viewer decides on. */
+    const framesInView = () => page.locator('#layer iframe').evaluateAll((frames) => frames.map((frame) => {
+      const box = frame.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0 && box.left < window.innerWidth && box.top < window.innerHeight;
+    }));
+    const loadBoards = async () => {
+      await expect.poll(() => waiting.length).toBe(2);
+      for (const release of waiting.splice(0)) release();
+      await expect.poll(async () => (await times()).loads.length).toBe(2);
+    };
+
+    await test.step('while they load, the boards are held faint but not at 0, where their frames were not drawn', async () => {
+      await gotoViewer(page, `?a=${TOKEN}`);
+      await watch();
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await expect.poll(() => page.locator('#layer section.board').count()).toBe(2);
+      const held = await heldOpacity();
+      expect(held).toBeGreaterThan(0);
+      expect(held).toBeLessThan(0.01);
+      // Both boards are in the window, so each one's word is waited on in the steps below.
+      expect(await framesInView()).toEqual([true, true]);
+      await loadBoards();
+      // A message that says a board drew, from a window that is not a board's frame, is ignored.
+      await page.evaluate(() => { window.postMessage({ kngBoardPainted: true }, '*'); });
+      // A page with no reporter never says it drew: it is seen anyway, once the wait for it runs out
+      // (`LEAVING_PAINT_MAX_MS`, 300 ms after the last load; 250 leaves room for timer rounding).
+      await expect.poll(async () => (await times()).seen).not.toBeNull();
+      const { loads, seen } = await times();
+      expect(seen as number).toBeGreaterThanOrEqual(Math.max(...loads) + 250);
+      expect(await heldOpacity()).toBe(1);
+    });
+
+    await test.step('boards that say they drew are seen a settle after the last one does, not at a fixed time after load', async () => {
+      mode = 'delayed';
+      await gotoViewer(page, `?a=${TOKEN}`);
+      await watch();
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await expect.poll(() => page.locator('#layer section.board').count()).toBe(2);
+      expect(await framesInView()).toEqual([true, true]);
+      await loadBoards();
+      await expect.poll(async () => (await times()).seen).not.toBeNull();
+      const { loads, painted, seen } = await times();
+      expect(painted).toHaveLength(2);
+      // Each page says it drew `PAINT_DELAY_MS` (40) after its load, so the reveal is about 160 ms after
+      // the last load: past a fixed 120 ms (`BOARDS_SETTLE_MS`) from load, and short of the 300 ms
+      // fallback (`LEAVING_PAINT_MAX_MS`). Lower bound: the 120 ms settle less 20 ms of rounding, from
+      // the last word, which only holds if the reveal waited for it. Upper bound: 50 ms under the
+      // fallback, so a slow runner that delays the reveal 90 ms still passes while the fallback fails.
+      expect(seen as number).toBeGreaterThanOrEqual(Math.max(...painted) + 100);
+      expect(seen as number).toBeLessThan(Math.max(...loads) + 250);
+    });
+
+    await test.step('a page with the real reporter says it drew too, and is seen a settle after', async () => {
+      mode = 'reporter';
+      await gotoViewer(page, `?a=${TOKEN}`);
+      await watch();
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await loadBoards();
+      await expect.poll(async () => (await times()).seen).not.toBeNull();
+      const { painted, seen } = await times();
+      expect(painted).toHaveLength(2);
+      // A board's word comes before its frame is on screen, so the boards wait a moment past it.
+      expect(seen as number).toBeGreaterThanOrEqual(Math.max(...painted) + 100);
+    });
+
+    await test.step('a board out of view is not waited on', async () => {
+      mode = 'first-only';
+      // Board two stacks under board one, so a window as tall as board one alone puts it below the fold.
+      await page.setViewportSize({ width: 1000, height: 200 });
+      await gotoViewer(page, `?a=${TOKEN}`);
+      await watch();
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await expect.poll(() => page.locator('#layer section.board').count()).toBe(2);
+      expect(await framesInView()).toEqual([true, false]);
+      await loadBoards();
+      await expect.poll(async () => (await times()).seen).not.toBeNull();
+      const { loads, painted, seen } = await times();
+      // Only board one says it drew. Waiting on board two would run to the 300 ms fallback
+      // (`LEAVING_PAINT_MAX_MS`), so the reveal must come under 250 ms after the last load, where
+      // the in-view word plus the 120 ms settle (`BOARDS_SETTLE_MS`) puts it near 160.
+      expect(painted).toHaveLength(1);
+      expect(seen as number).toBeGreaterThanOrEqual(painted[0] + 100);
+      expect(seen as number).toBeLessThan(Math.max(...loads) + 250);
+    });
+
+    await test.step('every board in view is waited on, not the first to say it drew', async () => {
+      // Both boards are in the window and only board one says it drew. Board two has not, so board
+      // one's word does not show them. Only the fallback does.
+      mode = 'first-only';
+      await page.setViewportSize({ width: 1000, height: 900 });
+      await gotoViewer(page, `?a=${TOKEN}`);
+      await watch();
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await expect.poll(() => page.locator('#layer section.board').count()).toBe(2);
+      expect(await framesInView()).toEqual([true, true]);
+      await loadBoards();
+      await expect.poll(async () => (await times()).seen).not.toBeNull();
+      const { loads, painted, seen } = await times();
+      expect(painted).toHaveLength(1);
+      expect(seen as number).toBeGreaterThanOrEqual(Math.max(...loads) + 250);
     });
   });
 
@@ -2262,6 +3158,45 @@ test.describe('Canvas viewer page', () => {
       await page.keyboard.press('ArrowLeft');
       // The arrow key's own event arrives after the tool key's, so reading it proves the key was ignored.
       await expect.poll(async () => (await takeEvents(page)).map((event) => event.type).filter((type) => type === 'tool' || type === 'viewKey')).toEqual(['viewKey']);
+    });
+
+    await test.step('a zoom key is passed on once per press, view only or not (#1523)', async () => {
+      const zoomKeys = { combos: {}, zoom: { reset: '3', width: '4', view: '5' }, isMac: false };
+      await callViewer(page, 'setToolKeys', [zoomKeys]);
+      await page.keyboard.down('5');
+      await page.keyboard.down('5');
+      await page.keyboard.up('5');
+      await callViewer(page, 'setViewOnly', [false]);
+      await page.keyboard.press('4');
+      await page.keyboard.press('3');
+      await callViewer(page, 'setViewOnly', [true]);
+      const seen: ViewerEvent[] = [];
+      await expect.poll(async () => {
+        seen.push(...(await takeEvents(page)).filter((event) => event.type === 'zoomKey'));
+        return seen;
+      }).toEqual([{ type: 'zoomKey', zoom: 'view' }, { type: 'zoomKey', zoom: 'width' }, { type: 'zoomKey', zoom: 'reset' }]);
+
+      // A PDF has nothing to zoom, so the same keys are left alone while one shows.
+      expect((await showVersion(page, { version: 'original', kind: 'page', pdf: 'Brief.pdf' })).ok).toBe(true);
+      await page.keyboard.press('5');
+      await page.keyboard.press('4');
+      await page.keyboard.press('3');
+      await page.keyboard.press('ArrowLeft');
+      // The arrow key's event arrives after the zoom keys', so reading it proves they were ignored.
+      const onPdf: string[] = [];
+      await expect.poll(async () => {
+        onPdf.push(...(await takeEvents(page)).map((event) => event.type).filter((type) => type === 'zoomKey' || type === 'viewKey'));
+        return onPdf;
+      }).toEqual(['viewKey']);
+
+      // Back on the canvas, the same key is passed on again.
+      expect((await showVersion(page, { version: 1, kind: 'canvas' })).ok).toBe(true);
+      await page.keyboard.press('5');
+      const onCanvas: ViewerEvent[] = [];
+      await expect.poll(async () => {
+        onCanvas.push(...(await takeEvents(page)).filter((event) => event.type === 'zoomKey'));
+        return onCanvas;
+      }).toEqual([{ type: 'zoomKey', zoom: 'view' }]);
     });
 
     await test.step('the view\'s own toggle is passed on once per press, view only or not (#1489)', async () => {

@@ -5,6 +5,7 @@ import { useLocalArtifactsStore } from '../../stores/local-artifacts-store';
 import { useMonitorStore } from '../../stores/monitor-store';
 import { useProjectStore } from '../../stores/project-store';
 import { useSessionStore } from '../../stores/session-store';
+import { useWorkflowStore } from '../../stores/workflow-store';
 import { applyAgentPaneOpen } from '../../utils/agent-pane-open';
 import { closeThisWindow } from '../../utils/window-closing';
 import { monitorWindowManager } from '../../window-manager';
@@ -37,10 +38,16 @@ export const taskDetailSurface: SurfaceDescriptor<'task-detail'> = {
     // What this window reads at boot is what it reads again after a Fast Refresh.
     taskDetailSurface.hmrResync();
 
-    const { agents, browser, localArtifacts, monitor, sessions, tasks } = window.electronAPI;
+    const { agents, browser, localArtifacts, monitor, sessions, tasks, workflows } = window.electronAPI;
     const unsubscribers = [
       agents.onListChanged(() => void useConfigStore.getState().loadAgentList()),
       monitor.onChanged((snapshot) => useMonitorStore.getState().applySnapshot(snapshot)),
+      // The workflow pane follows the task, whoever moves it. Only for a workflow a pane shows:
+      // the store reads every project's workflows on a push, and nothing else here draws one.
+      workflows.onChanged((changed) => {
+        const workflowStore = useWorkflowStore.getState();
+        if (workflowStore.watchedDetails[changed.workflowId]) workflowStore.handleChanged(changed);
+      }),
       localArtifacts.onChanged((changed) => {
         if (changed.taskId === taskId) handleArtifactsChanged(changed);
       }),
@@ -72,7 +79,7 @@ export const taskDetailSurface: SurfaceDescriptor<'task-detail'> = {
       tasks.onSpawnProgress((progressTaskId, label) => {
         enqueueSessionUpdate(() => useSessionStore.getState().setSpawnProgress(progressTaskId, label));
       }),
-      browser.onOffscreenSurfaces?.((taskIds) => useSessionStore.getState().setBrowserOffscreenTasks(taskIds)),
+      browser.onOffscreenSurfaces?.((surfaces) => useSessionStore.getState().setBrowserOffscreenTasks(surfaces)),
       browser.onCrashedSurfaces?.((surfaces) => useSessionStore.getState().setBrowserCrashedTasks(surfaces)),
       // The agent's own Browser pane. The main window leaves this task's requests to this one
       // (useBrowserPaneRequestBridge), and the pane needs no host made for it: the task is here.
@@ -82,7 +89,7 @@ export const taskDetailSurface: SurfaceDescriptor<'task-detail'> = {
         useSessionStore.getState().refreshBrowserUrl(taskId);
       }),
       browser.onPaneCloseRequest?.((closeProjectId, taskIds) => {
-        if (closeProjectId === projectId && taskIds.includes(taskId)) useSessionStore.getState().setBrowserOpen(taskId, false);
+        if (closeProjectId === projectId && taskIds.includes(taskId)) useSessionStore.getState().setBrowserOpen(taskId, false, { projectId });
       }),
     ];
     for (const unsubscribe of unsubscribers) {
@@ -101,6 +108,9 @@ export const taskDetailSurface: SurfaceDescriptor<'task-detail'> = {
     void useSessionStore.getState().loadBrowserCrashedTasks();
     // A save pushed while an update applied would otherwise stay missing until the next one.
     void useLocalArtifactsStore.getState().loadKnownTasks();
+    // An open workflow pane reads its workflow's state from the list, and the task's steps from its own read.
+    if (Object.keys(useWorkflowStore.getState().watchedDetails).length > 0) void useWorkflowStore.getState().loadAllWorkflows();
+    void useWorkflowStore.getState().loadWatchedDetails();
   },
 
   inAppSurface: 'task-detail-window',

@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { IPC } from '../shared/ipc-channels';
-import type { ArtifactBuildEndedEvent, ArtifactImportProgress, ArtifactPublishEndedEvent, BrowserPaneOpenPurpose, LocalArtifactsChangedEvent, QueueSnapshot, StopScriptFailedEvent } from '../shared/types';
+import type { ArtifactBuildEndedEvent, ArtifactImportProgress, ArtifactPublishEndedEvent, BrowserOffscreenSurface, BrowserPaneOpenPurpose, DesignGuideChangedEvent, LocalArtifactsChangedEvent, ProjectFolderLeft, QueueSnapshot, StopScriptFailedEvent } from '../shared/types';
 import type { ElectronAPI, WorkflowChangedEvent, WorkflowCompletedEvent, WorkflowStalledEvent, WorkflowReopenNoticeEvent, LeftoverProcessReport, LeftoverStopSettled, AutomationInterruptedSummary, AutomationRunFailure, NotificationEventKey, NotificationInput, Project, PtyResizeOrigin, Session, SessionUsage, ActivityState, ActivityReason, AssistantMessageTrailEntry, SessionEvent, UpdateStatus, UsageTimePeriod, UsageStatsScope, UsageDayDrill, UsageCustomWindow, TaskBulkDeleteProgress, ProjectMoveProgress, DictationModelProgress, MobilePairingSasPayload, MobilePairingConfirmedPayload, MobilePairingEndedPayload, MonitorSnapshot, TaskDetailHost, TaskDetailRemoteOwner, AutoCommandResultNotice, ConversationExpiredNotice, BrowserDownloadDone, BrowserViewportOverride, GuestMouseButtonEvent, RendererErrorContext, KnowledgeGraphAnswerStreamPush, KnowledgeGraphBuildProgress, KnowledgeGraphAnswerContext, DevSeedKnowledgeGraphDemoPlan, McpConnectionFailure, SpawnWarningKind, PausedTasksByProject } from '../shared/types';
 import type { AnnouncementsChangedPayload } from '../shared/release/announcements';
 import type { BrowserCrashKind } from '../shared/browser/browser-crash';
@@ -145,6 +145,11 @@ const api: ElectronAPI = {
       const handler = (_event: Electron.IpcRendererEvent, project: Project) => callback(project);
       ipcRenderer.on(IPC.PROJECT_PATH_MISSING, handler);
       return () => ipcRenderer.removeListener(IPC.PROJECT_PATH_MISSING, handler);
+    },
+    onWorktreeFolderLeft: (callback) => {
+      const handler = (_event: Electron.IpcRendererEvent, folderLeft: ProjectFolderLeft) => callback(folderLeft);
+      ipcRenderer.on(IPC.WORKTREE_FOLDER_LEFT, handler);
+      return () => ipcRenderer.removeListener(IPC.WORKTREE_FOLDER_LEFT, handler);
     },
     onListChanged: (callback) => {
       const handler = () => callback();
@@ -342,6 +347,12 @@ const api: ElectronAPI = {
       ipcRenderer.on(IPC.ARTIFACTS_SETTINGS_REQUESTED, handler);
       return () => ipcRenderer.removeListener(IPC.ARTIFACTS_SETTINGS_REQUESTED, handler);
     },
+    saveDesignGuide: (edit) => ipcRenderer.invoke(IPC.ARTIFACTS_SAVE_DESIGN_GUIDE, edit),
+    onDesignGuideChanged: (callback) => {
+      const handler = (_event: Electron.IpcRendererEvent, changed: DesignGuideChangedEvent) => callback(changed);
+      ipcRenderer.on(IPC.ARTIFACTS_DESIGN_GUIDE_CHANGED, handler);
+      return () => ipcRenderer.removeListener(IPC.ARTIFACTS_DESIGN_GUIDE_CHANGED, handler);
+    },
     onLiveLinkEscape: (callback) => {
       const handler = (_event: Electron.IpcRendererEvent, webContentsId: number) => callback(webContentsId);
       ipcRenderer.on(IPC.ARTIFACTS_LIVE_LINK_ESCAPE, handler);
@@ -363,10 +374,10 @@ const api: ElectronAPI = {
 
   swimlanes: {
     list: (projectId) => ipcRenderer.invoke(IPC.SWIMLANE_LIST, projectId ?? null),
-    create: (input) => ipcRenderer.invoke(IPC.SWIMLANE_CREATE, input),
-    update: (input) => ipcRenderer.invoke(IPC.SWIMLANE_UPDATE, input),
-    delete: (id) => ipcRenderer.invoke(IPC.SWIMLANE_DELETE, id),
-    reorder: (ids) => ipcRenderer.invoke(IPC.SWIMLANE_REORDER, ids),
+    create: (input, projectId) => ipcRenderer.invoke(IPC.SWIMLANE_CREATE, input, projectId ?? null),
+    update: (input, projectId) => ipcRenderer.invoke(IPC.SWIMLANE_UPDATE, input, projectId ?? null),
+    delete: (id, projectId) => ipcRenderer.invoke(IPC.SWIMLANE_DELETE, id, projectId ?? null),
+    reorder: (ids, projectId) => ipcRenderer.invoke(IPC.SWIMLANE_REORDER, ids, projectId ?? null),
     onUpdatedByAgent: (callback) => {
       const handler = (_event: Electron.IpcRendererEvent, swimlaneId: string, swimlaneName: string, projectId?: string) =>
         callback(swimlaneId, swimlaneName, projectId);
@@ -1112,7 +1123,7 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener(IPC.BOARD_CONFIG_LOCAL_APPLIED, handler);
     },
     getBoardProfiles: (projectId) => ipcRenderer.invoke(IPC.BOARD_CONFIG_GET_BOARD_PROFILES, projectId ?? null),
-    setBoardProfiles: (profiles) => ipcRenderer.invoke(IPC.BOARD_CONFIG_SET_BOARD_PROFILES, profiles),
+    setBoardProfiles: (profiles, projectId) => ipcRenderer.invoke(IPC.BOARD_CONFIG_SET_BOARD_PROFILES, profiles, projectId ?? null),
     onBoardProfilesChanged: (callback) => {
       const handler = (_event: Electron.IpcRendererEvent, projectId: string) => callback(projectId);
       ipcRenderer.on(IPC.BOARD_CONFIG_BOARD_PROFILES_CHANGED, handler);
@@ -1210,7 +1221,7 @@ const api: ElectronAPI = {
     clearViewportOverride: (webContentsId) =>
       ipcRenderer.invoke(IPC.BROWSER_VIEWPORT_CLEAR, webContentsId),
     onOffscreenSurfaces: (callback) => {
-      const handler = (_event: Electron.IpcRendererEvent, taskIds: string[]) => callback(taskIds);
+      const handler = (_event: Electron.IpcRendererEvent, surfaces: BrowserOffscreenSurface[]) => callback(surfaces);
       ipcRenderer.on(IPC.BROWSER_OFFSCREEN_SURFACES, handler);
       return () => ipcRenderer.removeListener(IPC.BROWSER_OFFSCREEN_SURFACES, handler);
     },

@@ -39,6 +39,8 @@ const mockGetLatestForTask = vi.fn();
 const mockGetHeldPausedTaskIds = vi.fn(() => new Set<string>());
 const mockSwimlaneList = vi.fn();
 const mockReadLocalBranchSha = vi.fn(async (): Promise<string | null> => null);
+// Set by a test to make the repository answer the under-lock re-read with a row that changed meanwhile.
+let getByIdOverride: ((id: string) => unknown) | null = null;
 const mockVisitStartedAt = vi.fn((): string | null => null);
 const mockHasEnterRunSince = vi.fn((): boolean => false);
 
@@ -78,7 +80,7 @@ vi.mock('../../src/main/db/repositories/task-repository', () => ({
       for (const row of rows) this.listed.set(row.id, row);
       return rows;
     };
-    getById = (id: string) => this.listed.get(id);
+    getById = (id: string) => (getByIdOverride ? getByIdOverride(id) : this.listed.get(id));
     update = (...args: unknown[]) => mockTaskUpdate(...args);
     setWorktreeSkipReason = (...args: unknown[]) => mockSetWorktreeSkipReason(...args);
   },
@@ -126,6 +128,7 @@ vi.mock('../../src/main/transition-engine/session-startup/prepare-spawn', () => 
 import { autoSpawnTasks, type FirstAgentStarter } from '../../src/main/transition-engine/session-startup/auto-spawn';
 // The mocked flag, driven per test by the shutdown cases at the end of the file.
 import { isShuttingDown } from '../../src/main/shutdown-state';
+import { setRemoteWorktreeResolver, type RemoteWorktreeBackend } from '../../src/main/git/remote-worktree';
 // The real registry: a move in flight is read off it.
 import { registerMoveController, releaseMoveController } from '../../src/main/ipc/handlers/task-move-controllers';
 
@@ -155,8 +158,7 @@ function makeConfigManager() {
   };
 }
 
-async function runAutoSpawn(startFirstAgent?: FirstAgentStarter) {
-  const sessionManager = makeSessionManager();
+async function runAutoSpawn(startFirstAgent?: FirstAgentStarter, sessionManager = makeSessionManager()) {
   await autoSpawnTasks(
     'proj-123',
     '/mock/project',
@@ -431,6 +433,104 @@ describe('autoSpawnTasks: stale worktree_path fallback', () => {
     expect(mockSetWorktreeSkipReason).not.toHaveBeenCalled();
     const prepareInput = mockPrepareAgentSpawn.mock.calls[0][0] as unknown as { cwd: string };
     expect(prepareInput.cwd).toBe('/mock/project/.kangentic/worktrees/still-here');
+  });
+
+  // Two installations can share a folder on an SSH host and number their tasks alike (#1194). An agent
+  // started in the other task's worktree would work over its files.
+  describe('on an SSH host', () => {
+    const HOST_WORKTREE = '/mock/project/.kangentic/worktrees/7';
+    const worktreeOwnership = vi.fn<RemoteWorktreeBackend['worktreeOwnership']>();
+
+    beforeEach(() => {
+      worktreeOwnership.mockReset();
+      setRemoteWorktreeResolver(() => ({ worktreeOwnership } as unknown as RemoteWorktreeBackend));
+      mockTaskList.mockReturnValue([{ id: TASK_ID, swimlane_id: LANE_ID, worktree_path: HOST_WORKTREE, branch_name: 'mine-7' }]);
+    });
+    afterEach(() => {
+      setRemoteWorktreeResolver(null);
+      getByIdOverride = null;
+    });
+
+    // The host takes a round trip to answer, so the task can change while worktreeOwnership is pending.
+    // A placeholder registered then would stay on a card that has nothing to resume.
+    //
+    // Red-green: drop the re-check under withTaskLock in auto-spawn.ts and each case registers the placeholder.
+    const changesMeanwhile: Array<{
+      name: string;
+      change: (sessionManager: ReturnType<typeof makeSessionManager>, row: Record<string, unknown>) => Record<string, unknown>;
+    }> = [
+      { name: 'the task moved to another column', change: (_manager, row) => ({ ...row, swimlane_id: 'lane-elsewhere' }) },
+      { name: 'its session_id changed', change: (_manager, row) => ({ ...row, session_id: 'session-started-meanwhile' }) },
+      { name: 'its worktree_path changed', change: (_manager, row) => ({ ...row, worktree_path: '/mock/project/.kangentic/worktrees/8' }) },
+      {
+        name: 'a session started meanwhile',
+        change: (manager, row) => {
+          manager.hasSessionForTask.mockReturnValue(true);
+          return row;
+        },
+      },
+    ];
+
+    it.each(changesMeanwhile)('registers no placeholder and starts no agent when $name while the host answers not-ours', async ({ change }) => {
+      const sessionManager = makeSessionManager();
+      worktreeOwnership.mockImplementation(async () => {
+        getByIdOverride = (id) => change(sessionManager, { ...(mockTaskList.mock.results[0].value as Array<{ id: string }>).find((row) => row.id === id) });
+        return 'not-ours';
+      });
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        await runAutoSpawn(undefined, sessionManager);
+
+        expect(worktreeOwnership).toHaveBeenCalledTimes(1);
+        expect(sessionManager.registerSuspendedPlaceholder).not.toHaveBeenCalled();
+        expect(mockPrepareAgentSpawn).not.toHaveBeenCalled();
+        expect(sessionManager.spawn).not.toHaveBeenCalled();
+      } finally {
+        consoleWarn.mockRestore();
+      }
+    });
+
+    it('registers no placeholder when a board move started a spawn for the task meanwhile', async () => {
+      const moveController = new AbortController();
+      worktreeOwnership.mockImplementation(async () => {
+        registerMoveController(TASK_ID, moveController);
+        return 'not-ours';
+      });
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        const sessionManager = await runAutoSpawn();
+
+        expect(sessionManager.registerSuspendedPlaceholder).not.toHaveBeenCalled();
+        expect(mockPrepareAgentSpawn).not.toHaveBeenCalled();
+      } finally {
+        releaseMoveController(TASK_ID, moveController);
+        consoleWarn.mockRestore();
+      }
+    });
+
+    it('starts no agent in a worktree that is another task\'s, and says why on the card', async () => {
+      worktreeOwnership.mockResolvedValue('not-ours');
+
+      const sessionManager = await runAutoSpawn();
+
+      expect(worktreeOwnership).toHaveBeenCalledWith(HOST_WORKTREE, { id: TASK_ID, branch: 'mine-7' });
+      expect(mockPrepareAgentSpawn).not.toHaveBeenCalled();
+      expect(mockTaskUpdate).not.toHaveBeenCalled();
+      expect(sessionManager.registerSuspendedPlaceholder).toHaveBeenCalledWith({
+        taskId: TASK_ID, projectId: 'proj-123', cwd: HOST_WORKTREE, startBlockedReason: 'worktree-taken',
+      });
+    });
+
+    it('starts no agent when the host cannot say whose the worktree is', async () => {
+      worktreeOwnership.mockRejectedValue(new Error('link is down'));
+
+      await runAutoSpawn();
+
+      expect(mockPrepareAgentSpawn).not.toHaveBeenCalled();
+      expect(mockTaskUpdate).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -629,6 +629,7 @@
     autoFocusIdleSession: false,
     stopLeftoverProcesses: true,
     stayAwake: true,
+    closeIdleBrowsers: true,
     autoUpdate: true,
     // Mirrors DEFAULT_CONFIG.windowLightDismiss in src/shared/types.ts. This is an
     // independent literal, so a change there does not turn this red on its own - keep
@@ -1104,9 +1105,35 @@
   // in a plain module-scope array. Declared here (alongside noop) rather than
   // beside the boardConfig object, whose neighbouring `state` bindings belong to
   // IIFEs that have already closed by that point.
-  let mockBoardProfiles = window.__mockBoardProfiles
+  //
+  // One list per project, as each project has its own file. A project
+  // window.__mockBoardProfilesByProject names starts from that list, the first one
+  // opened otherwise starts from window.__mockBoardProfiles, and any other has none.
+  const mockBoardProfileSeed = window.__mockBoardProfiles
     ? JSON.parse(JSON.stringify(window.__mockBoardProfiles))
     : [];
+  const mockBoardProfilesByProjectId = {};
+  let mockBoardProfileSeedOwner = null;
+
+  function mockBoardProfilesFor(projectId) {
+    const targetId = projectId || currentProjectId || '';
+    if (!mockBoardProfileSeedOwner) mockBoardProfileSeedOwner = currentProjectId;
+    if (mockBoardProfilesByProjectId[targetId]) return mockBoardProfilesByProjectId[targetId];
+    const seededByProject = (window.__mockBoardProfilesByProject || {})[targetId];
+    if (seededByProject) return seededByProject;
+    return targetId === (mockBoardProfileSeedOwner || '') ? mockBoardProfileSeed : [];
+  }
+
+  // Main's refuseUnlessOpen: a column write for a board that is no longer the open one.
+  function mockRefuseUnlessOpen(projectId) {
+    if (projectId && projectId !== currentProjectId) {
+      throw new Error('Another project was opened before this column change was saved');
+    }
+  }
+
+  function mockSetBoardProfiles(projectId, profiles) {
+    mockBoardProfilesByProjectId[projectId || currentProjectId || ''] = JSON.parse(JSON.stringify(profiles));
+  }
 
   // Saved prompts live in the two board files, as main keeps them (#1403):
   // { [projectPath]: { team: BoardPromptEntry[], local: BoardPromptEntry[] } }.
@@ -1495,7 +1522,8 @@
   //   - window.__mockLocalArtifacts: local artifacts by task id, served by localArtifacts.list
   //   - window.__mockArtifactViewers: the served viewer page and token per artifact id, which
   //     localArtifacts.urls answers with (the web demo's build writes it)
-  //   - window.__mockBoardProfiles: pre-seeded BoardProfile[] for boardConfig.getBoardProfiles()
+  //   - window.__mockBoardProfiles: pre-seeded BoardProfile[] for the open board
+  //   - window.__mockBoardProfilesByProject: pre-seeded BoardProfile[] by project id
   //   - window.__mockAgentListOverrides: per-agent override of agents.list() entries
   //   - window.__mockAutomations: pre-seeded automation rows, hydrated on first automations.list()
   //   - window.__mockSwimlanePatches: per-column field overrides, applied on first swimlanes.list()
@@ -1674,7 +1702,16 @@
         projectConfigs[project.path] = getLastProjectDefaults(project.path);
         return Object.assign({}, project);
       },
+      // window.__mockProjectDeleteThrow = 'message': the delete fails and the project stays.
+      // window.__mockProjectFolderLeft = { path, reported, blockedPath? }: main could not remove the project's folder.
+      // window.__mockProjectDeleteDeferred = true: the project goes at once and the answer waits for
+      // window.__mockProjectDeleteResolve(), as it does while another program holds the folder.
       delete: async function (id) {
+        if (typeof window !== 'undefined' && window.__mockProjectDeleteThrow) {
+          var deleteError = window.__mockProjectDeleteThrow;
+          window.__mockProjectDeleteThrow = null;
+          throw new Error(deleteError);
+        }
         var deletedProject = projects.find(function (p) { return p.id === id; });
         projects = projects.filter(function (p) {
           return p.id !== id;
@@ -1696,6 +1733,14 @@
           sessions = [];
           attachments = [];
         }
+        if (typeof window === 'undefined') return { folderLeft: null };
+        if (window.__mockProjectDeleteDeferred) {
+          window.__mockProjectDeleteDeferred = false;
+          await new Promise(function (resolve) { window.__mockProjectDeleteResolve = resolve; });
+        }
+        var folderLeft = window.__mockProjectFolderLeft || null;
+        window.__mockProjectFolderLeft = null;
+        return { folderLeft: folderLeft };
       },
       // Call log for test assertions (mirrors clipboard.__writeTextCalls). Reset
       // with window.electronAPI.projects.__openCalls.length = 0.
@@ -1960,6 +2005,18 @@
         return function () {
           var index = pausedTasksListeners.indexOf(callback);
           if (index >= 0) pausedTasksListeners.splice(index, 1);
+        };
+      },
+      onWorktreeFolderLeft: function (callback) {
+        // Tests fire this via window.__mockFireWorktreeFolderLeft(folderLeft).
+        if (!window.__mockWorktreeFolderLeftListeners) window.__mockWorktreeFolderLeftListeners = [];
+        window.__mockWorktreeFolderLeftListeners.push(callback);
+        window.__mockFireWorktreeFolderLeft = function (folderLeft) {
+          window.__mockWorktreeFolderLeftListeners.slice().forEach(function (listener) { listener(folderLeft); });
+        };
+        return function () {
+          var index = window.__mockWorktreeFolderLeftListeners.indexOf(callback);
+          if (index !== -1) window.__mockWorktreeFolderLeftListeners.splice(index, 1);
         };
       },
       onAutoOpened: function (callback) {
@@ -2405,9 +2462,17 @@
         var sorted = visible.slice().sort(function (a, b) {
           return String(b.archived_at || '').localeCompare(String(a.archived_at || ''));
         });
+        // The labels of the Done cards left out of the preview, counted per label.
+        var olderLabelCounts = new Map();
+        sorted.slice(boundedLimit).forEach(function (task) {
+          (task.labels || []).forEach(function (label) {
+            olderLabelCounts.set(label, (olderLabelCounts.get(label) || 0) + 1);
+          });
+        });
         return {
           totalCount: visible.length,
           tasks: withAttachmentCounts(sorted.slice(0, boundedLimit)),
+          olderLabelCounts: Array.from(olderLabelCounts),
         };
       },
       onAutoMoved: function (callback) {
@@ -3341,6 +3406,29 @@
           if (index !== -1) window.__mockArtifactsSettingsListeners.splice(index, 1);
         };
       },
+      // Main merges the edit with a rule an agent added since it was opened. No agent writes here
+      // behind an open dialog, so the edit's own changes are what main would store.
+      saveDesignGuide: async function (edit) {
+        rejectConfigSetIfConfigured();
+        config = deepMerge(config, { artifacts: { designGuideChanges: JSON.parse(JSON.stringify(edit.changes)) } });
+        return configSetResult();
+      },
+      // A test plays an agent's change with __mockDesignGuideChanged(changes, summary).
+      onDesignGuideChanged: function (callback) {
+        if (typeof window === 'undefined') return function () {};
+        if (!window.__mockDesignGuideListeners) {
+          window.__mockDesignGuideListeners = [];
+          window.__mockDesignGuideChanged = function (changes, summary) {
+            config = deepMerge(config, { artifacts: { designGuideChanges: changes } });
+            window.__mockDesignGuideListeners.slice().forEach(function (listener) { listener({ summary: summary }); });
+          };
+        }
+        window.__mockDesignGuideListeners.push(callback);
+        return function () {
+          var index = window.__mockDesignGuideListeners.indexOf(callback);
+          if (index !== -1) window.__mockDesignGuideListeners.splice(index, 1);
+        };
+      },
       onLiveLinkEscape: function (callback) {
         liveLinkEscapeListeners.push(callback);
         return function () {
@@ -3409,7 +3497,8 @@
           return a.position - b.position;
         });
       },
-      create: async function (input) {
+      create: async function (input, projectId) {
+        mockRefuseUnlessOpen(projectId);
         var swimlane = {
           id: uuid(),
           name: input.name,
@@ -3439,10 +3528,13 @@
           position: swimlanes.length,
           created_at: now(),
         };
+        // On a board whose rows carry a projectId, a new column belongs to the open one.
+        if (swimlanes.some(function (s) { return s.projectId; })) swimlane.projectId = currentProjectId;
         swimlanes.push(swimlane);
         return swimlane;
       },
-      update: async function (input) {
+      update: async function (input, projectId) {
+        mockRefuseUnlessOpen(projectId);
         var idx = swimlanes.findIndex(function (s) {
           return s.id === input.id;
         });
@@ -3460,7 +3552,8 @@
         }
         throw new Error('Swimlane not found: ' + input.id);
       },
-      delete: async function (id) {
+      delete: async function (id, projectId) {
+        mockRefuseUnlessOpen(projectId);
         var doomed = swimlanes.find(function (s) {
           return s.id === id;
         });
@@ -3476,7 +3569,7 @@
         // this file is plain JS evaluated in the page, with no bundler.
         if (doomed) {
           var doomedName = String(doomed.name || '').trim().toLowerCase();
-          mockBoardProfiles = mockBoardProfiles.map(function (profile) {
+          mockSetBoardProfiles(null, mockBoardProfilesFor(null).map(function (profile) {
             var nextColumns = {};
             Object.keys(profile.columns || {}).forEach(function (swimlaneId) {
               if (swimlaneId === id) return;
@@ -3492,10 +3585,11 @@
               nextColumns[swimlaneId] = entry;
             });
             return Object.assign({}, profile, { columns: nextColumns });
-          });
+          }));
         }
       },
-      reorder: async function (ids) {
+      reorder: async function (ids, projectId) {
+        mockRefuseUnlessOpen(projectId);
         ids.forEach(function (id, i) {
           var idx = swimlanes.findIndex(function (s) {
             return s.id === id;
@@ -3522,12 +3616,18 @@
     },
 
     automations: {
-      list: async function () {
+      list: async function (projectId) {
         hydrateSeededAutomations();
+        // A row belongs to its column's board. A column with no projectId is
+        // global, as in swimlanes.list, and so are its rows.
+        var boardProjectId = projectId || currentProjectId;
         // A sorted COPY: the store holds what this returns, and handing out the
         // live array would let a renderer mutation reach the mock's state.
         return automations
-          .slice()
+          .filter(function (row) {
+            var column = swimlanes.find(function (s) { return s.id === row.swimlane_id; });
+            return !column || !column.projectId || column.projectId === boardProjectId;
+          })
           .sort(function (left, right) {
             if (left.swimlane_id !== right.swimlane_id) return left.swimlane_id < right.swimlane_id ? -1 : 1;
             // The triggers in the order a task meets them (AUTOMATION_TRIGGERS),
@@ -6867,38 +6967,25 @@
         return item;
       },
       renameLabel: async function (oldName, newName) {
+        // Backlog items, board tasks and Done cards, as main's handler does. A new
+        // array each time: the renderer may hold the old one, which IPC would have copied.
         var count = 0;
-        backlogTasks.forEach(function (item) {
-          var index = item.labels.indexOf(oldName);
-          if (index !== -1) {
-            item.labels[index] = newName;
-            item.labels = item.labels.filter(function (label, labelIndex, array) { return array.indexOf(label) === labelIndex; });
-            count++;
-          }
-        });
-        tasks.forEach(function (task) {
-          var taskLabels = task.labels || [];
-          var index = taskLabels.indexOf(oldName);
-          if (index !== -1) {
-            taskLabels[index] = newName;
-            task.labels = taskLabels.filter(function (label, labelIndex, array) { return array.indexOf(label) === labelIndex; });
-            count++;
-          }
+        backlogTasks.concat(tasks.filter(belongsToCurrentProject), visibleArchivedTasks()).forEach(function (item) {
+          var labels = item.labels || [];
+          if (labels.indexOf(oldName) === -1) return;
+          item.labels = Array.from(new Set(labels.map(function (label) { return label === oldName ? newName : label; })));
+          count++;
         });
         return count;
       },
       deleteLabel: async function (name) {
+        // Backlog items, board tasks and Done cards, as main's handler does.
         var count = 0;
-        backlogTasks.forEach(function (item) {
-          var before = item.labels.length;
-          item.labels = item.labels.filter(function (label) { return label !== name; });
-          if (item.labels.length !== before) count++;
-        });
-        tasks.forEach(function (task) {
-          var taskLabels = task.labels || [];
-          var before = taskLabels.length;
-          task.labels = taskLabels.filter(function (label) { return label !== name; });
-          if (task.labels.length !== before) count++;
+        backlogTasks.concat(tasks.filter(belongsToCurrentProject), visibleArchivedTasks()).forEach(function (item) {
+          var labels = item.labels || [];
+          if (labels.indexOf(name) === -1) return;
+          item.labels = labels.filter(function (label) { return label !== name; });
+          count++;
         });
         return count;
       },
@@ -7714,9 +7801,13 @@
           fire();
         },
         // Clear data: Kangentic's own data for the host's projects is deleted, the host stays.
+        // window.__mockClearHostDataFoldersLeft = [{ path, reported }]: project folders main could not remove, answered once.
         clearHostData: async function (hostId) {
           projects = projects.filter(function (project) { return !(project.remote && project.remote.hostId === hostId); });
           fire();
+          var foldersLeft = (typeof window !== 'undefined' && window.__mockClearHostDataFoldersLeft) || [];
+          if (typeof window !== 'undefined') window.__mockClearHostDataFoldersLeft = null;
+          return { foldersLeft: foldersLeft };
         },
         // window.__mockSshUpdateError: a string that makes updateHost() reject with it (a refused address, a failed sign-in).
         updateHost: async function (hostId, input) {
@@ -8085,22 +8176,38 @@
       // window.__mockBoardProfilesByProject = { [projectId]: BoardProfile[] }.
       // An unseeded other board has none.
       getBoardProfiles: async function (projectId) {
-        if (projectId && projectId !== currentProjectId) {
-          var byProject = window.__mockBoardProfilesByProject || {};
-          return JSON.parse(JSON.stringify(byProject[projectId] || []));
+        // A snapshot AT CALL TIME, as the file main reads is.
+        var payload = JSON.parse(JSON.stringify(mockBoardProfilesFor(projectId)));
+        // Test hook: while window.__mockHoldBoardProfileReads is true, every read
+        // waits for window.__mockReleaseBoardProfileReads(), which also ends the hold.
+        if (window.__mockHoldBoardProfileReads) {
+          return new Promise(function (resolve) {
+            var releaseEarlier = window.__mockReleaseBoardProfileReads;
+            window.__mockReleaseBoardProfileReads = function () {
+              window.__mockHoldBoardProfileReads = false;
+              window.__mockReleaseBoardProfileReads = undefined;
+              if (releaseEarlier) releaseEarlier();
+              resolve(payload);
+            };
+          });
         }
-        return mockBoardProfiles;
+        return payload;
       },
       // window.__mockBoardProfilesSaveError makes the write reject, for a spec
       // covering the failure path. It throws BEFORE assigning, deliberately:
       // board-store's catch reloads via getBoardProfiles() before it toasts, so
       // the last good array has to survive or the spec fails on a second,
       // different error instead of the one under test.
-      setBoardProfiles: async function (profiles) {
+      // `projectId` names the board the profiles belong to, as in main; omitted,
+      // the open one.
+      setBoardProfiles: async function (profiles, projectId) {
         if (window.__mockBoardProfilesSaveError) {
           throw new Error(String(window.__mockBoardProfilesSaveError));
         }
-        mockBoardProfiles = profiles;
+        if (projectId && projectId !== currentProjectId && !projects.some(function (project) { return project.id === projectId; })) {
+          throw new Error('Project ' + projectId + ' is not registered');
+        }
+        mockSetBoardProfiles(projectId, profiles);
       },
       onBoardProfilesChanged: function (/* callback(projectId) */) { return noop; },
       getShortcuts: async function () { return []; },
@@ -10383,8 +10490,8 @@
       },
       // Main -> renderer "these tasks hold their surface offscreen" push, which
       // is what lights the card globe and the Browser pill for a surface no
-      // <webview> backs. Driven via
-      // window.__mockBrowser.emitOffscreenSurfaces([taskId, ...]).
+      // <webview> backs, with whether an agent drives each. Driven via
+      // window.__mockBrowser.emitOffscreenSurfaces([{ taskId, driving }, ...]).
       onOffscreenSurfaces: function (callback) {
         browserOffscreenSubscribers.push(callback);
         return function () {
@@ -10394,7 +10501,7 @@
       },
       // The mount-time read, for a surface that was already offscreen before
       // this renderer existed. Seeded via
-      // window.__mockBrowser.seedOffscreenSurfaces([taskId, ...]).
+      // window.__mockBrowser.seedOffscreenSurfaces([{ taskId, driving }, ...]).
       getOffscreenSurfaces: function () {
         return Promise.resolve(browserOffscreenSeed.slice());
       },
@@ -10412,7 +10519,7 @@
       },
       closeOffscreenSurface: function (taskId, projectId) {
         browserPaneCalls.push({ type: 'offscreen-close', taskId: taskId, projectId: projectId ?? null });
-        const index = browserOffscreenSeed.indexOf(taskId);
+        const index = browserOffscreenSeed.findIndex(function (surface) { return surface.taskId === taskId; });
         if (index < 0) return Promise.resolve(false);
         browserOffscreenSeed.splice(index, 1);
         const next = browserOffscreenSeed.slice();
@@ -10673,17 +10780,17 @@
       browserViewportSeed[webContentsId] = override;
     },
     /** Fire main's "these tasks hold their surface offscreen" push. Pass the
-     *  WHOLE set, as main does: an empty array means none. */
-    emitOffscreenSurfaces: function (taskIds) {
-      browserOffscreenSeed = taskIds.slice();
+     *  WHOLE set of { taskId, driving }, as main does: an empty array means none. */
+    emitOffscreenSurfaces: function (surfaces) {
+      browserOffscreenSeed = surfaces.slice();
       browserOffscreenSubscribers.slice().forEach(function (callback) {
-        callback(taskIds.slice());
+        callback(surfaces.slice());
       });
     },
     /** Seed the set a renderer reads on mount, for a surface that was already
      *  offscreen before this renderer existed (a reload, or an HMR update). */
-    seedOffscreenSurfaces: function (taskIds) {
-      browserOffscreenSeed = taskIds.slice();
+    seedOffscreenSurfaces: function (surfaces) {
+      browserOffscreenSeed = surfaces.slice();
     },
     /** Fire main's "these owners' pages have stopped" push. Pass the WHOLE map,
      *  as main does: an empty object means none. */

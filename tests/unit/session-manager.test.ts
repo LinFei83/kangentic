@@ -539,6 +539,8 @@ describe('Respawn grid', () => {
       projectId?: string;
       transient?: boolean;
       workflowId?: string;
+      designAgentFor?: string;
+      designAgentLastTurnMs?: number;
     } = {},
   ) {
     const mock = createMockPty();
@@ -553,6 +555,16 @@ describe('Respawn grid', () => {
     const options = calls[calls.length - 1][2] as { cols: number; rows: number };
     return [options.cols, options.rows];
   }
+
+  it('keeps the last turn length a resumed Design agent is spawned with', async () => {
+    const { session } = await spawnFor('task-designer', {
+      transient: true,
+      designAgentFor: 'task-1',
+      designAgentLastTurnMs: 48_000,
+    });
+
+    expect(manager.getSession(session.id)?.designAgentLastTurnMs).toBe(48_000);
+  });
 
   /**
    * Spawning at 120x30 made whatever showed the old session reshape the new
@@ -1431,10 +1443,10 @@ describe('Shell arguments', () => {
     expect(call[1]).toEqual(['-NoLogo']);
   });
 
-  it('fish → args=[]', async () => {
+  it('fish → args=["--features=no-query-term"]', async () => {
     const call = await spawnWithShell('fish');
     expect(call[0]).toBe('fish');
-    expect(call[1]).toEqual([]);
+    expect(call[1]).toEqual(['--features=no-query-term']);
   });
 
   it('nushell (nu) → args=[]', async () => {

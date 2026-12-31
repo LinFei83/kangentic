@@ -22,7 +22,8 @@ vi.mock('../../src/main/db/repositories/session-repository', () => ({
 vi.mock('../../src/main/db/repositories/dev-port-repository', () => ({
   devPortRepository: { listAll: () => [], onChange: () => () => undefined },
 }));
-vi.mock('../../src/main/remote/link/host-installer', () => ({
+vi.mock('../../src/main/remote/link/host-installer', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/main/remote/link/host-installer')>()),
   installHost: async () => ({ directory: '/home/dev/.kangentic/host/1.0.0', relayCommand: 'node relay.js', installed: true }),
 }));
 vi.mock('../../src/main/remote/install-identity', () => ({ readInstallId: () => 'install-id-for-tests' }));
@@ -38,7 +39,7 @@ import { RemoteHostService } from '../../src/main/remote/remote-host-service';
 import { setRemoteLaunchResolver } from '../../src/main/remote/remote-launch';
 import { setRemoteGitResolver } from '../../src/main/git/remote-git';
 import type { HelperSessionRecord } from '../../src/main/remote/protocol/messages';
-import type { LiveSpawnRefusalSettler } from '../../src/main/remote/live-spawn-refusal';
+import type { LetGoTerminal, LiveSpawnRefusalSettler } from '../../src/main/remote/live-spawn-refusal';
 
 const INPUT = { hostId: 'host-1', taskId: 'task-1', projectId: 'project-1', sessionId: 'session-new' };
 
@@ -46,14 +47,21 @@ function record(sessionId: string): HelperSessionRecord {
   return { sessionId, taskId: 'task-1', projectId: 'project-1', pid: 4100, alive: true, exitCode: null, wirePtyId: null, inAltScreen: false } as HelperSessionRecord;
 }
 
-function wireSettler(): LiveSpawnRefusalSettler {
+function wireSettler(
+  letGo: () => Map<string, LetGoTerminal> = () => new Map(),
+  managerSpies: Record<string, ReturnType<typeof vi.fn>> = {},
+): LiveSpawnRefusalSettler {
   const emitter = new EventEmitter();
   const setLiveSpawnRefusalSettler = vi.fn();
   const sessionManager = Object.assign(emitter, {
     setRemoteSessionRelay: vi.fn(),
     setLiveSpawnRefusalSettler,
     remoteHostRequest: vi.fn(async (_request: unknown) => undefined),
-    liveRemotePtys: vi.fn(() => []),
+    liveRemotePtys: vi.fn(() => [...letGo().keys()].map((sessionId) => ({ sessionId, ptyId: 7 }))),
+    letGoRemoteTerminals: vi.fn(letGo),
+    killLetGoRemoteTerminal: vi.fn(),
+    settleGoneRemoteTerminal: vi.fn(),
+    ...managerSpies,
   });
   createRemoteHosting({
     sessionManager: sessionManager as never,
@@ -100,5 +108,56 @@ describe('the live spawn refusal settler createRemoteHosting wires', () => {
     expect([...options?.keepSessionIds ?? []]).toEqual(['waiting']);
     expect(options?.timeoutMs).toBeGreaterThan(0);
     expect(options?.timeoutMs).toBeLessThanOrEqual(5_000);
+  });
+
+  // Wired to nothing, a terminal nothing ever killed stays on the host and its task never starts again.
+  it('sends the first kill to a let-go terminal through the session manager', async () => {
+    vi.useFakeTimers();
+    try {
+      database.existing = {};
+      const snapshot = vi.spyOn(RemoteHostService.prototype, 'snapshot').mockResolvedValue({ ownerEpoch: 1, daemonPid: 1, daemonStartedAt: '', sessions: [record('old')] } as never);
+      const kill = vi.fn(() => {
+        snapshot.mockResolvedValue({ ownerEpoch: 1, daemonPid: 1, daemonStartedAt: '', sessions: [] } as never);
+      });
+      const letGo = new Map<string, LetGoTerminal>([['old', { killSentAtMs: null, parked: false }]]);
+
+      const settling = wireSettler(() => letGo, { killLetGoRemoteTerminal: kill }).settle(INPUT);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await settling;
+
+      expect(kill).toHaveBeenCalledWith('host-1', 'old');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Wired to nothing, the handle of a terminal that is gone counts as live for the rest of the run.
+  it('tells the session manager of a let-go terminal the host says is gone, with its exit code', async () => {
+    const settleGone = vi.fn();
+    vi.spyOn(RemoteHostService.prototype, 'snapshot').mockResolvedValue({ ownerEpoch: 1, daemonPid: 1, daemonStartedAt: '', sessions: [{ ...record('old'), alive: false, exitCode: 129 }] } as never);
+    const letGo = new Map<string, LetGoTerminal>([['old', { killSentAtMs: Date.now() - 60_000, parked: false }]]);
+
+    await wireSettler(() => letGo, { settleGoneRemoteTerminal: settleGone }).settle(INPUT);
+
+    expect(settleGone).toHaveBeenCalledWith('host-1', 'old', 129);
+  });
+
+  it('hangs up a terminal the app has let go of, and asks the session manager again before it does', async () => {
+    database.existing = {};
+    const letGo = new Map<string, LetGoTerminal>([['old', { killSentAtMs: Date.now() - 60 * 60_000, parked: false }]]);
+    const snapshot = vi.spyOn(RemoteHostService.prototype, 'snapshot').mockResolvedValue({ ownerEpoch: 1, daemonPid: 1, daemonStartedAt: '', sessions: [record('old')] } as never);
+    const hangUp = vi.spyOn(RemoteHostService.prototype, 'endSessionsLeftRunning').mockImplementation(async () => {
+      snapshot.mockResolvedValue({ ownerEpoch: 1, daemonPid: 1, daemonStartedAt: '', sessions: [] } as never);
+      return 1;
+    });
+
+    const settlement = await wireSettler(() => letGo).settle(INPUT);
+
+    expect(settlement).toMatchObject({ outcome: 'ended_let_go', oldKill: 'over_10m' });
+    const options = hangUp.mock.calls[0][2];
+    expect([...options?.onlySessionIds ?? []]).toEqual(['old']);
+    expect(options?.isLetGo?.('old')).toBe(true);
+    letGo.clear();
+    expect(options?.isLetGo?.('old')).toBe(false);
   });
 });

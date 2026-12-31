@@ -157,8 +157,9 @@ msgid "Choose agent"
 msgstr "选择智能体"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgid "Click and type in this board"
-msgstr ""
+msgstr "在此画板中点击并输入"
 
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
@@ -282,10 +283,20 @@ msgstr "删除 v{version}？"
 msgid "Delete v{versionNumber}"
 msgstr "删除 v{versionNumber}"
 
+#: src/renderer/components/artifacts/design-guide-toast.ts
+#, fuzzy
+msgid "Design guide updated"
+msgstr "设计指南已更新"
+
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
 #, fuzzy
 msgid "Designer"
 msgstr "设计师"
+
+#: src/renderer/components/artifacts/view/ArtifactNotesPanel.tsx
+#, fuzzy
+msgid "Designer is working. Send a message"
+msgstr "设计师正在工作。发送消息"
 
 #: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
 #, fuzzy
@@ -318,6 +329,11 @@ msgstr "编辑"
 msgid "Edit artifacts"
 msgstr "编辑产物"
 
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgctxt "button that zooms to one board"
+msgid "Fit"
+msgstr ""
+
 #: src/renderer/components/artifacts/view/ZoomControl.tsx
 msgid "Fit view"
 msgstr "适应视图"
@@ -335,11 +351,6 @@ msgstr "知道了"
 #: src/renderer/components/artifacts/view/ArtifactsView.tsx
 msgid "Held for the next agent"
 msgstr "留给下一个智能体"
-
-#: src/renderer/components/artifacts/view/ArtifactToolbar.tsx
-#, fuzzy
-msgid "Hotkey"
-msgstr "快捷键"
 
 #: src/renderer/components/artifacts/view/AgentBackButton.tsx
 #: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
@@ -377,17 +388,25 @@ msgstr "它会填满任务窗口，让你的产物占据整个屏幕。"
 msgid "Its task was deleted."
 msgstr "其任务已删除。"
 
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "Last turn"
+msgstr "上一轮次"
+
 #: src/renderer/components/artifacts/view/LinkOpeningView.tsx
 #, fuzzy
 msgid "Leave the live page"
 msgstr "离开实时页面"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Leave this board"
+msgstr ""
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
 msgid "Link to bring in"
 msgstr "要导入的链接"
 
-#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #: src/renderer/components/artifacts/view/LiveLinkPage.tsx
 #, fuzzy
 msgid "Live"
@@ -445,9 +464,10 @@ msgid "Notes"
 msgstr "备注"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision not yet settled"
 msgid "Open"
-msgstr ""
+msgstr "待定"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -598,9 +618,10 @@ msgid "Resize the agent drawer"
 msgstr "调整智能体抽屉大小"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+#, fuzzy
 msgctxt "design decision settled"
 msgid "Resolved"
-msgstr ""
+msgstr "已决定"
 
 #: src/renderer/components/artifacts/publish-toasts.ts
 msgid "Retry"
@@ -638,8 +659,9 @@ msgid "Sending"
 msgstr "正在发送"
 
 #: src/renderer/components/artifacts/view/ArtifactTimeline.tsx
+#, fuzzy
 msgid "Sent by the task's agent"
-msgstr ""
+msgstr "由任务的智能体发送"
 
 #: src/renderer/components/artifacts/view/ArtifactsOverview.tsx
 #, fuzzy
@@ -690,11 +712,6 @@ msgstr "这不是链接。请粘贴以 http 或 https 开头的地址。"
 msgid "The agent's bar slides it up."
 msgstr "点击智能体栏即可向上滑出。"
 
-#: src/renderer/components/artifacts/view/ArtifactsView.tsx
-#, fuzzy
-msgid "The agent's turn ended without saving a version."
-msgstr "智能体的轮次已结束，但未保存版本。"
-
 #: src/renderer/components/artifacts/view/ArtifactsIntroCard.tsx
 #, fuzzy
 msgid "The Artifacts view"
@@ -739,6 +756,11 @@ msgstr "此画布的 canvas.json 无法被视图读取。"
 #, fuzzy
 msgid "This task's next agent gets your message first."
 msgstr "此任务的下一个智能体会首先收到你的消息。"
+
+#: src/renderer/components/artifacts/view/ArtifactAgentDrawer.tsx
+#, fuzzy
+msgid "This turn"
+msgstr "本轮次"
 
 #: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
 #, fuzzy
@@ -811,3 +833,7 @@ msgstr "图像会留在消息框中，直到有智能体运行。"
 #, fuzzy
 msgid "Zoom and pan"
 msgstr "缩放和平移"
+
+#: src/renderer/components/artifacts/view/ArtifactViewerFrame.tsx
+msgid "Zoom to this board"
+msgstr ""

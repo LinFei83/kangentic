@@ -1,17 +1,19 @@
 import type { BrowserWindow } from 'electron';
 import { IPC } from '../../shared/ipc-channels';
 import type { Task, WorkflowChangedEvent } from '../../shared/types';
-import { sendToRenderer } from '../ipc/send-to-renderer';
+import { broadcast } from '../pop-out/window-broadcast';
 import { workflowEngineReporter } from './workflow-report';
 
 /**
- * Tell an open Workflows view that a workflow changed, whoever changed it: the
- * view itself, an agent over MCP, or the engine moving a task on.
+ * Tell every window that shows a workflow that it changed, whoever changed it:
+ * a person in one of them, an agent over MCP, or the engine moving a task on. The main
+ * window always hears it, and so does each pop-out whose kind declares the
+ * channel (a detached Workflows page, Agent Monitor or task).
  *
  * Coalesced per workflow: a burst (a Start that creates nine tasks, a move that
- * commits and then settles) is one push after `COALESCE_MS`, and the view
- * reloads that one workflow. The view never refetches on board churn (activity,
- * PR refresh), so this push is the whole contract.
+ * commits and then settles) is one push after `COALESCE_MS`, and each window
+ * reloads what it shows. None refetches on board churn (activity, PR refresh),
+ * so this push is the whole contract.
  *
  * A module of its own holding only the window, set when the engine registers,
  * like `workflow-wake.ts`, so a handler that moves or deletes a task does not
@@ -65,7 +67,7 @@ function flush(): void {
   const events = [...pending.values()];
   pending.clear();
   for (const listener of [...mainListeners]) {
-    // A listener is a bystander: its failure must not stop the view's push.
+    // A listener is a bystander: its failure must not stop the windows' push.
     try {
       listener();
     } catch (error) {
@@ -76,5 +78,5 @@ function flush(): void {
     }
   }
   if (!window) return;
-  for (const event of events) sendToRenderer(window, IPC.WORKFLOW_CHANGED, event);
+  for (const event of events) broadcast(window, IPC.WORKFLOW_CHANGED, event);
 }

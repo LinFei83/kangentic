@@ -655,6 +655,11 @@ msgstr "Agent"
 msgid "Agent default"
 msgstr "Domyślny agenta"
 
+#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
+#, fuzzy
+msgid "Agent is driving"
+msgstr "Agent przejął sterowanie"
+
 #: src/renderer/components/dialogs/AdvancedOverridesSection.tsx
 #, fuzzy
 msgid "Agent Override"
@@ -1416,6 +1421,11 @@ msgstr "Nie udało się włączyć drzewa roboczego"
 #, fuzzy
 msgid "Couldn't fetch {baseBranch}"
 msgstr "Nie udało się pobrać {baseBranch}"
+
+#: src/renderer/components/dialogs/task-detail/useTaskActions.ts
+#, fuzzy
+msgid "Couldn't move task"
+msgstr "Nie udało się przenieść zadania"
 
 #: src/renderer/components/dialogs/attachment-utils.ts
 #, fuzzy
@@ -2207,11 +2217,6 @@ msgstr "Notatnik Jupyter"
 #, fuzzy
 msgid "Keep editing"
 msgstr "Kontynuuj edycję"
-
-#: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
-#, fuzzy
-msgid "Kept alive until you close it"
-msgstr "Pozostaje aktywna do momentu zamknięcia"
 
 #: src/renderer/components/dialogs/task-detail/completed/SummaryTab.tsx
 #, fuzzy
@@ -3016,6 +3021,10 @@ msgstr "Priorytet"
 #, fuzzy
 msgid "Profile"
 msgstr "Profil"
+
+#: src/renderer/components/dialogs/board-manager/ProfileBar.tsx
+msgid "Profiles haven't loaded yet"
+msgstr ""
 
 #: src/renderer/components/dialogs/WorktreePlacementControl.tsx
 #, fuzzy
@@ -4104,6 +4113,16 @@ msgstr "Do zrobienia"
 #, fuzzy
 msgid "Toggle artifacts"
 msgstr "Przełącz widoczność artefaktów"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer waiting"
+msgstr "Przełącz widoczność artefaktów, projektant czeka"
+
+#: src/renderer/components/dialogs/task-detail/ArtifactsHeaderButton.tsx
+#, fuzzy
+msgid "Toggle artifacts, Designer working"
+msgstr "Przełącz widoczność artefaktów, projektant pracuje"
 
 #: src/renderer/components/dialogs/task-detail/TaskDetailHeader.tsx
 #, fuzzy

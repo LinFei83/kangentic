@@ -3,14 +3,16 @@
  * drawn once per save in a page nobody sees and kept in memory. Nothing is
  * written to disk, so a remote project's pictures need nothing on its host.
  */
-import type { NativeImage, WebContents } from 'electron';
+import { nativeImage, type NativeImage, type WebContents } from 'electron';
 import { withArtifactStillPage } from '../../browser/browser-lane-manager';
 import { VIEWER_SHOW_FAILURES } from '../../../shared/artifacts/artifact-viewer-protocol';
 import { latestVersion, shownPdf, versionRevision } from '../../../shared/artifacts/local-artifacts';
+import { RefusalError } from '../../../shared/error-reporting/refusal';
 import type { LocalArtifact } from '../../../shared/types';
 import { END_ENTRANCES_SCRIPT, HOLD_LOOPS_SCRIPT, frameAt, within } from './board-frames';
 import { PAGE_HEIGHT, PAGE_WIDTH, cropOnPage, pictureSize, type PictureCrop, type StillPurpose } from './picture-size';
 import { reportPictureNotDrawn, type PictureFailureReason, type PictureFor, type PictureOutcome } from './artifact-picture-report';
+import { MotionStepMiss, clickScript, stripBitmap, wheelScript, type FrameBitmap, type MotionStep } from './motion-steps';
 
 /** How long the page may take to lay out again at its board's height. */
 const RESIZE_TIMEOUT_MS = 1_000;
@@ -107,13 +109,16 @@ async function boardFrame(guest: WebContents): Promise<Electron.WebFrameMain | u
   return frameAt(guest, source);
 }
 
-/** Wait until the board is drawn, or as long as one may take. Nothing it does can fail a picture. */
-async function boardDrawn(guest: WebContents): Promise<void> {
+/**
+ * Wait until the board is drawn, or as long as one may take. Nothing it does can fail a picture.
+ * A motion check (`playing`) keeps its loops running: the loop is what it came to see.
+ */
+async function boardDrawn(guest: WebContents, playing = false): Promise<void> {
   const frame = await within(BOARD_DRAWN_MAX_MS, () => boardFrame(guest)) as Electron.WebFrameMain | undefined | null;
   if (frame) await within(VIDEOS_LOADED_MAX_MS, () => frame.executeJavaScript(VIDEOS_LOADED_SCRIPT));
   if (frame) await within(BOARD_DRAWN_MAX_MS, () => frame.executeJavaScript(END_ENTRANCES_SCRIPT));
   // A loop is pictured at its start, so the same board draws the same picture each time.
-  if (frame) await within(BOARD_DRAWN_MAX_MS, () => frame.executeJavaScript(HOLD_LOOPS_SCRIPT));
+  if (frame && !playing) await within(BOARD_DRAWN_MAX_MS, () => frame.executeJavaScript(HOLD_LOOPS_SCRIPT));
   const longest = new Promise<void>((resolve) => setTimeout(resolve, BOARD_DRAWN_MAX_MS));
   const drawn = frame ? within(BOARD_DRAWN_MAX_MS, () => frame.executeJavaScript(BOARD_DRAWN_SCRIPT)) : Promise.resolve(null);
   await Promise.race([longest, drawn.then((answer) => (answer === true ? undefined : longest))]);
@@ -186,6 +191,16 @@ async function selectorBox(guest: WebContents, selector: string): Promise<Pictur
 export interface DrawnPicture {
   image: NativeImage;
   failedFrames: string[];
+  /** A motion check's pictures, in the order its steps took them. `image` is the first. */
+  frames?: LabeledFrame[];
+}
+
+/** One picture a motion check took, by the label its step gave it. */
+export interface LabeledFrame {
+  label: string;
+  image: NativeImage;
+  /** How long after its step the picture was taken, when Chromium failed the first tries at it. */
+  lateMs?: number;
 }
 
 /** A failed frame as the agent knows it: a file of its own by its path, anything else by its address. */
@@ -199,11 +214,41 @@ function frameName(url: string): string {
   }
 }
 
-/** The page was drawn and Chromium still handed back no picture, twice. Asking again is the fix. */
+/** Why Chromium gave no picture, as a fixed word. Its own text is never sent. */
+export type PictureCaptureFailureReason =
+  | 'unknown'
+  | 'not_implemented'
+  | 'frame_gone'
+  | 'timeout'
+  | 'embedding_token_changed'
+  | 'viz_sent_empty_bitmap'
+  | 'unknown_viz_error'
+  | 'surface_not_available'
+  | 'other';
+
+/**
+ * Every message `capturePage` rejects with, word for word (Electron 45.8.2,
+ * `electron_api_web_contents.cc`). A message it does not list, a reworded one included, is `other`.
+ */
+const CAPTURE_FAILURE_REASONS: ReadonlyMap<string, PictureCaptureFailureReason> = new Map([
+  ['Unknown', 'unknown'],
+  ['Not implemented', 'not_implemented'],
+  ['Frame Gone', 'frame_gone'],
+  ['Timeout', 'timeout'],
+  ['EmbeddingTokenChanged', 'embedding_token_changed'],
+  ['VizSentEmptyBitmap', 'viz_sent_empty_bitmap'],
+  ['UnknownVizError', 'unknown_viz_error'],
+  ['Current display surface not available for capture', 'surface_not_available'],
+]);
+
+/** The page was drawn and Chromium still handed back no picture on any try. Asking again is the fix. */
 export class PictureCaptureFailed extends Error {
+  readonly reason: PictureCaptureFailureReason;
+
   constructor(cause: unknown) {
     super('The picture could not be drawn.', { cause });
     this.name = 'PictureCaptureFailed';
+    this.reason = (cause instanceof Error ? CAPTURE_FAILURE_REASONS.get(cause.message) : undefined) ?? 'other';
   }
 }
 
@@ -211,8 +256,9 @@ export class PictureCaptureFailed extends Error {
 let lastCapture: Promise<void> = Promise.resolve();
 
 /**
- * How long the next capture waits on one that has not ended. Past the bounded steps (a 20 s load,
- * the ready wait, the resize), so only a `capturePage` that never answers reaches it.
+ * How long the next capture waits on one that has not ended, counted from when that one started.
+ * Past the bounded steps (a 20 s load, the ready wait, the resize, a motion check's waits and the
+ * retries), so only a `capturePage` that never answers reaches it.
  */
 export const CAPTURE_QUEUE_RELEASE_MS = 60_000;
 
@@ -222,11 +268,14 @@ export const CAPTURE_QUEUE_RELEASE_MS = 60_000;
  * ends holds the queue only until the release, so it cannot stop every later picture.
  */
 export function inCaptureOrder<T>(work: () => Promise<T>): Promise<T> {
-  const running = lastCapture.then(work);
   let release: ReturnType<typeof setTimeout> | undefined;
-  const released = new Promise<void>((resolve) => {
-    release = setTimeout(resolve, CAPTURE_QUEUE_RELEASE_MS);
+  let letNextStart: () => void = () => {};
+  const released = new Promise<void>((resolve) => { letNextStart = resolve; });
+  const running = lastCapture.then(() => {
+    // Counted from here, not from the ask: a long line would otherwise run out of time while it waited, and draw all at once.
+    release = setTimeout(letNextStart, CAPTURE_QUEUE_RELEASE_MS);
     release.unref?.();
+    return work();
   });
   // report-ok: the same rejection goes to the capture's own caller; the next capture only waits for it to end
   const ended = running.then(() => undefined, () => undefined).finally(() => clearTimeout(release));
@@ -234,17 +283,35 @@ export function inCaptureOrder<T>(work: () => Promise<T>): Promise<T> {
   return running;
 }
 
-/** The page's picture, asked for a second time when the first ask throws. */
-async function capturedPage(guest: WebContents, rect: PictureCrop | undefined): Promise<NativeImage> {
-  const take = (): Promise<NativeImage> => (rect ? guest.capturePage(rect) : guest.capturePage());
-  try {
-    return await take();
-  } catch {
-    // report-ok: asked once more below, and that failure is thrown to the caller, which reports it
+/** The wait before each further try at a capture Chromium failed. */
+export const CAPTURE_RETRY_WAITS_MS: readonly number[] = [100, 200, 400, 800];
+
+/** After the first retry, no further try starts past this long after the first ask. The next picture waits behind this one. */
+export const CAPTURE_RETRY_BOUND_MS = 2_000;
+
+/**
+ * The page's picture, asked for again while Chromium fails it. Two asks with nothing between them
+ * both landed in one short compositor stall (Sentry DESKTOP-8E), so each try waits longer.
+ *
+ * The first retry always happens, however slowly the first ask failed. The bound stops the tries
+ * after it and never cuts one off. A slow capture may still answer, and the queue release handles
+ * one that never does (`CAPTURE_QUEUE_RELEASE_MS`).
+ *
+ * `lateMs` is how long after the first ask the answered one was made, 0 when the first answered.
+ */
+async function capturedPage(guest: WebContents, rect: PictureCrop | undefined): Promise<{ image: NativeImage; lateMs: number }> {
+  const startedAt = Date.now();
+  for (let tries = 0; ; tries += 1) {
+    const lateMs = tries === 0 ? 0 : Date.now() - startedAt;
     try {
-      return await take();
+      return { image: await (rect ? guest.capturePage(rect) : guest.capturePage()), lateMs };
     } catch (error) {
-      throw new PictureCaptureFailed(error);
+      // Only Kangentic closing its windows destroys this page, so there is nothing to ask again or report.
+      if (guest.isDestroyed()) throw new RefusalError('Kangentic is closing its windows. Try again.');
+      const wait = CAPTURE_RETRY_WAITS_MS[tries];
+      const pastBound = tries > 0 && Date.now() - startedAt + wait > CAPTURE_RETRY_BOUND_MS;
+      if (wait === undefined || pastBound) throw new PictureCaptureFailed(error);
+      await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
 }
@@ -262,15 +329,109 @@ function isPictureFailureReason(value: unknown): value is PictureFailureReason {
   return PICTURE_FAILURE_REASONS.has(value);
 }
 
-async function capture(url: string, pictureFor: PictureFor, target?: PictureTarget): Promise<DrawnPicture | null> {
-  const captured = await inCaptureOrder(() => captureNow(url, pictureFor === 'agent' ? 'copy' : pictureFor, target));
+async function capture(url: string, pictureFor: PictureFor, target?: PictureTarget, steps?: readonly MotionStep[]): Promise<DrawnPicture | null> {
+  const captured = await inCaptureOrder(() => captureNow(url, pictureFor === 'agent' ? 'copy' : pictureFor, target, steps));
   if (!('notDrawn' in captured)) return captured;
   // A selection off the board has nothing to draw. `not_found` is a version deleted under the capture, or a board it does not have.
   if (captured.notDrawn !== 'off_board' && captured.reason !== 'not_found') reportPictureNotDrawn(pictureFor, captured.notDrawn, captured.reason);
   return null;
 }
 
-async function captureNow(url: string, purpose: StillPurpose, target?: PictureTarget): Promise<DrawnPicture | NotDrawn> {
+/** The still page's own size in CSS pixels. Nothing a step does resizes it. */
+async function pageSizeOf(guest: WebContents): Promise<{ width: number; height: number }> {
+  const pageSize: unknown = await guest.executeJavaScript('[window.innerWidth, window.innerHeight]');
+  const [width, height] = Array.isArray(pageSize) ? pageSize.map(Number) : [0, 0];
+  return { width, height };
+}
+
+/**
+ * The page box a picture is cut to, undefined for the whole page, or null when the cut is off the
+ * board. `pageSize` is read when not passed.
+ */
+async function pictureRect(guest: WebContents, target: PictureTarget | undefined, pageSize?: { width: number; height: number }): Promise<PictureCrop | undefined | null> {
+  if (!target) return undefined;
+  const crop = 'selector' in target ? await selectorBox(guest, target.selector) : target;
+  return cropOnPage(crop, pageSize ?? await pageSizeOf(guest));
+}
+
+/** The most a picture step waits for the page to draw a frame after the step before it. */
+const FRAME_SETTLE_MAX_MS = 100;
+const FRAME_SETTLED_SCRIPT = `new Promise((drawn) => { setTimeout(() => drawn(true), ${FRAME_SETTLE_MAX_MS}); requestAnimationFrame(() => requestAnimationFrame(() => drawn(true))); })`;
+
+/**
+ * Run a motion check's steps on the drawn board, in order, and picture it at each `picture` step
+ * (#1508). Input goes to the board's own frame as a script's events, and a wait is real time at
+ * the page's frame rate (`motion-steps.ts` says why). A selector is found again for every picture,
+ * since a step may have moved what it names, and one that finds nothing names its step.
+ */
+async function runSteps(guest: WebContents, steps: readonly MotionStep[], target: PictureTarget | undefined): Promise<LabeledFrame[] | NotDrawn> {
+  const frames: LabeledFrame[] = [];
+  const pageSize = target ? await pageSizeOf(guest) : undefined;
+  for (const [index, step] of steps.entries()) {
+    if ('wait' in step) {
+      await new Promise((resolve) => setTimeout(resolve, step.wait));
+      continue;
+    }
+    if ('picture' in step) {
+      // One frame drawn after the last step, so what it changed is on the page.
+      await guest.executeJavaScript(FRAME_SETTLED_SCRIPT);
+      let rect: PictureCrop | undefined | null;
+      try {
+        rect = await pictureRect(guest, target, pageSize);
+      } catch (error) {
+        if (error instanceof PictureSelectorMiss) throw new MotionStepMiss(index, error.reason);
+        throw error;
+      }
+      if (rect === null) return { notDrawn: 'off_board' };
+      const { image, lateMs } = await capturedPage(guest, rect);
+      if (image.isEmpty()) return { notDrawn: 'empty' };
+      frames.push({ label: step.picture, image, ...(lateMs > 0 ? { lateMs } : {}) });
+      continue;
+    }
+    const frame = await boardFrame(guest);
+    if (!frame) throw new MotionStepMiss(index, 'left_board');
+    const answer: unknown = await frame.executeJavaScript('click' in step ? clickScript(step.click) : wheelScript(step.wheel));
+    if (answer === 'invalid' || answer === 'missing') throw new MotionStepMiss(index, answer);
+  }
+  return frames;
+}
+
+/** The longest side a motion strip is built at, the side the answer shows (`shown-picture.ts`). */
+const MOTION_STRIP_SIDE = 2000;
+
+/** A frame as raw pixels at the size it was drawn, or null when its pixels do not match its size. */
+function frameBitmap(image: NativeImage): FrameBitmap | null {
+  const { width, height } = image.getSize();
+  const bitmap = image.toBitmap();
+  return bitmap.length === width * height * 4 ? { width, height, bitmap } : null;
+}
+
+/**
+ * Every frame of a motion check side by side, the one picture its answer shows (#1508). Each frame
+ * is scaled down first so the strip's long side fits what an answer shows, so six frames are joined
+ * small and never as one wide image in memory. Null when a frame's pixels cannot be read.
+ */
+export function motionStrip(frames: readonly LabeledFrame[]): NativeImage | null {
+  if (frames.length === 0) return null;
+  const sizes = frames.map((frame) => frame.image.getSize());
+  const widest = Math.max(...sizes.map((size) => size.width));
+  const tallest = Math.max(...sizes.map((size) => size.height));
+  // The long side is the frames' widths side by side, or the tallest frame: a tall board's one
+  // frame is fit by its height.
+  const scale = Math.min(1, MOTION_STRIP_SIDE / Math.max(widest * frames.length, tallest));
+  const bitmaps: FrameBitmap[] = [];
+  for (const frame of frames) {
+    const size = frame.image.getSize();
+    const sized = scale < 1 ? frame.image.resize({ width: Math.max(1, Math.round(size.width * scale)), quality: 'good' }) : frame.image;
+    const bitmap = frameBitmap(sized);
+    if (!bitmap) return null;
+    bitmaps.push(bitmap);
+  }
+  const strip = stripBitmap(bitmaps);
+  return nativeImage.createFromBitmap(strip.bitmap, { width: strip.width, height: strip.height });
+}
+
+async function captureNow(url: string, purpose: StillPurpose, target?: PictureTarget, steps?: readonly MotionStep[]): Promise<DrawnPicture | NotDrawn> {
   return withArtifactStillPage({ url, width: PAGE_WIDTH, height: PAGE_HEIGHT }, async (guest, resize, failedFrames): Promise<DrawnPicture | NotDrawn> => {
     const deadline = Date.now() + READY_TIMEOUT_MS;
     for (;;) {
@@ -283,17 +444,16 @@ async function captureNow(url: string, purpose: StillPurpose, target?: PictureTa
       if (Date.now() > deadline) return { notDrawn: 'timed_out' };
       await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
     }
-    await boardDrawn(guest);
+    await boardDrawn(guest, steps !== undefined);
     await showWholeBoard(guest, resize, purpose);
-    let rect: PictureCrop | undefined;
-    if (target) {
-      const crop = 'selector' in target ? await selectorBox(guest, target.selector) : target;
-      const pageSize: unknown = await guest.executeJavaScript('[window.innerWidth, window.innerHeight]');
-      const [pageWidth, pageHeight] = Array.isArray(pageSize) ? pageSize.map(Number) : [0, 0];
-      rect = cropOnPage(crop, { width: pageWidth, height: pageHeight }) ?? undefined;
-      if (!rect) return { notDrawn: 'off_board' };
+    if (steps) {
+      const frames = await runSteps(guest, steps, target);
+      if (!Array.isArray(frames)) return frames;
+      return { image: frames[0].image, frames, failedFrames: failedFrames().map(frameName) };
     }
-    const image = await capturedPage(guest, rect);
+    const rect = await pictureRect(guest, target);
+    if (rect === null) return { notDrawn: 'off_board' };
+    const { image } = await capturedPage(guest, rect);
     return image.isEmpty() ? { notDrawn: 'empty' } : { image, failedFrames: failedFrames().map(frameName) };
   });
 }
@@ -323,11 +483,12 @@ export async function artifactPicture(
   board: number,
   pictureFor: Extract<PictureFor, 'copy' | 'agent'>,
   target?: PictureTarget,
+  steps?: readonly MotionStep[],
 ): Promise<DrawnPicture | null> {
   const drawn = drawnVersion(artifact, version);
   if (!drawn) return null;
   const urlFor = await viewerUrl();
-  return capture(urlFor({ ...drawn.query, still: '1', b: String(board) }), pictureFor, target);
+  return capture(urlFor({ ...drawn.query, still: '1', b: String(board) }), pictureFor, target, steps);
 }
 
 /** The version a draft's files are asked for under. No version holds them, so the number names nothing. */
@@ -342,8 +503,9 @@ export async function draftPicture(
   urlFor: (query: Record<string, string>) => string,
   board: number,
   target?: PictureTarget,
+  steps?: readonly MotionStep[],
 ): Promise<DrawnPicture | null> {
-  return capture(urlFor({ v: String(DRAFT_PICTURE_VERSION), still: '1', b: String(board) }), 'agent', target);
+  return capture(urlFor({ v: String(DRAFT_PICTURE_VERSION), still: '1', b: String(board) }), 'agent', target, steps);
 }
 
 /**

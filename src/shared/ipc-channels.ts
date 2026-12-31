@@ -19,6 +19,9 @@ export const IPC = {
   PROJECT_RELOCATE: 'project:relocate',
   PROJECT_MOVE_PROGRESS: 'project:moveProgress',
   PROJECT_PATH_MISSING: 'project:pathMissing',
+  // A Done task's worktree folder stays on disk because access to something in
+  // it is refused (`ProjectFolderLeft`). Main window only, once per folder a run.
+  WORKTREE_FOLDER_LEFT: 'worktree:folderLeft',
   PROJECT_LIST_CHANGED: 'project:listChanged',
   /** Every project's paused cards, for the project sidebar's paused count. */
   PROJECT_PAUSED_TASKS: 'project:pausedTasks',
@@ -95,6 +98,9 @@ export const IPC = {
   // A popped-out view's Choose agent: Settings > Artifacts, in the main window.
   ARTIFACTS_OPEN_SETTINGS: 'artifacts:openSettings',
   ARTIFACTS_SETTINGS_REQUESTED: 'artifacts:settingsRequested',
+  // The design guide (#1510): the owner's save, and the push when an agent changed a rule.
+  ARTIFACTS_SAVE_DESIGN_GUIDE: 'artifacts:saveDesignGuide',
+  ARTIFACTS_DESIGN_GUIDE_CHANGED: 'artifacts:designGuideChanged',
   TASK_MOVED_BY_MOBILE: 'task:movedByMobile',
   // A move Kangentic made on its own: a Move to column automation at a turn
   // end, or a workflow starting or advancing a task. Quiet: the board reloads,
@@ -606,7 +612,7 @@ export const IPC = {
   WORKFLOW_AGENT_RESUME: 'workflow:agentResume',
   WORKFLOW_AGENT_PAUSE: 'workflow:agentPause',
   // A workflow or its tasks changed (any source: the view, an agent, the
-  // engine), so an open Workflows view reloads it (`WorkflowChangedEvent`).
+  // engine), so every window that shows it reloads it (`WorkflowChangedEvent`).
   WORKFLOW_CHANGED: 'workflow:changed',
 
   // Clipboard (and the pasted-image temp directory it shares with the drop path)
@@ -702,8 +708,10 @@ export const IPC = {
   // nothing.
   BROWSER_VIEWPORT_GET: 'browser:viewportGet',
   // Main -> renderer: which tasks currently hold their one browser surface in
-  // its OFFSCREEN form. The whole set on every change, not a delta, because a
-  // renderer that missed one push would otherwise stay wrong forever.
+  // its OFFSCREEN form, and whether an agent is driving each. The whole set on
+  // every change, not a delta, because a renderer that missed one push would
+  // otherwise stay wrong forever. A drive's two edges are changes too: the pane
+  // that reports a drive for a visible page does not exist for this one.
   //
   // This is what makes an offscreen surface visible at all. The card globe and
   // the task-detail Browser pill both read `browserGuestTasks`, which is

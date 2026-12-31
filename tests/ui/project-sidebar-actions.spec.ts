@@ -109,6 +109,148 @@ test.describe('Project Sidebar Actions', () => {
     await expect(page.locator('.truncate.font-medium:text("TestProject")').first()).toBeVisible();
   });
 
+  test('a delete answers in one toast, which names the folder when it stayed on disk', async () => {
+    const folderPath = '/mock/projects/HeldProject/.kangentic';
+    const toasts = page.getByTestId('toast');
+    const row = (name: string) => page.locator(`.truncate.font-medium:text("${name}")`);
+    const confirmDelete = async (name: string) => {
+      await row(name).first().click({ button: 'right' });
+      await page.locator('.fixed.bg-surface-raised').locator('text=Delete').click();
+      const heading = page.getByRole('heading', { name: 'Delete Project' });
+      await expect(heading).toBeVisible();
+      await page.getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(heading).toBeHidden();
+      await expect(row(name)).toHaveCount(0);
+    };
+    const setHook = (hooks: Record<string, unknown>) => page.evaluate((values) => { Object.assign(window, values); }, hooks);
+
+    await test.step('a held folder: the dialog and the row go at once, and the toast comes with the answer', async () => {
+      await createProject(page, 'HeldProject');
+      await setHook({ __mockProjectDeleteDeferred: true, __mockProjectFolderLeft: { path: folderPath, reported: true } });
+      await confirmDelete('HeldProject');
+      expect(await toastCountRightNow(page)).toBe(0);
+
+      await page.evaluate(() => (window as unknown as { __mockProjectDeleteResolve: () => void }).__mockProjectDeleteResolve());
+      await expect(toasts).toHaveCount(1);
+      await expect(toasts.getByTestId('toast-title')).toHaveText("Couldn't delete project folder");
+      await expect(toasts.getByTestId('toast-body')).toHaveText(`${folderPath} is still on disk.`);
+      await expect(toasts.getByTestId('toast-reported')).toBeVisible();
+      // It waits for the user: 30 seconds may have passed since the click.
+      expect(await toasts.getByTestId('toast-countdown').count()).toBe(0);
+    });
+
+    await test.step('a click on the toast shows the folder', async () => {
+      await toasts.getByTestId('toast-body').click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __mockShowItemInFolderCalls?: string[] }).__mockShowItemInFolderCalls ?? []))
+        .toEqual([folderPath]);
+      // toast-count-ok: a persistent toast never times out, so the retry waits for the click to close it, not for a timer
+      await expect(toasts).toHaveCount(0);
+    });
+
+    await test.step('one entry kept it: the toast names that entry, and a click shows it', async () => {
+      const blockedPath = `${folderPath}/worktrees/42/cache`;
+      await createProject(page, 'DeniedProject');
+      await setHook({ __mockShowItemInFolderCalls: [], __mockProjectFolderLeft: { path: folderPath, blockedPath, reported: true } });
+      await confirmDelete('DeniedProject');
+      await expect(toasts.getByTestId('toast-title')).toHaveText("Couldn't delete project folder");
+      await expect(toasts.getByTestId('toast-body')).toHaveText("cache inside it can't be deleted.");
+      await toasts.getByTestId('toast-body').click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __mockShowItemInFolderCalls?: string[] }).__mockShowItemInFolderCalls ?? []))
+        .toEqual([blockedPath]);
+      // toast-count-ok: a persistent toast never times out, so the retry waits for the click to close it, not for a timer
+      await expect(toasts).toHaveCount(0);
+    });
+
+    await test.step("a Done task's worktree that stayed gets the same toast from main's push", async () => {
+      // Windows separators: the body names the entry alone, not its whole path.
+      const worktreePath = 'C:\\Users\\dev\\project\\.kangentic\\removed-worktrees\\42';
+      const blockedPath = `${worktreePath}\\out\\locked`;
+      await setHook({ __mockShowItemInFolderCalls: [] });
+      await page.evaluate((folderLeft) => window.__mockFireWorktreeFolderLeft?.(folderLeft), { path: worktreePath, blockedPath, reported: true });
+      await expect(toasts.getByTestId('toast-title')).toHaveText("Couldn't delete worktree folder");
+      await expect(toasts.getByTestId('toast-body')).toHaveText("locked inside it can't be deleted.");
+      await toasts.getByTestId('toast-body').click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __mockShowItemInFolderCalls?: string[] }).__mockShowItemInFolderCalls ?? []))
+        .toEqual([blockedPath]);
+      // toast-count-ok: a persistent toast never times out, so the retry waits for the click to close it, not for a timer
+      await expect(toasts).toHaveCount(0);
+    });
+
+    await test.step('a failed delete says why, and the project is back', async () => {
+      await createProject(page, 'LockedProject');
+      await setHook({ __mockProjectDeleteThrow: 'database is locked' });
+      await row('LockedProject').first().click({ button: 'right' });
+      await page.locator('.fixed.bg-surface-raised').locator('text=Delete').click();
+      await page.getByRole('button', { name: 'Delete', exact: true }).click();
+      const failed = toasts.filter({ hasText: "Couldn't delete project" });
+      await expect(failed.getByTestId('toast-body')).toHaveText('Database is locked.');
+      await expect(row('LockedProject').first()).toBeVisible();
+    });
+
+    await test.step('a folder that went: only the usual toast', async () => {
+      await confirmDelete('LockedProject');
+      await expect(toasts.filter({ hasText: 'Project deleted' })).toBeVisible();
+      expect(await toastCountRightNow(page, 'still on disk')).toBe(0);
+    });
+  });
+
+  test('deleting the open project opens the most recently opened project left, and only that one', async () => {
+    const row = (name: string) => page.locator('[role="button"]').filter({ has: page.locator(`.truncate.font-medium:text("${name}")`) }).first();
+    // Created in this order, so RecentProject is the newest and OpenProject (open) the newest of all.
+    await createProject(page, 'RecentProject');
+    await createProject(page, 'OpenProject');
+    await expect(row('OpenProject')).toHaveAttribute('data-active', 'true');
+
+    // The list's first row is the oldest project, so "first in the list" and "most recent" differ.
+    const recentId = await page.evaluate(async () => {
+      const projects = window.electronAPI.projects;
+      const all = await projects.list();
+      const idOf = (name: string) => {
+        const found = all.find((project) => project.name === name);
+        if (!found) throw new Error(`${name} is not in the list`);
+        return found.id;
+      };
+      await projects.reorder([idOf('TestProject'), idOf('RecentProject'), idOf('OpenProject')]);
+      (window as unknown as { __mockFireProjectListChanged: () => void }).__mockFireProjectListChanged();
+      return idOf('RecentProject');
+    });
+    await expect(page.locator('[role="button"][data-active]').first()).toContainText('TestProject');
+
+    await page.evaluate(() => {
+      (window.electronAPI.projects as unknown as { __openCalls: string[] }).__openCalls.length = 0;
+    });
+    await row('OpenProject').click({ button: 'right' });
+    await page.locator('.fixed.bg-surface-raised').locator('text=Delete').click();
+    await expect(page.getByRole('heading', { name: 'Delete Project' })).toBeVisible();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+
+    await expect(row('OpenProject')).toHaveCount(0);
+    await expect(row('RecentProject')).toHaveAttribute('data-active', 'true');
+    // The toast is the delete's last step, so by now both opens a regression could make have happened.
+    await expect(page.getByTestId('toast').filter({ hasText: 'Project deleted' })).toBeVisible();
+    const openCalls = await page.evaluate(() => (window.electronAPI.projects as unknown as { __openCalls: string[] }).__openCalls);
+    expect(openCalls).toEqual([recentId]);
+  });
+
+  test('the open project removed by main: the next project opens in its place', async () => {
+    await createProject(page, 'RemovedProject');
+    const row = (name: string) => page.locator('[role="button"]').filter({ has: page.locator(`.truncate.font-medium:text("${name}")`) }).first();
+    await expect(row('RemovedProject')).toHaveAttribute('data-active', 'true');
+
+    // Main drops the row itself, as Clear data for a host does, and only then says the list changed.
+    await page.evaluate(async () => {
+      const projects = window.electronAPI.projects;
+      const removed = (await projects.list()).find((project) => project.name === 'RemovedProject');
+      if (!removed) throw new Error('RemovedProject is not in the list');
+      await projects.delete(removed.id);
+      (window as unknown as { __mockFireProjectListChanged: () => void }).__mockFireProjectListChanged();
+    });
+
+    await expect(row('RemovedProject')).toHaveCount(0);
+    await expect(row('TestProject')).toHaveAttribute('data-active', 'true');
+    await expect(page.locator('[data-swimlane-name="To Do"]')).toBeVisible();
+  });
+
   test('overflow button on the active project row has opacity-100 class (always visible)', async () => {
     const sidebar = page.locator('.bg-surface-raised').first();
     // TestProject is the active project after creation.

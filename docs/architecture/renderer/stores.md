@@ -17,6 +17,8 @@ sources:
   - resource: src/renderer/stores/config-store.ts
   - resource: src/renderer/stores/project-store.ts
   - resource: src/renderer/stores/backlog-store.ts
+  - resource: src/renderer/hooks/useLabelUsage.ts
+  - resource: src/shared/board/label-usage.ts
   - resource: src/renderer/stores/toast-store.ts
 ---
 # Zustand stores
@@ -25,7 +27,7 @@ All stores in `src/renderer/stores/`. They call `window.electronAPI.*` for IPC a
 
 ## BoardStore (`board-store.ts`)
 
-State: `tasks`, `swimlanes`, `automations`, `automationsLoaded`, `archivedTasks`, `loading`, `completingTask`, `completingTaskIds`, `completionGates`, `recentlyArchivedId`, `lanePins`, `pendingMoveConfirms` (with `pendingMoveConfirm` as its head)
+State: `tasks`, `swimlanes`, `automations`, `automationsLoaded`, `boardProfiles`, `boardProfilesLoaded`, `archivedTasks`, `archivedTotalCount`, `olderLabelCounts`, `archivedFullyLoaded`, `loading`, `completingTask`, `completingTaskIds`, `completionGates`, `recentlyArchivedId`, `lanePins`, `pendingMoveConfirms` (with `pendingMoveConfirm` as its head)
 
 - **Optimistic updates** -- all mutations update UI immediately, then sync via IPC. Errors revert via full `loadBoard()`.
 - **Stale move protection** - per-task `moveGenerations` counters prevent older async reloads from clobbering newer moves of the same task.
@@ -35,6 +37,7 @@ State: `tasks`, `swimlanes`, `automations`, `automationsLoaded`, `archivedTasks`
 - **Icon loading** - `loadBoard()` and `loadShortcuts()` await `ensureIcons()` before they publish swimlanes or shortcuts. The wait happens only when a persisted icon name is outside the core set (`CORE_ICONS` in `src/renderer/utils/icon-registry.ts`), so a stock board never loads lucide's full icon map and a project switch still paints each icon on its first frame.
 - **Completion animation** -- `setCompletingTask()` mounts the FlyingCard with the captured drop rect; a per-task completion gate joins the fly finishing (`markCompletionAnimationDone`) and the move being approved (`approveCompletion`, after a clean worktree probe or a confirmed dialog), and `persistCompletion` runs the actual move once both signals land.
 - **Automations** (`board-store/automations-slice.ts`) -- `loadAutomations()` fetches every column's list, `replaceAutomationsForColumn()` writes one column's whole list and re-reads, and `runAutomationAgain()` re-runs one row for the failure toast's Run again, in the failure's project rather than the one open at the click, and returns the result. `selectAutomationCounts(swimlaneId, reportsTurnEnd?)` derives the runnable enter, turn-end and exit counts the rail, the board glyph and the overview all read, so the same number cannot mean three things.
+- **Board Profiles across a project switch** - The Column Manager saves the whole profile list, so a list from another board would overwrite the open one's. The switch snapshot (`project-cache.ts`) carries `boardProfiles`. A warm switch shows them at once, then re-reads the profiles, the automations and the shortcuts. A cold switch clears all three. `boardProfilesLoaded` is false until that read lands, and the Column Manager's profile controls are disabled while it is. `loadBoardProfiles` and `loadAutomations` ask for a project by id and drop an answer that lands after another switch. `saveBoardProfiles`, `replaceAutomationsForColumn` and the four column writes take the id the Column Manager opened on, and main refuses a column write once another board is open. A switch closes the Column Manager, and its unsaved edits go with it.
 
 ## SessionStore (`session-store.ts`)
 
@@ -76,6 +79,7 @@ State: `items`, `loading`, `selectedIds`
 - **Optimistic reorder** -- `reorderItems()` reorders locally first, then syncs via IPC. Errors trigger a full `loadBacklog()` reload. Its optional `movedId`, the item a drag moved, has its `updated_at` stamped locally and in main, so the Updated column shows the drag.
 - **Promote/demote** -- `promoteItems()` optimistically removes items from the backlog, calls IPC (which returns after DB work but before agent spawn), then reloads the board. On failure, removed items are restored and a toast error is shown. `demoteTask()` adds the returned backlog item locally and reloads the board.
 - **Label management** -- `renameLabel()` and `deleteLabel()` update labels across all items via IPC, then reload both the backlog and the board (since promoted tasks share label data).
+- **Known labels** - `useLabelUsage()` (`hooks/useLabelUsage.ts`) counts every label over backlog items, open cards and Done cards, plus labels that only have a saved color, at zero. The Labels popover and every label suggestion read it, so a label stays listed once its cards reach Done. A label with no saved color leaves when no item carries it. The board holds only the newest Done cards, so the board store keeps `olderLabelCounts` for the rest. It is written in the same `set()` as `archivedTasks`, and is empty once the full archive is loaded.
 - **Selection** -- `toggleSelected()`, `selectAll()`, `clearSelection()` manage a `Set<string>` of selected item IDs for bulk actions.
 
 ## ToastStore (`toast-store.ts`)
@@ -83,6 +87,8 @@ State: `items`, `loading`, `selectedIds`
 State: `toasts` (max 5)
 
 Ephemeral notifications with auto-dismiss. Called by other stores for success/error feedback.
+The instance is pinned across HMR (Pattern E) and self-accepts. A pinned store that raises a toast keeps
+the copy of this module it was built with, so a second store would take the toast where nothing draws it.
 A toast's optional `reported` field makes the card draw "This issue has been automatically
 reported to Kangentic" under its body; a failure toast sets it from the rejected IPC call through
 `ipcFailureToastFields` (see [Error reporting](../../telemetry/error-reporting.md), What the user

@@ -53,9 +53,19 @@ msgstr "{comboName} 已被你的作業系統或其他應用程式佔用，請另
 msgid "{conflictComboCount, plural, one {Conflict detected} other {Conflicts detected}}"
 msgstr "{conflictComboCount, plural, other {偵測到衝突}}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {# change} other {# changes}}"
+msgstr "{count, plural, other {# 項變更}}"
+
 #: src/renderer/components/settings/tabs/index-sources.ts
 msgid "{count, plural, one {# file} other {# files}}"
 msgstr "{count, plural, other {# 個檔案}}"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "{count, plural, one {This removes your change to it.} other {This removes your # changes to it.}}"
+msgstr "{count, plural, other {這會移除您的 # 項變更。}}"
 
 #: src/renderer/components/settings/tabs/index-sources.ts
 msgid "{count} of {finished}"
@@ -702,6 +712,7 @@ msgid "Change foreground"
 msgstr "變更前景"
 
 #: src/renderer/components/settings/settings-tabs.ts
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #: src/renderer/components/settings/tabs/mobile-permission-labels.ts
 msgid "Changes"
 msgstr "變更"
@@ -816,7 +827,12 @@ msgstr "關閉所有開啟的任務視窗"
 msgid "Closes the focused task window"
 msgstr "關閉目前聚焦的任務視窗"
 
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Closes unused browsers after 30 minutes."
+msgstr "閒置 30 分鐘後關閉未使用的瀏覽器。"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Closing now will discard your edits to the design guide."
 msgstr "現在關閉將會捨棄您對設計指南所做的編輯。"
@@ -1204,7 +1220,7 @@ msgid "Description"
 msgstr "描述"
 
 #: src/renderer/components/settings/settings-registry.ts
-#: src/renderer/components/settings/tabs/ArtifactsTab.tsx
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
 #, fuzzy
 msgid "Design guide"
 msgstr "設計指南"
@@ -1272,11 +1288,11 @@ msgstr "聽寫因連續當機而停止。請重新啟動 Kangentic 再試一次�
 msgid "Diff view"
 msgstr "差異檢視"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Discard"
 msgstr "捨棄"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Discard unsaved changes?"
 msgstr "要捨棄未儲存的變更嗎？"
 
@@ -1487,17 +1503,37 @@ msgstr "字型大小"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For a crash while the app was closing, whether you, an update or the system closed it"
+msgstr "應用程式關閉過程中發生當機時，關閉應用程式的是您、更新還是系統"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a deleted project's folder that could not be removed, a range for how long the app tried, whether a process was left running there and whether what held it was the app's own (never which program)"
+msgstr "已刪除專案的資料夾無法移除時，應用程式嘗試的時間範圍、該處是否仍有處理程序在執行，以及佔用該資料夾的是否為應用程式本身（絕不包含是哪個程式）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a Designer that stalled at its start, whether its agent had started and where its screen mode was set (never the setting's value)"
+msgstr "對於啟動時卡住的設計師，其代理是否已啟動，以及其螢幕模式在何處設定（絕不包含該設定的值）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For a failed automation, its trigger and, for a pasted message, fixed codes for what the paste saw and a size range for the output after it (never the output)"
 msgstr "失敗的自動化的觸發方式；對於貼上的訊息，還包括描述貼上所見情況的固定代碼，以及之後輸出的大小範圍（絕不包含輸出內容）"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "For a failed git step, fixed codes for which git command failed, what git refused, the reason the system gave and the kind of git file found (never git's own text or its path)"
-msgstr "git 步驟失敗時，表示哪個 git 命令失敗、git 拒絕了什麼、系統所給原因，以及找到的 git 檔案類型的固定代碼（絕不包含 git 的原文或其路徑）"
+msgid "For a failed git step, fixed codes for which git command failed, its exit code, what git refused, the kind of text it wrote, the reason the system gave, the kind of git file found and whether a task folder was left (never git's own text or its path)"
+msgstr "git 步驟失敗時，表示哪個 git 命令失敗、其結束代碼、git 拒絕了什麼、git 輸出的文字類型、系統所給原因、找到的 git 檔案類型，以及是否留下任務資料夾的固定代碼（絕不包含 git 的原文或其路徑）"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 msgid "For a handled error, its type, a fixed failure code and, for an interface crash, the names of the components it was in (never the error's own text)"
 msgstr "已處理錯誤的類型、固定失敗碼；介面當機時還會有所在元件名稱（從不包含錯誤原文）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For a page screenshot that timed out, whether the page was still loading, whether it answered the app, and whether it loaded again meanwhile (never which page)"
+msgstr "頁面截圖逾時時，頁面是否仍在載入、是否回應應用程式，以及期間是否重新載入（絕不包含是哪個頁面）"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1511,6 +1547,11 @@ msgstr "任務資料夾無法移除時，應用程式是否剛在該處停止某
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "For an agent account whose sign-in could not be read, a fixed code for the shape of the answer and a size range (never the answer)"
+msgstr "無法讀取登入狀態的代理帳戶，其回應形式的固定代碼與大小範圍（絕不包含回應內容）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "For an agent that failed to start on an SSH host, whether a dropped connection lost the host's answer and whether the host had the request (never which host)"
 msgstr "代理在 SSH 主機上啟動失敗時，連線中斷是否導致主機的回覆遺失，以及主機是否已收到要求（絕不包含是哪一台主機）"
 
@@ -1518,6 +1559,11 @@ msgstr "代理在 SSH 主機上啟動失敗時，連線中斷是否導致主機�
 #, fuzzy
 msgid "For an agent that failed to start, fixed codes for a command its shell's own startup could not run and for what the shell showed last (never the text)"
 msgstr "代理啟動失敗時，表示 shell 自身啟動時無法執行的命令以及 shell 最後顯示內容形式的固定代碼（絕不包含文字）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "For an agent that failed to start, fixed codes for its last status and screen, how its previous run ended, and what became of the retry (never the text)"
+msgstr "代理啟動失敗時，表示其最後狀態和畫面、上次執行如何結束以及重試結果的固定代碼（絕不包含文字）"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
@@ -1556,6 +1602,11 @@ msgstr "轉送加密流量，絕不持有你的金鑰。"
 #, fuzzy
 msgid "Full control"
 msgstr "完全控制"
+
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+#, fuzzy
+msgid "Full text"
+msgstr "全文"
 
 #: src/renderer/components/settings/settings-tabs.ts
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -1738,6 +1789,11 @@ msgid "How you hear about each event."
 msgstr "各事件的通知方式。"
 
 #: src/renderer/components/settings/settings-registry.ts
+#, fuzzy
+msgid "Idle browsers"
+msgstr "閒置瀏覽器"
+
+#: src/renderer/components/settings/settings-registry.ts
 msgid "Ignore whitespace"
 msgstr "忽略空白字元"
 
@@ -1852,7 +1908,7 @@ msgstr "保留"
 msgid "Keep capturing briefly after release so the last word is not clipped."
 msgstr "放開後再擷取一下，避免最後一個字被截斷。"
 
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 msgid "Keep editing"
 msgstr "繼續編輯"
 
@@ -2173,6 +2229,11 @@ msgstr "沒有具帳戶的代理"
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 msgid "No camera? Copy the link and paste it into the app."
 msgstr "沒有相機？複製連結並貼到 App 中。"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "No changes"
+msgstr "沒有變更"
 
 #: src/renderer/components/settings/tabs/MobileDevicesTab.tsx
 msgid "No devices paired yet."
@@ -2761,6 +2822,10 @@ msgstr "重新排序"
 msgid "Reorder {name}"
 msgstr "重新排序 {name}"
 
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+msgid "Reset"
+msgstr "重設"
+
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 msgid "Reset all"
 msgstr "全部重設"
@@ -2768,6 +2833,11 @@ msgstr "全部重設"
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
 msgid "Reset all hotkeys?"
 msgstr "要重設所有快速鍵嗎？"
+
+#: src/renderer/components/settings/tabs/DesignGuideCard.tsx
+#, fuzzy
+msgid "Reset the design guide?"
+msgstr "重設設計指南？"
 
 #: src/renderer/components/settings/keybindings/HotkeyRow.tsx
 #: src/renderer/components/settings/tabs/HotkeysTab.tsx
@@ -2857,8 +2927,8 @@ msgstr "除非選擇雲端精修，否則在本機執行。"
 msgid "Runs one short turn to see if {agentName} takes this account again"
 msgstr "執行一次簡短回合，確認 {agentName} 是否再次接受此帳戶"
 
+#: src/renderer/components/settings/SettingsEditorDialog.tsx
 #: src/renderer/components/settings/tabs/EditPhoneDialog.tsx
-#: src/renderer/components/settings/tabs/PromptSettingField.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 msgid "Save"
 msgstr "儲存"
@@ -3628,6 +3698,10 @@ msgctxt "cursor style"
 msgid "Underline"
 msgstr "底線"
 
+#: src/renderer/components/settings/tabs/DesignGuideDialog.tsx
+msgid "Undo"
+msgstr "復原"
+
 #: src/renderer/components/settings/tabs/agent-execution-fields.tsx
 #: src/renderer/components/settings/tabs/SshTab.tsx
 msgid "Unreachable"
@@ -3648,8 +3722,8 @@ msgstr "使用量"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
-msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country, region and city, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
-msgstr "使用分析會傳送到 Kangentic 自有的伺服器，該伺服器執行開放原始碼分析平台 Umami。不使用 Cookie。你的 IP 位址用於判斷國家、地區與城市，且絕不儲存。每個事件都會附帶一個分析 ID，與你的姓名、電子郵件或帳戶皆無關聯。"
+msgid "Usage analytics go to Kangentic's own server, which runs Umami, an open-source analytics platform. No cookies. Your IP address gives a country and region, and is never stored. An analytics ID, not linked to your name, email or account, is sent with each event."
+msgstr "使用分析會傳送到 Kangentic 自有的伺服器，該伺服器執行開放原始碼分析平台 Umami。不使用 Cookie。你的 IP 位址用於判斷國家與地區，且絕不儲存。每個事件都會附帶一個分析 ID，與你的姓名、電子郵件或帳戶皆無關聯。"
 
 #: src/renderer/components/settings/settings-registry.ts
 msgid "Usage bar and percentage"
@@ -3779,6 +3853,11 @@ msgstr "我們不收集的內容"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When a cleanup of leftover task folders stops itself, how many folders and tasks it counted and a range for the newest folder's age (never their names)"
+msgstr "清理殘留的任務資料夾自行停止時，其統計到的資料夾與任務數量，以及最新資料夾存在時間的範圍（絕不包含名稱）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When a database write had to wait, a range for how long a background write held the database"
 msgstr "資料庫寫入需要等待時，背景寫入佔用資料庫時間的範圍"
 
@@ -3832,8 +3911,18 @@ msgstr "移至「完成」時"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy
+msgid "When no agent account could run a start, how many accounts had each sign-in status (never which accounts)"
+msgstr "沒有任何代理帳戶能執行啟動時，處於各登入狀態的帳戶數量（絕不包含是哪些帳戶）"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
 msgid "When the app holds many file handles, ranges for how many it held, of which kinds, and how long it had been running"
 msgstr "應用程式持有大量檔案控制代碼時，其持有數量與種類的範圍及已執行時間"
+
+#: src/renderer/components/settings/tabs/PrivacyTab.tsx
+#, fuzzy
+msgid "When the app's search file is missing, a range for how many of the app's packages are missing"
+msgstr "應用程式的搜尋檔案遺失時，應用程式遺失的套件數量的範圍"
 
 #: src/renderer/components/settings/tabs/PrivacyTab.tsx
 #, fuzzy

@@ -121,6 +121,7 @@ These settings appear only in App Settings and cannot be overridden per-project:
 - `contextBar.*` (all context bar visibility toggles; Task tab)
 - `notifications.*` (all notification settings)
 - `agent.idleTimeoutEnabled`, `agent.idleTimeoutMinutes` (the Pausing agents card, in the Performance tab)
+- `closeIdleBrowsers` (the Idle browsers card, in the Performance tab)
 - `stayAwake` (the Stay awake card, in the Performance tab)
 - `developer.activityDebugOverlay`, `developer.persistConsoleLogs`, `developer.recordIpcTraffic`, `developer.previewInspectionServer`, `developer.previewEvalEnabled`, `developer.stallProfiler`
 - `browserAutomation.enabled`, `browserAutomation.allowInteraction`, `browserAutomation.allowNavigation`, `browserAutomation.allowEval`, `browserAutomation.restrictNavigationToLocalhost`
@@ -289,7 +290,7 @@ Valid values: `default`, `plan`, `acceptEdits`, `dontAsk`, `bypassPermissions`, 
 | `boardConfig:warnings` | Event: the project-open reconcile's warnings, shown in the board's warning banner |
 | `boardConfig:getLastWarnings` | The warnings of a project's last apply, fetched when a project becomes current |
 | `boardConfig:getBoardProfiles` | Get the board's [Board Profiles](board-config.md#board-profiles) |
-| `boardConfig:setBoardProfiles` | Replace the board's Board Profiles (team-scoped) |
+| `boardConfig:setBoardProfiles` | Replace a board's Board Profiles (team-scoped), the named project's or the open one's |
 | `boardConfig:boardProfilesChanged` | Event: an agent (MCP) rewrote this project's Board Profiles |
 | `boardConfig:getShortcuts` | Get task detail dialog [shortcuts](board-config.md#shortcuts) |
 | `boardConfig:setShortcuts` | Update task detail dialog shortcuts |

@@ -10,10 +10,11 @@ import type { ResolvedBrowserAutomationConfig } from './browser-automation-confi
 import { openPaneForCallerTask } from './browser-pane-opener';
 import { getBrowserPaneReason } from './browser-pane-reason';
 import { NO_CALLER_BROWSER_DETAIL } from './no-caller-refusal';
-import { parseCommandTerminalBrowserOwner } from '../../shared/browser/browser-owner';
+import { isDesignAgentBrowserOwner, parseCommandTerminalBrowserOwner } from '../../shared/browser/browser-owner';
 import { BROWSER_PANE_OPEN_TIMEOUT_MS } from '../../shared/types';
 import { popOutWindowManager } from '../pop-out/pop-out-window-manager';
 import { markAgentControl } from './passkey-guard';
+import { noteOf } from './driver-note';
 import {
   applyViewport,
   displayForWindow,
@@ -294,6 +295,17 @@ export async function popOutPaneForCallerTask(
   const gate = capabilityGate(input.capability, config);
   if (gate) return { ok: false, error: gate };
 
+  // A Design agent's browser is a hidden page by design (#1517): it has no pane
+  // to move into a window, and a window is exactly what it must never put on the
+  // user's screen. Said outright, since `no-pane-open` below would send it to
+  // open_pane and back here.
+  if (isDesignAgentBrowserOwner(callerTaskId)) {
+    return failure(
+      'pop-out-unavailable',
+      'Your browser is a hidden page of your own, so it has no window to detach. Use kangentic_browser_set_viewport to size it.',
+    );
+  }
+
   // A Command Terminal whose panel already lives in a window of its own: its
   // Browser pane is in that window, which is not the app window a pop-out
   // detaches from and cannot see a Browser window open beside it, so the pane
@@ -367,6 +379,7 @@ export async function popOutPaneForCallerTask(
   if (!sized.ok) return abandonDetach({ ...input, callerTaskId }, previousWebContentsId, sized.error);
   return {
     ok: true,
+    ...noteOf(sized),
     data: {
       ...sized.data,
       moved: true,
@@ -429,7 +442,7 @@ async function resizeExistingWindow(
     },
   );
   if (!result.ok) return { ok: false, error: result.error };
-  return { ok: true, data: { ...base, viewport: result.data } };
+  return { ok: true, data: { ...base, viewport: result.data }, ...noteOf(result) };
 }
 
 /**
@@ -450,6 +463,15 @@ export async function dockPaneForCallerTask(
 
   const gate = capabilityGate(input.capability, config);
   if (gate) return { ok: false, error: gate };
+
+  // Said for a Design agent's own page, as `pop_out` does: "this task's Browser
+  // pane" below would point it at a pane it may not drive.
+  if (isDesignAgentBrowserOwner(callerTaskId)) {
+    return failure(
+      'not-detached',
+      'Your browser is a hidden page of your own, so it is in no window and there is nothing to dock.',
+    );
+  }
 
   if (!popOutWindowManager.has('browser', { projectId, taskId: callerTaskId })) {
     return failure(

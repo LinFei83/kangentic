@@ -30,7 +30,7 @@ import { webContents } from 'electron';
 import { detachDebugger, isDebuggerAttached } from '../../src/main/browser/cdp/cdp';
 import { trackFeatureUsed } from '../../src/main/analytics/usage';
 import { BrowserPaneRegistry, type RegisterSurfaceInput } from '../../src/main/browser/browser-pane-registry';
-import { commandTerminalBrowserOwner } from '../../src/shared/browser/browser-owner';
+import { commandTerminalBrowserOwner, designAgentBrowserOwner } from '../../src/shared/browser/browser-owner';
 import {
   rememberThrottleOwner,
   resetThrottleStore,
@@ -288,6 +288,23 @@ describe('BrowserPaneRegistry', () => {
    * different tab. A handle now names ONE guest for its whole life.
    */
   describe('surface handles', () => {
+    // A pane that registers again is back in front of someone, so the idle sweep counts from now (#1518).
+    it('counts a rebind as a use', () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-12-22T09:00:00.000Z'));
+        registry.register(REGISTER_A);
+        const reboundAt = Date.now() + 60_000;
+        vi.setSystemTime(reboundAt);
+
+        registry.register({ ...REGISTER_A, handle: undefined });
+
+        expect(registry.get('pane_aaaaaaaa')?.lastUsedAt).toBe(reboundAt);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('mints a pane_ handle for a registration that brings none', () => {
       const entry = registry.register({ ownerSessionId: 'sess-a', taskId: 'task-1', projectId: 'proj-1', webContentsId: 11, url: null });
       expect(entry.sessionId).toMatch(/^pane_[0-9a-f]{8}$/);
@@ -617,6 +634,91 @@ describe('BrowserPaneRegistry', () => {
       expect(listed).toMatchObject({ owner: 'command-terminal', commandTerminalSlot: 'slot-1' });
     });
 
+    /**
+     * A task's Design agent has a hidden page of its own (#1517). It and the
+     * task's Browser pane never cross: not by default, not by task id, and not
+     * by a handle read out of `list_panes`.
+     */
+    describe("a Design agent's hidden page", () => {
+      const DESIGNER = designAgentBrowserOwner('task-1');
+      const DESIGNER_PAGE: RegisterSurfaceInput = { handle: 'lane_dddddddd', ownerSessionId: 'sess-design', taskId: DESIGNER, projectId: 'proj-1', webContentsId: 66, url: 'http://127.0.0.1:7123/', kind: 'lane' };
+      const designer = { projectId: 'proj-1', callerSessionId: 'sess-design', callerTaskId: DESIGNER };
+      const taskAgent = { projectId: 'proj-1', callerSessionId: 'sess-a', callerTaskId: 'task-1' };
+
+      beforeEach(() => {
+        seedGuests(fakeGuest(11), fakeGuest(66));
+        registry.register(REGISTER_A); // task-1's own pane
+        registry.register(DESIGNER_PAGE);
+      });
+
+      it("resolves the Designer's bare call to its own page, never the task's pane", () => {
+        const result = registry.resolveTarget(designer);
+        expect(result.ok && result.entry.sessionId).toBe('lane_dddddddd');
+      });
+
+      it("resolves the task's agent's bare call to the task's pane, never the Designer's page", () => {
+        const result = registry.resolveTarget(taskAgent);
+        expect(result.ok && result.entry.sessionId).toBe('pane_aaaaaaaa');
+      });
+
+      it("refuses the Designer the task's pane by handle and by task id, and says to omit both", () => {
+        // Red before: a Designer resolved to the task, so both of these drove the task's pane.
+        const byHandle = registry.resolveTarget({ ...designer, sessionId: 'pane_aaaaaaaa' });
+        const byTask = registry.resolveTarget({ ...designer, taskId: 'task-1' });
+
+        expect(byHandle).toMatchObject({ ok: false, kind: 'foreign-surface' });
+        expect(byTask).toMatchObject({ ok: false, kind: 'foreign-surface' });
+        expect(byHandle.ok === false && byHandle.detail).toMatch(/[Oo]mit sessionId and taskId/);
+      });
+
+      it("refuses every other caller the Designer's page, by handle and by owner key", () => {
+        const fromTaskAgent = registry.resolveTarget({ ...taskAgent, sessionId: 'lane_dddddddd' });
+        const fromTerminal = registry.resolveTarget({
+          projectId: 'proj-1',
+          callerSessionId: 'sess-terminal',
+          callerTaskId: commandTerminalBrowserOwner('proj-1', 'slot-1'),
+          taskId: DESIGNER,
+        });
+        const fromNoSession = registry.resolveTarget({ projectId: 'proj-1', sessionId: 'lane_dddddddd' });
+
+        expect(fromTaskAgent).toMatchObject({ ok: false, kind: 'foreign-surface' });
+        expect(fromTerminal).toMatchObject({ ok: false, kind: 'foreign-surface' });
+        expect(fromNoSession).toMatchObject({ ok: false, kind: 'foreign-surface' });
+      });
+
+      it("never hands a connection with no session the Designer's page as the project's single pane", () => {
+        registry.unregisterByWebContentsId(11);
+
+        const result = registry.resolveTarget({ projectId: 'proj-1' });
+
+        expect(result).toMatchObject({ ok: false, kind: 'no-pane-open' });
+      });
+
+      it("keeps a Designer with no page off the task's pane, and tells it to open its own", () => {
+        registry.unregisterByWebContentsId(66);
+
+        const result = registry.resolveTarget(designer);
+
+        expect(result).toMatchObject({ ok: false, kind: 'no-pane-open' });
+        expect(result.ok === false && result.detail).toContain('kangentic_browser_open_pane');
+      });
+
+      it("refuses another caller a Designer's retired handle, and tells the Designer its own is gone", () => {
+        registry.unregisterByWebContentsId(66);
+
+        const other = registry.resolveTarget({ ...taskAgent, sessionId: 'lane_dddddddd' });
+        const own = registry.resolveTarget({ ...designer, sessionId: 'lane_dddddddd' });
+
+        expect(other).toMatchObject({ ok: false, kind: 'foreign-surface' });
+        expect(own).toMatchObject({ ok: false, kind: 'surface-gone' });
+      });
+
+      it('lists the page as a Design agent surface', () => {
+        const listed = registry.list().find((status) => status.sessionId === 'lane_dddddddd');
+        expect(listed).toMatchObject({ owner: 'design-agent', kind: 'lane' });
+      });
+    });
+
     it("reports an own-task ambiguity against the caller's task", () => {
       registry.register(REGISTER_A);
       registry.register({ ...REGISTER_B, taskId: 'task-1' });
@@ -670,6 +772,49 @@ describe('BrowserPaneRegistry', () => {
       const result = registry.resolveTarget({ projectId: 'proj-1', callerTaskId: 'task-nobody-has' });
       expect(result).toMatchObject({ ok: false, kind: 'no-pane-open' });
       expect(result.ok === false && result.detail).toContain('2 Browser panes open in this project belong to other tasks');
+    });
+
+    it('says the last page closed for being unused, and says nothing of it for any other close or caller (#1518)', () => {
+      const refusal = (callerTaskId: string) => {
+        const result = registry.resolveTarget({ projectId: 'proj-1', callerTaskId });
+        return result.ok === false ? result.detail : '';
+      };
+      const idle = registry.register(REGISTER_A);
+      registry.unregister(idle.sessionId, 'idle-closed');
+      expect(refusal('task-1')).toContain('closed after 30 minutes unused');
+      expect(refusal('task-b')).not.toContain('unused');
+
+      // A page opened since and closed by the user is the one that matters now.
+      const reopened = registry.register({ ...REGISTER_A, webContentsId: 77 });
+      registry.unregister(reopened.sessionId, 'user-closed');
+      expect(refusal('task-1')).not.toContain('unused');
+    });
+
+    it("forgets only one owner's idle closes, keeping its other closes and other owners' (#1518)", () => {
+      const refusal = (callerTaskId: string) => {
+        const result = registry.resolveTarget({ projectId: 'proj-1', callerTaskId });
+        return result.ok === false ? result.detail : '';
+      };
+      const byHandle = (sessionId: string) => registry.resolveTarget({ sessionId, projectId: 'proj-1' });
+      const retire = (input: RegisterSurfaceInput, reason: 'idle-closed' | 'user-closed') => {
+        const { sessionId } = registry.register(input);
+        registry.unregister(sessionId, reason);
+        return sessionId;
+      };
+      const userClosed = retire({ ...REGISTER_A, handle: 'pane_a0000001', webContentsId: 71 }, 'user-closed');
+      const firstIdle = retire({ ...REGISTER_A, handle: 'pane_a0000002', webContentsId: 72 }, 'idle-closed');
+      const secondIdle = retire({ ...REGISTER_A, handle: 'pane_a0000003', webContentsId: 73 }, 'idle-closed');
+      const otherOwnerIdle = retire(REGISTER_B, 'idle-closed');
+      expect(refusal('task-1')).toContain('closed after 30 minutes unused');
+
+      registry.forgetIdleClose('task-1');
+
+      expect(refusal('task-1')).not.toContain('unused');
+      expect(byHandle(firstIdle)).toMatchObject({ ok: false, kind: 'no-pane-open' });
+      expect(byHandle(secondIdle)).toMatchObject({ ok: false, kind: 'no-pane-open' });
+      expect(byHandle(userClosed)).toMatchObject({ ok: false, kind: 'surface-gone' });
+      expect(byHandle(otherOwnerIdle)).toMatchObject({ ok: false, kind: 'surface-gone' });
+      expect(refusal('task-2')).toContain('closed after 30 minutes unused');
     });
 
     it('names an own-task pane that registered with no project, since a scoped caller cannot reach it', () => {
@@ -894,7 +1039,7 @@ describe('BrowserPaneRegistry', () => {
       registry.register(REGISTER_C); // proj-2
       registry.register({ ...REGISTER_B, projectId: null });
       seedGuests(fakeGuest(11), fakeGuest(22), fakeGuest(33));
-      const result = registry.listForProject('proj-1');
+      const result = registry.listForProject('proj-1', undefined);
       expect(result.panes.map((pane) => pane.sessionId)).toEqual(['pane_aaaaaaaa']);
       expect(result.otherProjectPaneCount).toBe(1);
       expect(result.unknownProjectPaneCount).toBe(1);
@@ -906,8 +1051,26 @@ describe('BrowserPaneRegistry', () => {
       registry.register(REGISTER_A); // cached url http://localhost:4200
       seedGuests(fakeGuest(11, false, 'http://localhost:4200/settings?tab=git'));
 
-      const result = registry.listForProject('proj-1');
+      const result = registry.listForProject('proj-1', undefined);
       expect(result.panes[0]?.url).toBe('http://localhost:4200/settings?tab=git');
+    });
+
+    it("does not count another project's Design agent page for a task's agent", () => {
+      registry.register(REGISTER_C); // proj-2, a pane that is counted
+      registry.register({ handle: 'lane_33333333', ownerSessionId: 'sess-design', taskId: designAgentBrowserOwner('task-4'), projectId: 'proj-2', webContentsId: 66, url: null, kind: 'lane' });
+      seedGuests(fakeGuest(33), fakeGuest(66));
+
+      expect(registry.listForProject('proj-1', 'task-1').otherProjectPaneCount).toBe(1);
+    });
+
+    it("lists a Design agent's page to that Designer only, not to the task's agent", () => {
+      const designer = designAgentBrowserOwner('task-1');
+      registry.register(REGISTER_A);
+      registry.register({ handle: 'lane_33333333', ownerSessionId: 'sess-design', taskId: designer, projectId: 'proj-1', webContentsId: 66, url: null, kind: 'lane' });
+      seedGuests(fakeGuest(11), fakeGuest(66));
+
+      expect(registry.listForProject('proj-1', 'task-1').panes.map((pane) => pane.sessionId)).toEqual(['pane_aaaaaaaa']);
+      expect(registry.listForProject('proj-1', designer).panes.map((pane) => pane.sessionId)).toEqual(['pane_aaaaaaaa', 'lane_33333333']);
     });
   });
 
@@ -1132,6 +1295,23 @@ describe('BrowserPaneRegistry', () => {
       const result = registry.resolveLiveGuest(registry.get('pane_aaaaaaaa')!);
       expect(result).toMatchObject({ ok: false, kind: 'pane-destroyed' });
       expect(registry.size).toBe(0);
+    });
+
+    // An owner key is internal: the agent reads whose surface it was, in words.
+    it.each([
+      { ownerKind: "a Design agent's page", ownerKey: designAgentBrowserOwner('task-1'), phrase: "(a Design agent's hidden page)" },
+      { ownerKind: "a Command Terminal's surface", ownerKey: commandTerminalBrowserOwner('proj-1', 'slot-1'), phrase: "(a Command Terminal's)" },
+      { ownerKind: "a task's surface", ownerKey: 'task-1', phrase: '(task task-1)' },
+    ])('names $ownerKind in the pane-destroyed detail, never by a raw owner key', ({ ownerKey, phrase }) => {
+      registry.register({ ...REGISTER_A, taskId: ownerKey });
+      seedGuests(fakeGuest(11, true));
+
+      const result = registry.resolveLiveGuest(registry.get('pane_aaaaaaaa')!);
+
+      if (result.ok) throw new Error('expected a destroyed surface');
+      expect(result.detail).toContain(phrase);
+      expect(result.detail).not.toContain('design-agent::');
+      expect(result.detail).not.toContain('command-terminal::');
     });
   });
 

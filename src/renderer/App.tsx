@@ -17,6 +17,7 @@ import { boardWorkflowNow, openWorkflowFromToast } from './utils/workflow-refusa
 import { useToastStore } from './stores/toast-store';
 import { useLeftoverProcessesStore } from './stores/leftover-processes-store';
 import { useLocalArtifactsStore } from './stores/local-artifacts-store';
+import { receiveDesignGuideChanged } from './components/artifacts/design-guide-toast';
 import { toastPublishEnded } from './components/artifacts/publish-toasts';
 import { handleArtifactsChanged } from './components/artifacts/artifacts-first-save';
 import { describeLeftoverReport } from './lib/leftover-processes';
@@ -69,6 +70,7 @@ import * as rendererFailureModule from './utils/renderer-failure';
 import { changesFileDiffPaneLoader } from './pop-out/roots/changes-file-diff-pane-loader';
 import * as afterSignInSavedModule from './utils/after-sign-in-saved';
 import { reportRendererFailure } from './utils/renderer-failure';
+import { toastWorktreeFolderLeft } from './utils/project-folder-toast';
 import {
   autoNameTimers,
   scheduleAutoNameSuggestion,
@@ -201,9 +203,12 @@ export function App() {
     // know about (a dev-only boot prune, or a global-DB recovery that
     // reopened onto a different file): refetch rather than leaving stale
     // rows that reject when clicked with nothing on screen. Sentry DESKTOP-V.
-    const cleanupListChanged = window.electronAPI.projects.onListChanged?.(() => {
-      loadProjects();
-      loadCurrent();
+    // Settled before main is asked for the open project: when that one is gone,
+    // the next opens in its place instead of the board going empty.
+    const cleanupListChanged = window.electronAPI.projects.onListChanged?.(async () => {
+      await loadProjects();
+      await useProjectStore.getState().settleOpenProject();
+      await loadCurrent();
     });
 
     // The sidebar's paused counts, every project's at once (#1366): read once,
@@ -314,8 +319,8 @@ export function App() {
     void useWorkflowStore.getState().loadAllWorkflows();
 
     void useSessionStore.getState().loadBrowserOffscreenTasks();
-    const cleanupOffscreenSurfaces = window.electronAPI.browser?.onOffscreenSurfaces?.((taskIds) => {
-      useSessionStore.getState().setBrowserOffscreenTasks(taskIds);
+    const cleanupOffscreenSurfaces = window.electronAPI.browser?.onOffscreenSurfaces?.((surfaces) => {
+      useSessionStore.getState().setBrowserOffscreenTasks(surfaces);
     });
 
     // Which owners' pages have stopped (task #1226): the Browser pill's badge
@@ -1023,13 +1028,13 @@ export function App() {
       // An agent (MCP) rewrote the profiles. Unlike a column edit this raises no
       // BOARD_CONFIG_CHANGED, so without this the live profile pickers
       // (ProfilePicker, AdvancedOverridesSection) would keep showing the
-      // pre-edit list. An already-open Column Manager deliberately does NOT
-      // adopt the change - it snapshots its profile drafts once on mount so an
-      // external write cannot clobber in-progress edits.
+      // pre-edit list. An already-open Column Manager adopts the change only
+      // while its profiles are unedited, so an external write cannot clobber
+      // in-progress edits.
       //
-      // Filtered by project: an agent can retune a BACKGROUND project's
-      // profiles, and `getBoardProfiles()` always reads the ACTIVE board, so an
-      // unfiltered reload would refetch the wrong project's list for no reason.
+      // Filtered by project, because the store holds the open board's list and a
+      // write to a BACKGROUND project has nothing to reload here. A warm switch
+      // to that project re-reads its profiles.
       cleanups.push(boardConfig.onBoardProfilesChanged((changedProjectId) => {
         if (changedProjectId !== useProjectStore.getState().currentProject?.id) return;
         useBoardStore.getState().loadBoardProfiles();
@@ -1152,6 +1157,12 @@ export function App() {
       }));
     }
 
+    // A Done task's worktree folder that something inside keeps on disk. Not
+    // project-filtered: the folder is on this computer whichever project is open.
+    if (window.electronAPI?.projects?.onWorktreeFolderLeft) {
+      cleanups.push(window.electronAPI.projects.onWorktreeFolderLeft(toastWorktreeFolderLeft));
+    }
+
     // What a task left running when it reached Done or To Do, or was deleted
     // (src/main/pty/process-tag/). The toast gives counts and opens the list
     // with the names: a timed toast when its card is clicked, one that stays
@@ -1192,6 +1203,9 @@ export function App() {
         // Only this window toasts, so a Publish that ends shows one toast however many windows are open.
         toastPublishEnded(ended);
       }));
+    }
+    if (window.electronAPI?.localArtifacts?.onDesignGuideChanged) {
+      cleanups.push(window.electronAPI.localArtifacts.onDesignGuideChanged(receiveDesignGuideChanged));
     }
     if (window.electronAPI?.localArtifacts?.onBuildEnded) {
       cleanups.push(window.electronAPI.localArtifacts.onBuildEnded((ended) => useLocalArtifactsStore.getState().applyBuildEnded(ended)));
@@ -1716,6 +1730,7 @@ if (import.meta.hot) {
       useWorkflowStore.getState().loadAllWorkflows();
       useWorkflowStore.getState().loadSupersessions();
       useWorkflowStore.getState().loadDetail();
+      useWorkflowStore.getState().loadWatchedDetails();
       useWorkflowStore.getState().loadHomeSummaries(Object.keys(useWorkflowStore.getState().homeSummaries));
       useMobileStore.getState().loadStatus();
       useMobileStore.getState().loadDevices();

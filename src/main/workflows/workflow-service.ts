@@ -23,7 +23,7 @@ import type {
   WorkflowStepPlan,
   WorkflowTaskRunSettings,
 } from '../../shared/types';
-import { isTaskPaused, resumeBlockReasonForTask } from '../../shared/sessions/session-resume-eligibility';
+import { resumeBlockReasonForTask, taskSessionStatesOf } from '../../shared/sessions/session-resume-eligibility';
 import { routeCandidates, routeColumns, taskPlace, todoColumn, doneColumn, type RouteFields } from '../../shared/workflows/workflow-route';
 import { WORKFLOW_REFUSALS } from '../../shared/workflows/workflow-refusals';
 import { DEFAULT_RUN_SETTINGS, PERMISSION_MODES, RUN_MODES, hasRunSettings, isPermissionMode, isRunMode } from '../../shared/workflows/workflow-run-settings';
@@ -35,6 +35,7 @@ import { TaskRepository, applyProfileExclusivity } from '../db/repositories/task
 import { SwimlaneRepository } from '../db/repositories/swimlane-repository';
 import { SUPERSEDED_MOVE_REASON_PREFIX, WorkflowRepository } from '../db/repositories/workflow-repository';
 import { TaskLinkRepository } from '../db/repositories/task-link-repository';
+import { TaskMoveRepository } from '../db/repositories/task-move-repository';
 import { SessionRepository } from '../db/repositories/session-repository';
 import { resolveTask } from '../agent/commands/task-resolver';
 import { findProfile } from '../agent/commands/profile-commands';
@@ -49,6 +50,7 @@ import { autoSpawnForTask } from '../ipc/helpers/agent-spawn';
 import { notifySpawnBlocked } from '../ipc/helpers/task-git';
 import { loadTaskProfile } from '../ipc/helpers/task-profile';
 import { applyProfileToLane } from '../transition-engine/column-strategy';
+import { isHeldPause, isHeldPauseSource } from '../transition-engine/held-pause';
 import { withTaskLock } from '../ipc/task-lifecycle-lock';
 import type { IpcContext } from '../ipc/ipc-context';
 import { supersedeTurnEndWork } from '../automations/turn-end/turn-end-passes';
@@ -1471,9 +1473,10 @@ function isShownPausedByItsTasks(context: IpcContext, homeProjectId: string, wor
  * Bring back every agent its Pause stopped, each in the column it is in now,
  * and start one for a task in an agent column that has none: the workflow
  * reads the board as it is, so a card a person moved on or finished while it
- * was paused is picked up from there. A held task's paused agent comes back
- * too, still held; a held task with no agent gets none, since the workflow
- * starts nothing for a task it does not drive.
+ * was paused is picked up from there. A card waiting in a column that starts no
+ * agent keeps waiting, unless a pause stopped its agent. A held task's paused
+ * agent comes back too, still held; a held task with no agent gets none, since
+ * the workflow starts nothing for a task it does not drive.
  */
 export async function resumeWorkflow(
   context: IpcContext,
@@ -1537,12 +1540,29 @@ async function bringBackTaskAgent(context: IpcContext, projectId: string, task: 
     const lane = workingColumn(current.swimlane_id);
     if (current.archived_at || !lane) return { kind: 'skip' as const };
     const latest = new SessionRepository(getProjectDb(projectId)).getLatestForTask(task.id);
-    if (isTaskPaused(context.sessionManager.listSessions(), task.id) || latest?.status === 'suspended') return { kind: 'resume' as const };
+    const taskSessions = context.sessionManager.listSessions().filter((session) => session.taskId === task.id);
+    const pausedSessionId = taskSessionStatesOf(taskSessions).pausedSessionIdByTaskId.get(task.id);
     // The column's own auto_spawn, through the task's Board Profile, as the
-    // start below reads it, so a column that starts no agent is not counted.
+    // start below reads it. A column that starts an agent resumes a suspended
+    // session or starts one. One that does not brings back only what a pause stopped.
     const projectPath = context.projectRepo.getById(projectId)?.path ?? null;
-    if (!applyProfileToLane(lane, loadTaskProfile(context, current, projectPath))?.auto_spawn) return { kind: 'skip' as const };
-    return { kind: 'start' as const, laneId: lane.id };
+    if (applyProfileToLane(lane, loadTaskProfile(context, current, projectPath))?.auto_spawn) {
+      return pausedSessionId !== undefined || latest?.status === 'suspended'
+        ? { kind: 'resume' as const }
+        : { kind: 'start' as const, laneId: lane.id };
+    }
+    // A column that starts no agent, such as a human gate. The move into it suspends
+    // the card's session too (#1345), so only one a pause stopped comes back. A
+    // suspended record says which.
+    if (latest?.status === 'suspended') return { kind: isHeldPause(latest) ? 'resume' as const : 'skip' as const };
+    // Otherwise the registry row says, as after a Pause that came before the agent's
+    // session id was captured. There is no conversation to go back to then, so a
+    // session from before the card came here stays down: its Resume would open a
+    // fresh agent. The move also leaves the row of a kept start it ended (`endKeptFreshStart`).
+    const pausedBy = taskSessions.find((session) => session.id === pausedSessionId)?.suspendedBy;
+    const enteredAt = new TaskMoveRepository(getProjectDb(projectId)).visitStartedAt(task.id, lane.id);
+    const startedBeforeEntry = Boolean(latest && enteredAt && latest.started_at < enteredAt);
+    return { kind: isHeldPauseSource(pausedBy) && !startedBeforeEntry ? 'resume' as const : 'skip' as const };
   });
   switch (decision.kind) {
     case 'live':
@@ -1554,8 +1574,8 @@ async function bringBackTaskAgent(context: IpcContext, projectId: string, task: 
     case 'skip':
       return 'skipped';
     case 'resume': {
-      // In any column, an auto_spawn=false one included: an agent a person
-      // resumed in a human gate, which the Pause then stopped, comes back too.
+      // An auto_spawn=false column included, for an agent a pause stopped: one a
+      // person resumed in a human gate comes back there.
       // The phone's failure hook, since nobody awaits this resume's rejection
       // in a toast: a failed one shows the desktop's spawn-blocked notice.
       try {

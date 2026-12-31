@@ -133,7 +133,7 @@ import { AGENT_START_CEILING_MS } from '../../src/main/pty/lifecycle/agent-outpu
 import { PTY_HOST_LOST_EXIT_CODE } from '../../src/main/pty/host/pty-host-client';
 import type { ManagedSession } from '../../src/main/pty/session-registry';
 import type { SessionIdCaptureSource } from '../../src/main/pty/lifecycle/session-id-manager';
-import { PromptReason, type AgentParser } from '../../src/shared/types';
+import { IdleReason, PromptReason, type AgentParser } from '../../src/shared/types';
 import type { ProcessInfo } from '../../src/main/activity-engine/background-shell/process-tree';
 import type { HostProcessInfo } from '../../src/main/pty/host/protocol';
 
@@ -284,6 +284,93 @@ describe('SessionManager agent-absence wiring', () => {
       const left = manager.hasAgentLeft('session-1');
       await vi.advanceTimersByTimeAsync(10_000);
       expect(await left).toBe(true);
+    });
+
+    // A line that runs past the grace starts its agent then, so one look would find none yet.
+    it('still waits for that process past the grace, while the launch is inside its bound', async () => {
+      vi.useFakeTimers();
+      seedSession({ startedAt: insideStartBound(), agentHookObservedAt: Date.now(), agentOutputAt: Date.now() });
+      answer([SHELL]);
+      const left = manager.hasAgentLeft('session-1');
+      await vi.advanceTimersByTimeAsync(1_000);
+      answer([SHELL, CLI]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await left).toBe(false);
+    });
+  });
+
+  // The Design agent's start asks this when its agent looks gone, so a slow shell is not taken for
+  // an agent that exited (DESKTOP-4Z).
+  describe('awaitLateLaunchLine, asked when an agent looks gone as it starts', () => {
+    const signal = new AbortController().signal;
+
+    it('answers true once the shell runs the line, however late inside the bound', async () => {
+      vi.useFakeTimers();
+      const session = seedSession({ startedAt: new Date().toISOString(), agentHookObservedAt: Date.now() });
+      expect(manager.isLaunchLinePending('session-1')).toBe(true);
+      const ran = manager.awaitLateLaunchLine('session-1', signal);
+      await vi.advanceTimersByTimeAsync(60_000);
+      session.agentOutputAt = Date.now();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await ran).toBe(true);
+      expect(manager.isLaunchLinePending('session-1')).toBe(false);
+    });
+
+    it('answers false at the bound for a line that never ran', async () => {
+      vi.useFakeTimers();
+      seedSession({ startedAt: new Date().toISOString() });
+      const settled = vi.fn();
+      const ran = manager.awaitLateLaunchLine('session-1', signal).then((answer) => { settled(); return answer; });
+      await vi.advanceTimersByTimeAsync(AGENT_START_CEILING_MS - 1_000);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await ran).toBe(false);
+    });
+
+    it.each<{ label: string; overrides: Partial<ManagedSession>; answer: boolean }>([
+      { label: 'whose line already ran', overrides: { agentOutputAt: 1 }, answer: true },
+      { label: 'whose agent showed a sign of its own', overrides: { agentOwnEventAt: 1 }, answer: true },
+      { label: 'whose output named why it failed', overrides: { launchFailureIdentifiedAt: 1 }, answer: false },
+      { label: 'whose shell is gone', overrides: { pty: null }, answer: false },
+      { label: 'that has exited', overrides: { status: 'exited' }, answer: false },
+      { label: 'past its bound', overrides: { startedAt: new Date(Date.now() - (AGENT_START_CEILING_MS + 1)).toISOString() }, answer: false },
+    ])('answers $answer at once for a launch $label', async ({ overrides, answer }) => {
+      seedSession({ startedAt: new Date().toISOString(), ...overrides });
+      expect(manager.isLaunchLinePending('session-1')).toBe(false);
+      expect(await manager.awaitLateLaunchLine('session-1', signal)).toBe(answer);
+    });
+
+    it('answers true when the agent shows a sign of its own mid-wait, its line never seen', async () => {
+      vi.useFakeTimers();
+      const session = seedSession({ startedAt: new Date().toISOString() });
+      const ran = manager.awaitLateLaunchLine('session-1', signal);
+      await vi.advanceTimersByTimeAsync(1_000);
+      sendAgentEvent('tool_start');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await ran).toBe(true);
+      expect(session.agentOutputAt).toBeUndefined();
+    });
+
+    // The line and the exit land between two polls, so only the status check can answer false.
+    it('answers false when the session exits mid-wait', async () => {
+      vi.useFakeTimers();
+      const session = seedSession({ startedAt: new Date().toISOString() });
+      const ran = manager.awaitLateLaunchLine('session-1', signal);
+      await vi.advanceTimersByTimeAsync(1_000);
+      session.agentOutputAt = Date.now();
+      session.status = 'exited';
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await ran).toBe(false);
+    });
+
+    it('stops waiting when the start is called off', async () => {
+      vi.useFakeTimers();
+      seedSession({ startedAt: new Date().toISOString() });
+      const calledOff = new AbortController();
+      const ran = manager.awaitLateLaunchLine('session-1', calledOff.signal);
+      calledOff.abort();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await ran).toBe(false);
     });
   });
 
@@ -1116,7 +1203,7 @@ describe('SessionManager agent-absence wiring', () => {
     it.each([
       { label: 'a retry, which is never retried', overrides: { startPath: 'retry' as const } },
       { label: 'a late start hook', overrides: { agentStartObservedAt: 1 } },
-      { label: 'any other hook', overrides: { agentHookObservedAt: 1 } },
+      { label: 'any other hook', overrides: { agentHookObservedAt: 1, agentOwnEventAt: 1 } },
       { label: 'a first frame', overrides: { altScreenEnteredAt: 1 } },
       { label: 'a session id the agent gave', overrides: { agentIdReportedAt: 1 } },
       { label: 'an adapter whose silence proves nothing', overrides: { reportsAgentStart: false } },
@@ -1317,6 +1404,63 @@ describe('SessionManager agent-absence wiring', () => {
       expect(manager.agentNeverRan('session-1')).toBe(false);
     });
 
+    // Sentry DESKTOP-7D: the line ran, the launch ended, and its agent never
+    // showed. The launch alone cannot say no conversation exists, so it asks.
+    describe('whose line ran and whose agent never showed', () => {
+      const LINE_RAN = {
+        ...MINTED, firstOutputAt: Date.now(), agentOutputAt: Date.now(), reportsAgentStart: true, hooksRunNode: true, nodeOnPathAtSpawn: 'yes' as const,
+        startedAt: new Date(Date.now() - 39_000).toISOString(),
+      };
+
+      function unseen(): ReturnType<typeof vi.fn> {
+        const listener = vi.fn();
+        manager.on('launch-ended-agent-unseen', listener);
+        return listener;
+      }
+
+      it.each([{ intentional: true }, { intentional: false }])('is announced apart, to be checked on disk (intentional $intentional)', ({ intentional }) => {
+        const neverRan = announced();
+        const listener = unseen();
+        ended(seedSession(LINE_RAN), { intentional });
+        expect(listener.mock.calls).toEqual([['session-1', 'project-1', 'task-1']]);
+        expect(neverRan).not.toHaveBeenCalled();
+        // The quit's own test does not widen: it has no time to look at the disk.
+        expect(manager.agentNeverRan('session-1')).toBe(false);
+      });
+
+      it.each([
+        { label: 'a node only the login shell finds', overrides: { nodeOnPathAtSpawn: 'login_shell' as const } },
+        { label: 'an adapter whose hooks need no node', overrides: { hooksRunNode: undefined, nodeOnPathAtSpawn: 'no' as const } },
+      ])('is announced for $label', ({ overrides }) => {
+        const listener = unseen();
+        ended(seedSession({ ...LINE_RAN, ...overrides }), { intentional: true });
+        expect(listener.mock.calls).toEqual([['session-1', 'project-1', 'task-1']]);
+      });
+
+      it.each([
+        { label: 'a resume', overrides: { mintedAgentSessionId: false } },
+        { label: 'an agent that started', overrides: { agentStartObservedAt: Date.now() } },
+        { label: 'an adapter whose silence proves nothing', overrides: { reportsAgentStart: false } },
+        { label: 'a session a person typed into', overrides: { hasUserInput: true } },
+        { label: 'hooks that had no node to run', overrides: { nodeOnPathAtSpawn: 'no' as const } },
+        { label: 'hooks whose node is not known', overrides: { nodeOnPathAtSpawn: 'unknown' as const } },
+        { label: 'a launch past its start bound', overrides: { startedAt: new Date(Date.now() - 60 * 60_000).toISOString() } },
+        { label: 'a launch on an SSH host', overrides: { hostId: 'host-1' } },
+        { label: 'a Command Terminal', overrides: { transient: true } },
+      ])('is not announced for $label', ({ overrides }) => {
+        const listener = unseen();
+        ended(seedSession({ ...LINE_RAN, ...overrides }), { intentional: true });
+        expect(listener).not.toHaveBeenCalled();
+      });
+
+      it('is not announced during a quit', () => {
+        shutdown.active = true;
+        const listener = unseen();
+        ended(seedSession(LINE_RAN), { intentional: true });
+        expect(listener).not.toHaveBeenCalled();
+      });
+    });
+
     it('is not announced for a session hidden until adopted', () => {
       const listener = announced();
       const session = seedSession(MINTED);
@@ -1434,6 +1578,73 @@ describe('SessionManager agent-absence wiring', () => {
     });
   });
 
+  // Sentry DESKTOP-7D: a skipped retry sent nothing.
+  describe('what became of a retry', () => {
+    beforeEach(() => {
+      reportHandledError.mockClear();
+    });
+
+    async function sent(): Promise<unknown[][]> {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return reportHandledError.mock.calls as unknown[][];
+    }
+
+    it('goes as a warning of its own, with the launch\'s tags and what its output read', async () => {
+      seedSession({ reportsAgentStart: true, launchOutputRead: Promise.resolve('conversation_missing') });
+      manager.launchRetryReporter('session-1')('resume_miss');
+
+      const calls = await sent();
+      expect(calls).toHaveLength(1);
+      const [error, tags, , fingerprint, level] = calls[0];
+      expect((error as Error).name).toBe('AgentLaunchRetryOutcomeError');
+      expect(tags).toMatchObject({ stage: 'retry_outcome', retry: 'resume_miss', output_class: 'conversation_missing', attempt: '1', shell: 'pwsh' });
+      expect(fingerprint).toEqual(['agent-launch', 'retry_outcome', 'resume_miss']);
+      expect(level).toBe('warning');
+    });
+
+    it('still goes once the row has left the registry, and after the launch\'s own report', async () => {
+      const session = seedSession({ reportsAgentStart: true, launchFailureNoted: true });
+      const note = manager.launchRetryReporter('session-1');
+      (manager as unknown as { registry: { delete(id: string): void } }).registry.delete('session-1');
+      note('made');
+      expect(await sent()).toHaveLength(1);
+      expect(session.launchFailureNoted).toBe(true);
+    });
+
+    it('sends each word once a run, so one word never hides another', async () => {
+      seedSession({ reportsAgentStart: true });
+      const note = manager.launchRetryReporter('session-1');
+      note('not_allowed');
+      note('not_allowed');
+      note('made');
+      expect((await sent()).map(([, tags]) => (tags as Record<string, string>).retry)).toEqual(['not_allowed', 'made']);
+    });
+
+    it.each(['login_required', 'bad_configuration'] as const)('sends nothing for the user\'s own setup (%s), as its launch report does not', async (outputClass) => {
+      seedSession({ reportsAgentStart: true, launchOutputRead: Promise.resolve(outputClass) });
+      manager.launchRetryReporter('session-1')('not_allowed');
+      expect(await sent()).toHaveLength(0);
+    });
+
+    it('sends nothing during a quit, or for a session it does not know', async () => {
+      seedSession({ reportsAgentStart: true });
+      manager.launchRetryReporter('no-such-session')('made');
+      const note = manager.launchRetryReporter('session-1');
+      shutdown.active = true;
+      note('made');
+      expect(await sent()).toHaveLength(0);
+    });
+
+    // DESKTOP-7D itself: the CLI ran and said why it ended, so no retry was ever weighed.
+    it('reads not_considered on a CLI that named its own failure', async () => {
+      seedSession({ reportsAgentStart: true, agentStartObservedAt: Date.now() });
+      manager.noteAgentExitedAtStart('session-1');
+      const calls = await sent();
+      expect(calls).toHaveLength(1);
+      expect(calls[0][1]).toMatchObject({ stage: 'agent_exited', retry: 'not_considered' });
+    });
+  });
+
   // The session-id report's `prompt_seen` reads this stamp off the row.
   describe('a prompt the agent took', () => {
     it('stamps the first Prompt event on the row, and keeps that first time', () => {
@@ -1495,6 +1706,20 @@ describe('SessionManager agent-absence wiring', () => {
       expect(reportHandledError).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
       expect(reportHandledError).toHaveBeenCalledTimes(1);
+    });
+
+    // Red-green: report at the ceiling whatever `agentOutputAt` says and this fails.
+    it('waits out the grace of a line the shell ran late, then reports once', () => {
+      sweep.available = false;
+      const session = seedSession({ reportsAgentStart: true, startedAt: new Date().toISOString() });
+      armCheck();
+      vi.advanceTimersByTime(100_000);
+      session.agentOutputAt = Date.now();
+      vi.advanceTimersByTime(59_999);
+      expect(reportHandledError).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(reportHandledError).toHaveBeenCalledTimes(1);
+      expect(reportHandledError.mock.calls[0][1]).toMatchObject({ stage: 'never_started', judge: 'timer' });
     });
 
     it('reports a WSL shell, which the sweep never judges', () => {
@@ -1955,12 +2180,222 @@ describe('SessionManager agent-absence wiring', () => {
       expect(read).not.toHaveBeenCalled();
       expect(requestAgentAbsenceCheck).not.toHaveBeenCalled();
     });
+
+    // Sentry DESKTOP-4Z on 0.75.0: a slow Windows PowerShell printed at 5 s, the PTY tracker's
+    // silence idle landed 3 s later, and the sweep took that for an agent that ran. It ended the
+    // launch at 33 s with the typed line still waiting in the shell.
+    describe('a launch whose only sign is a stand-in the shell\'s own output made (DESKTOP-4Z)', () => {
+      const SILENCE_IDLE = { standIn: 'the silence idle', type: 'idle', detail: IdleReason.Silence };
+      const OUTPUT_PROMPT = { standIn: 'the first-output prompt', type: 'prompt', detail: PromptReason.PtyActivity };
+      const standIns = [SILENCE_IDLE, OUTPUT_PROMPT];
+      const pastBound = (): string => new Date(Date.now() - (AGENT_START_CEILING_MS + 1)).toISOString();
+
+      /** Past the grace, short of the bound, with shell output, one stand-in and no line run. */
+      function seedStandInOnly(overrides: Partial<ManagedSession> = {}, { type, detail } = SILENCE_IDLE): ManagedSession {
+        const session = seedSession({ startedAt: insideStartBound(), firstOutputAt: Date.now() - (SPAWN_GRACE_MS + 3_000), ...overrides });
+        sendAgentEvent(type, session.id, detail);
+        // The bug's shape: the stamp every event sets is there, and nothing of the agent's own.
+        expect(session.agentHookObservedAt).toEqual(expect.any(Number));
+        expect(session.agentOwnEventAt).toBeUndefined();
+        return session;
+      }
+
+      it.each(standIns)('is not judged at the grace on $standIn', (standIn) => {
+        const session = seedStandInOnly({}, standIn);
+
+        expect(isCandidate()).toBe(false);
+        retire();
+
+        expect(session.status).toBe('running');
+        expect(killedPtys).toEqual([]);
+      });
+
+      it.each(standIns)('does not end a Command Terminal at the grace on $standIn', (standIn) => {
+        seedStandInOnly({ transient: true }, standIn);
+
+        expect(isCandidate()).toBe(false);
+        retire();
+
+        expect(killedPtys).toEqual([]);
+      });
+
+      it('is still not judged once the shell has run the line, which makes the stand-in no more the agent\'s', () => {
+        seedStandInOnly({ agentOutputAt: Date.now() - 1_000 });
+        expect(isCandidate()).toBe(false);
+      });
+
+      it.each<{ sign: string; show: (session: ManagedSession) => void }>([
+        { sign: 'an alt screen', show: (session) => { session.altScreenEnteredAt = Date.now(); } },
+        { sign: 'an event of its own', show: () => sendAgentEvent('tool_start') },
+        { sign: 'a session id of its own', show: (session) => { session.agentIdReportedAt = Date.now(); } },
+        { sign: 'nothing, past its bound', show: (session) => { session.startedAt = pastBound(); } },
+      ])('is judged once it shows $sign', ({ show }) => {
+        const session = seedStandInOnly();
+        expect(isCandidate()).toBe(false);
+        show(session);
+        expect(isCandidate()).toBe(true);
+      });
+
+      it('has its output read at the grace, and is judged then when that names a cause', async () => {
+        const session = seedStandInOnly();
+        vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue('$ agy\r\nzsh: no such file or directory: /opt/agy\r\n$ ');
+
+        outputSeen();
+
+        await vi.waitFor(() => expect(requestAgentAbsenceCheck).toHaveBeenCalledWith('session-1'));
+        expect(session.launchFailureIdentifiedBy).toBe('named_cause');
+        expect(isCandidate()).toBe(true);
+      });
+
+      it.each([
+        { order: 'after its bound was armed', standInFirst: false },
+        { order: 'before its bound was armed', standInFirst: true },
+      ])('gets both looks when the stand-in lands $order', async ({ standInFirst }) => {
+        vi.useFakeTimers();
+        seedSession({ startedAt: new Date().toISOString(), firstOutputAt: Date.now() });
+        const read = vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue('PS C:\\project> ');
+
+        if (standInFirst) sendAgentEvent('idle', 'session-1', IdleReason.Silence);
+        armStartBound();
+        if (!standInFirst) sendAgentEvent('idle', 'session-1', IdleReason.Silence);
+
+        await vi.advanceTimersByTimeAsync(SPAWN_GRACE_MS);
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(requestAgentAbsenceCheck).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(AGENT_START_CEILING_MS - SPAWN_GRACE_MS);
+        expect(requestAgentAbsenceCheck).toHaveBeenCalledWith('session-1');
+        expect(isCandidate()).toBe(true);
+      });
+
+      it('exits at its bound, with no pause, for an adapter whose silence proves nothing', () => {
+        const neverStarted = vi.fn();
+        manager.on('agent-never-started', neverStarted);
+        const session = seedStandInOnly({ startedAt: pastBound() });
+
+        retire();
+
+        expect(neverStarted).not.toHaveBeenCalled();
+        expect(session.status).toBe('exited');
+      });
+
+      // Droid reports its start and is read from its terminal output too, so it gets stand-ins.
+      it('pauses at its bound for an adapter that reports its start, as a silent launch does', async () => {
+        const neverStarted = vi.fn();
+        manager.on('agent-never-started', neverStarted);
+        vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue('PS C:\\project> ');
+        const session = seedStandInOnly({ reportsAgentStart: true, startedAt: pastBound() });
+
+        retire();
+
+        expect(neverStarted).toHaveBeenCalledTimes(1);
+        expect(session.status).toBe('running');
+        expect(killedPtys).toEqual([]);
+        // The report waits for its own read of the output.
+        await vi.waitFor(() => expect(reportHandledError).toHaveBeenCalledTimes(1));
+        expect(reportHandledError.mock.calls[0][1]).toMatchObject({ stage: 'never_started' });
+      });
+
+      function hostEvent(event: { type: 'agentOutput'; sessionId: string } | { type: 'altScreen'; sessionId: string; inAltScreen: boolean }): void {
+        (manager as unknown as { handleHostEvent(received: typeof event): void }).handleHostEvent(event);
+      }
+
+      it.each<{ by: string; show: () => void }>([
+        { by: 'the shell running the line', show: () => hostEvent({ type: 'agentOutput', sessionId: 'session-1' }) },
+        { by: 'an alt screen', show: () => hostEvent({ type: 'altScreen', sessionId: 'session-1', inAltScreen: true }) },
+      ])('counts no agent as run on a stand-in until $by, and says so once', ({ show }) => {
+        const agentRan = vi.fn();
+        manager.on('agent-ran', agentRan);
+        seedStandInOnly({ reportsAgentStart: true });
+
+        expect(agentRan).not.toHaveBeenCalled();
+        expect(manager.agentStartPending('session-1')).toBe(true);
+        expect(manager.automatedKeysBlocker('session-1')).toBe('the agent has not shown it started');
+
+        show();
+        expect(agentRan).toHaveBeenCalledExactlyOnceWith('session-1');
+        expect(manager.agentStartPending('session-1')).toBe(false);
+        expect(manager.automatedKeysBlocker('session-1')).toBeNull();
+
+        show();
+        sendAgentEvent('session_start');
+        expect(agentRan).toHaveBeenCalledTimes(1);
+      });
+
+      // With no stand-in, the line running is the shell's doing alone.
+      it('counts no agent as run when the shell runs the line and nothing else has shown', async () => {
+        const agentRan = vi.fn();
+        manager.on('agent-ran', agentRan);
+        const session = seedSession({ reportsAgentStart: true, startPath: 'board', startedAt: insideStartBound() });
+
+        hostEvent({ type: 'agentOutput', sessionId: 'session-1' });
+
+        expect(session.agentOutputAt).toEqual(expect.any(Number));
+        expect(agentRan).not.toHaveBeenCalled();
+        expect(manager.agentStartPending('session-1')).toBe(true);
+        expect(await manager.mayRetryLaunch('session-1')).toBe(true);
+      });
+
+      // The order a healthy shell gives: the line runs, then the tracker makes its stand-in.
+      it('counts a stand-in as the agent running once the shell has run the line', () => {
+        const agentRan = vi.fn();
+        manager.on('agent-ran', agentRan);
+        seedSession({ reportsAgentStart: true, startedAt: insideStartBound() });
+        hostEvent({ type: 'agentOutput', sessionId: 'session-1' });
+        expect(agentRan).not.toHaveBeenCalled();
+
+        sendAgentEvent('idle', 'session-1', IdleReason.Silence);
+
+        expect(agentRan).toHaveBeenCalledExactlyOnceWith('session-1');
+        expect(manager.agentStartPending('session-1')).toBe(false);
+      });
+
+      it('counts a stand-in at once for an adapter whose silence proves nothing', () => {
+        const agentRan = vi.fn();
+        manager.on('agent-ran', agentRan);
+        seedStandInOnly({ reportsAgentStart: false });
+        expect(agentRan).toHaveBeenCalledExactlyOnceWith('session-1');
+      });
+
+      it('reports no recovery for a retry on a stand-in alone, and does on its first real hook', () => {
+        seedStandInOnly({ reportsAgentStart: true, startPath: 'retry' });
+        expect(reportHandledError).not.toHaveBeenCalled();
+
+        sendAgentEvent('session_start');
+        expect(reportHandledError).toHaveBeenCalledTimes(1);
+        expect((reportHandledError.mock.calls[0][0] as Error).name).toBe('AgentLaunchRecoveredError');
+      });
+
+      // The call takes the session's one launch report even when it sends nothing, and a launch
+      // with a stand-in still owes its session-id answer.
+      it.each([
+        { label: 'keeps', sign: 'only a stand-in', standIn: true, taken: undefined },
+        { label: 'takes', sign: 'no sign at all', standIn: false, taken: true },
+      ])('$label the launch report when it retires an adapter whose silence proves nothing, with $sign', ({ standIn, taken }) => {
+        const overrides: Partial<ManagedSession> = { reportsAgentStart: false, startedAt: pastBound() };
+        const session = standIn ? seedStandInOnly(overrides) : seedSession(overrides);
+        vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue('PS C:\\project> ');
+
+        retire();
+
+        expect(session.status).toBe('exited');
+        expect(session.launchFailureNoted).toBe(taken);
+      });
+
+      it.each([
+        { label: 'its line was not seen to run', overrides: { reportsAgentStart: true }, retries: true },
+        { label: 'its line ran, so its prompt may have', overrides: { reportsAgentStart: true, agentOutputAt: 1 }, retries: false },
+        { label: 'its adapter\'s silence proves nothing', overrides: { reportsAgentStart: false }, retries: false },
+      ])('answers the one retry with $retries when $label', async ({ overrides, retries }) => {
+        seedStandInOnly({ startPath: 'board', ...overrides });
+        expect(await manager.mayRetryLaunch('session-1')).toBe(retries);
+      });
+    });
   });
 
   describe('a launch on an SSH host, whose PTY has no pid here (DESKTOP-4Y)', () => {
     /**
-     * The watcher never registers a host session (`getSessionRootPid` has no
-     * pid to give it), so a request for the sweep to look goes nowhere. A host
+     * The watcher has no process tree for a host session (`getSessionRootPid`
+     * answers null for it), so a request for the sweep to look goes nowhere. A host
      * launch is judged at the grace on its output alone, and only when that
      * output names a cause.
      */
@@ -2019,6 +2454,20 @@ describe('SessionManager agent-absence wiring', () => {
       expect(requestAgentAbsenceCheck).not.toHaveBeenCalled();
       expect(reportHandledError).toHaveBeenCalledTimes(1);
       expect(reportHandledError.mock.calls[0][1]).toMatchObject({ stage: 'never_started' });
+    });
+
+    // The start bound reads this launch's output, so its retirement has to follow (DESKTOP-4Z).
+    it('pauses a launch whose only sign is a stand-in when its output names a cause', async () => {
+      const neverStarted = vi.fn();
+      manager.on('agent-never-started', neverStarted);
+      const session = seedHostResume();
+      sendAgentEvent('idle', 'session-1', IdleReason.Silence);
+      expect(session.agentHookObservedAt).toEqual(expect.any(Number));
+      vi.spyOn(manager, 'getLaunchOutput').mockResolvedValue(MISSING_CONVERSATION_OUTPUT);
+
+      outputSeen();
+
+      await vi.waitFor(() => expect(neverStarted).toHaveBeenCalledTimes(1));
     });
 
     it('retires the row when nothing takes the pause, so the task is not left running', async () => {
@@ -2155,6 +2604,14 @@ describe('SessionManager agent-absence wiring', () => {
 
         it('judges the prompt back when nothing else holds it, so the cases below are not vacuous', () => {
           const session = seedHostLaunch();
+          session.launchOutputSeen = { outputClass: 'other', detailTags: { other_from: 'agent_exited' } };
+          expect(judgesPromptBack(session, PROMPT_BACK)).toBe(true);
+        });
+
+        it('judges it for a launch whose only sign is a stand-in, which the shell\'s output makes', () => {
+          const session = seedHostLaunch();
+          sendAgentEvent('idle', 'session-1', IdleReason.Silence);
+          expect(session.agentHookObservedAt).toEqual(expect.any(Number));
           session.launchOutputSeen = { outputClass: 'other', detailTags: { other_from: 'agent_exited' } };
           expect(judgesPromptBack(session, PROMPT_BACK)).toBe(true);
         });
@@ -2512,7 +2969,7 @@ describe('SessionManager agent-absence wiring', () => {
     it('judges a workflow\'s own agent like a task\'s: past its grace once a hook shows it ran', () => {
       // Transient too, but no Command Terminal. The start bound covers every
       // launch, so a hook is what lets it be judged short of the ceiling.
-      seedSession({ transient: true, workflowId: 'workflow-1', taskId: 'workflow-1', startedAt: insideStartBound(), agentHookObservedAt: Date.now() });
+      seedSession({ transient: true, workflowId: 'workflow-1', taskId: 'workflow-1', startedAt: insideStartBound(), agentHookObservedAt: Date.now(), agentOwnEventAt: Date.now() });
       expect(isCandidate()).toBe(true);
     });
 
@@ -2961,8 +3418,8 @@ describe('SessionManager agent-absence wiring', () => {
     });
 
     it('ends a terminal on an SSH host through the settle, as the sweep has no tree for its PTY', () => {
-      // A host PTY has no pid here, so the watcher never registers it and a
-      // request for the sweep to look would go nowhere (DESKTOP-4Y).
+      // A host PTY has no pid here, so the watcher has no process tree for it
+      // and a request for the sweep to look would go nowhere (DESKTOP-4Y).
       vi.useFakeTimers();
       let hostKills = 0;
       seedMatureTerminal({

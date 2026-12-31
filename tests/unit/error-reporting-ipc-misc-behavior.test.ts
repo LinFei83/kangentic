@@ -250,6 +250,19 @@ describe('project relocate', () => {
     expectOnlyStepReport('relocate', 'worktree_repair');
   });
 
+  it('reports no worktree repair that git never ran for want of the Xcode license', async () => {
+    const harness = makeHarness();
+    harness.isGit = true;
+    harness.runGit = async () => {
+      throw new Error("git worktree repair /mock/task exited with code 69: You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license'.");
+    };
+
+    const result = await runRelocate(harness);
+
+    expect(result.project.path).toBe(NEW_PATH);
+    expect(stepReports()).toEqual([]);
+  });
+
   it('reports an agent adapter whose relocate hook fails and still relocates', async () => {
     const harness = makeHarness();
     harness.adapterRelocate = async () => { throw defect(); };
@@ -363,7 +376,7 @@ describe('Command Terminal browser cleanup', () => {
     };
     installMocks({
       '../../src/main/shell-pane/shell-pane-service': () => ({ endCommandTerminalShellPane: harness.endShellPane }),
-      '../../src/main/browser/browser-pane-registry': () => ({ browserPaneRegistry: { getByTaskId: harness.getByTaskId, markDeliberateClose: vi.fn() } }),
+      '../../src/main/browser/browser-pane-registry': () => ({ browserPaneRegistry: { getByTaskId: harness.getByTaskId, markDeliberateClose: vi.fn(), forgetIdleClose: vi.fn() } }),
       '../../src/main/browser/browser-lane-manager': () => ({ destroyLanesForTask: harness.destroyLanesForTask }),
       '../../src/main/browser/browser-url-store': () => ({ browserUrlStore: { clear: harness.clearUrl } }),
       '../../src/main/browser/command-terminal-browser-store': () => ({ commandTerminalBrowserStore: { clear: vi.fn() } }),
@@ -652,11 +665,22 @@ describe('System handlers', () => {
     expect(reportHandledError).not.toHaveBeenCalled();
   });
 
-  it('reports a branch list that throws and opens the base branch picker empty', async () => {
+  /** What the branch list rejects with, for the picker to show. */
+  async function branchListRefusal(handlers: Map<string, CapturedHandler>): Promise<Error> {
+    const { RefusalError } = await import('../../src/shared/error-reporting/refusal');
+    const rejection = await Promise.resolve(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(rejection).toBeInstanceOf(RefusalError);
+    return rejection as Error;
+  }
+
+  it('reports a branch list that throws a defect and opens the base branch picker empty', async () => {
     const projectFolder = makeTemporaryFolder('kangentic-branches-');
     installMocks({
       '../../src/main/git/worktree-manager': () => ({
-        WorktreeManager: class { listBranchChoices() { return Promise.reject(defect()); } static withGitLock = vi.fn(); },
+        WorktreeManager: class { async listBranchChoices() { throw defect(); } static withGitLock = vi.fn(); },
       }),
       '../../src/main/git/git-checks': () => ({ isGitRepo: vi.fn(() => true), isProjectGitRepo: vi.fn(() => true) }),
     });
@@ -665,26 +689,24 @@ describe('System handlers', () => {
     await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
 
     expectOnlyStepReport('system', 'branch_list');
+    expect(reportHandledError.mock.calls[0][4]).toBe('error');
   });
 
-  // Sentry DESKTOP-67: in a folder another user owns (a project inside a WSL distro, from
-  // Git for Windows) git refuses every command. The picker opened empty with no reason.
-  it('reports nothing for a folder git does not trust, and rejects with git\'s own refusal for the picker', async () => {
+  // Sentry DESKTOP-67: whether a failure is reported and whether the picker shows it are two
+  // decisions. The Xcode wording is unproven for our events, so an exit 69 in other words still
+  // reports, and the user still reads what git said.
+  it.each([
+    ['an exit 69 in words nothing here knows', 69, `xcrun: ${USER_TEXT}\n`, { git_cause: 'other', git_stderr: 'other_text', exit_code: '69' }],
+    ['a git launcher that failed', 1, 'error launching git: The system cannot find the path specified.\r\n', { git_cause: 'launcher_failed', exit_code: '1' }],
+    ['a config file git cannot parse', 128, 'fatal: bad config line 10 in file .git/config\n', { git_cause: 'bad_config', exit_code: '128' }],
+  ])('reports %s, and still rejects with git\'s own text for the picker', async (_label, exitCode, stderr, tags) => {
     const projectFolder = makeTemporaryFolder('kangentic-branches-');
-    const stderr = [
-      "fatal: detected dubious ownership in repository at '//wsl.localhost/Ubuntu/home/dev/project'",
-      'To add an exception for this directory, call:',
-      '',
-      "\tgit config --global --add safe.directory '%(prefix)///wsl.localhost/Ubuntu/home/dev/project'",
-      '',
-    ].join('\n');
     installMocks({
       '../../src/main/git/worktree-manager': () => ({
         WorktreeManager: class {
           async listBranchChoices(): Promise<never> {
-            // Imported at call time, so the class is the one the handler checks against.
             const { GitCommandError } = await import('../../src/main/git/git-command-error');
-            throw new GitCommandError({ stdout: `${USER_TEXT}\n`, stderr, exitCode: 128 });
+            throw new GitCommandError({ stdout: 'FILE TEXT\n', stderr, exitCode, args: ['branch', '-r'] });
           }
           static withGitLock = vi.fn();
         },
@@ -692,17 +714,48 @@ describe('System handlers', () => {
       '../../src/main/git/git-checks': () => ({ isGitRepo: vi.fn(() => true), isProjectGitRepo: vi.fn(() => true) }),
     });
     const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
-    const { RefusalError } = await import('../../src/shared/error-reporting/refusal');
 
-    const rejection = await Promise.resolve(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).then(
-      () => null,
-      (error: unknown) => error,
-    );
+    expect((await branchListRefusal(handlers)).message).toBe(stderr.trim());
 
-    expect(rejection).toBeInstanceOf(RefusalError);
-    expect((rejection as Error).message).toBe(stderr.trim());
+    expectOnlyStepReport('system', 'branch_list', 'GitCommandError');
+    expect(reportHandledError.mock.calls[0][4]).toBe('error');
+    expect(stepReports()[0].tags).toMatchObject({ git_subcommand: 'branch', ...tags });
+  });
+
+  // Sentry DESKTOP-67: in a folder another user owns (a project inside a WSL distro, from
+  // Git for Windows) git refuses every command. The picker opened empty with no reason.
+  // On a Mac whose Xcode license is not accepted, git refuses every command everywhere.
+  it.each([
+    ['a folder git does not trust', 128, [
+      "fatal: detected dubious ownership in repository at '//wsl.localhost/Ubuntu/home/dev/project'",
+      'To add an exception for this directory, call:',
+      '',
+      "\tgit config --global --add safe.directory '%(prefix)///wsl.localhost/Ubuntu/home/dev/project'",
+      '',
+    ].join('\n')],
+    ['an Xcode license nobody accepted', 69, "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' from within a Terminal window to review and agree to the Xcode and Apple SDKs license.\n"],
+  ])('reports nothing for %s, and rejects with git\'s own refusal for the picker', async (_label, exitCode, stderr) => {
+    const projectFolder = makeTemporaryFolder('kangentic-branches-');
+    installMocks({
+      '../../src/main/git/worktree-manager': () => ({
+        WorktreeManager: class {
+          async listBranchChoices(): Promise<never> {
+            // Imported at call time, so the class is the one the handler checks against.
+            const { GitCommandError } = await import('../../src/main/git/git-command-error');
+            throw new GitCommandError({ stdout: `${USER_TEXT}\n`, stderr, exitCode });
+          }
+          static withGitLock = vi.fn();
+        },
+      }),
+      '../../src/main/git/git-checks': () => ({ isGitRepo: vi.fn(() => true), isProjectGitRepo: vi.fn(() => true) }),
+    });
+    const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
+
+    const refusal = await branchListRefusal(handlers);
+
+    expect(refusal.message).toBe(stderr.trim());
     // git's stderr only: stdout, which can hold file text, never rides along.
-    expect((rejection as Error).message).not.toContain(USER_TEXT);
+    expect(refusal.message).not.toContain(USER_TEXT);
     expect(reportHandledError).not.toHaveBeenCalled();
   });
 
@@ -740,10 +793,27 @@ describe('System handlers', () => {
     };
     setRemoteGitResolver((directory) => (directory === projectFolder ? (runner as RemoteGitRunner) : null));
     try {
-      await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
+      expect((await branchListRefusal(handlers)).message).toBe('fatal: something else went wrong');
 
       expect(runner.run).toHaveBeenCalled();
       expectOnlyStepReport('system', 'branch_list', 'GitCommandError');
+    } finally {
+      setRemoteGitResolver(null);
+    }
+  });
+
+  it('shows why and reports nothing when the project\'s SSH host cannot be asked', async () => {
+    const projectFolder = makeTemporaryFolder('kangentic-branches-');
+    const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
+    const { RemoteGitUnavailableError, setRemoteGitResolver } = await import('../../src/main/git/remote-git');
+    const runner: Pick<RemoteGitRunner, 'run'> = {
+      run: vi.fn(async () => { throw new RemoteGitUnavailableError('Git on the host took too long to run.'); }),
+    };
+    setRemoteGitResolver((directory) => (directory === projectFolder ? (runner as RemoteGitRunner) : null));
+    try {
+      expect((await branchListRefusal(handlers)).message).toBe('Git on the host took too long to run.');
+
+      expect(reportHandledError).not.toHaveBeenCalled();
     } finally {
       setRemoteGitResolver(null);
     }
@@ -765,7 +835,7 @@ describe('System handlers', () => {
     });
     const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
 
-    await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
+    expect((await branchListRefusal(handlers)).message).toBe(NOT_A_REPOSITORY.trim());
 
     expectOnlyStepReport('system', 'branch_list', 'GitCommandError');
     expect(stepReports()[0].tags).toMatchObject({ git_cause: 'not_a_repository' });
@@ -774,23 +844,25 @@ describe('System handlers', () => {
   // Sentry DESKTOP-5S: git could not start for a local project. The real WorktreeManager and
   // git client run; only the spawn and the PATH lookup are faked.
   describe('a git that could not start', () => {
-    function installGitSpawnFailure(gitOnPath: string | null): void {
+    const notFound = () => Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT', errno: -4058, syscall: 'spawn git' });
+
+    function installGitSpawnFailure(gitOnPath: string | null, spawnError: () => Error = notFound): void {
       installMocks({
         '../../src/main/utility-process/off-main-exec': async () => ({
           ...(await vi.importActual<typeof import('../../src/main/utility-process/off-main-exec')>('../../src/main/utility-process/off-main-exec')),
-          execFileAsync: async () => { throw Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT', errno: -4058, syscall: 'spawn git' }); },
+          execFileAsync: async () => { throw spawnError(); },
         }),
         which: () => ({ default: async () => gitOnPath }),
         '../../src/main/git/git-checks': () => ({ isGitRepo: vi.fn(() => true), isProjectGitRepo: vi.fn(() => true) }),
       });
     }
 
-    it('opens the picker empty and reports nothing when no git is on PATH', async () => {
+    it('shows why and reports nothing when no git is on PATH', async () => {
       const projectFolder = makeTemporaryFolder('kangentic-branches-');
       installGitSpawnFailure(null);
       const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
 
-      await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
+      expect((await branchListRefusal(handlers)).message).toBe('spawn git ENOENT');
 
       expect(reportHandledError).not.toHaveBeenCalled();
     });
@@ -800,10 +872,33 @@ describe('System handlers', () => {
       installGitSpawnFailure('C:\\Users\\dev\\scoop\\shims\\git.cmd');
       const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
 
-      await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
+      expect((await branchListRefusal(handlers)).message).toBe('spawn git ENOENT');
 
       expectOnlyStepReport('system', 'branch_list', 'Error');
       expect(stepReports()[0].tags).toMatchObject({ git_binary: 'script_shim', errno: 'ENOENT' });
+    });
+
+    // The pty host's copy of a spawn error carries its code and no syscall, so this one has none.
+    it.each(['EACCES', 'EPERM'])('shows why and still reports a git the OS refuses to start with %s', async (code) => {
+      const projectFolder = makeTemporaryFolder('kangentic-branches-');
+      installGitSpawnFailure(null, () => Object.assign(new Error(`spawn git ${code}`), { code }));
+      const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
+
+      expect((await branchListRefusal(handlers)).message).toBe(`spawn git ${code}`);
+
+      expectOnlyStepReport('system', 'branch_list', 'Error');
+      expect(stepReports()[0].tags).toMatchObject({ errno: code });
+      expect(stepReports()[0].tags).not.toHaveProperty('git_binary');
+    });
+
+    it('opens the picker empty and reports a git killed for writing too much, which did start', async () => {
+      const projectFolder = makeTemporaryFolder('kangentic-branches-');
+      installGitSpawnFailure(null, () => Object.assign(new Error('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }));
+      const handlers = await registerSystem({ currentProjectId: 'project-1', currentProjectPath: projectFolder });
+
+      await expect(handlerOf(handlers, IPC.GIT_LIST_BRANCHES)({}, null)).resolves.toEqual([]);
+
+      expect(stepReports()).toHaveLength(1);
     });
   });
 
@@ -885,7 +980,7 @@ describe('project delete and open steps', () => {
     isGit: boolean;
     prepareWorktreeForRemoval: () => Promise<void>;
     removedPaths: string[];
-    removeShellFolder: () => Promise<void>;
+    removeShellFolder: () => Promise<null>;
     repairToolBreakdown: () => Promise<unknown>;
   }
 
@@ -894,7 +989,7 @@ describe('project delete and open steps', () => {
       isGit: false,
       prepareWorktreeForRemoval: async () => undefined,
       removedPaths: [],
-      removeShellFolder: async () => undefined,
+      removeShellFolder: async () => null,
       repairToolBreakdown: async () => ({ completed: true, scanned: 0, repaired: 0, unreadable: 0 }),
     };
   }
@@ -914,8 +1009,10 @@ describe('project delete and open steps', () => {
           existsSync: vi.fn((target: string) => existingPaths.has(target)),
           unlinkSync: vi.fn(() => { throw missingFile(); }),
           readdirSync: vi.fn(() => { throw missingFile(); }),
-          rmSync: vi.fn((target: string) => { harness.removedPaths.push(target); }),
         },
+      }),
+      '../../src/main/git/remove-folder-within-budget': () => ({
+        removeFolderWithinBudget: vi.fn(async (target: string) => { harness.removedPaths.push(target); }),
       }),
       '../../src/main/git/removed-worktrees': async () => ({
         ...(await vi.importActual<typeof import('../../src/main/git/removed-worktrees')>('../../src/main/git/removed-worktrees')),
@@ -945,6 +1042,7 @@ describe('project delete and open steps', () => {
           removeWorktree = async () => true;
         },
         prepareWorktreeForRemoval: vi.fn(() => harness.prepareWorktreeForRemoval()),
+        holderTreeOf: vi.fn(() => 'none'),
       }),
       '../../src/main/git/git-checks': () => ({
         isGitRepo: vi.fn(() => harness.isGit),
@@ -1043,7 +1141,8 @@ describe('project delete and open steps', () => {
     harness.prepareWorktreeForRemoval = async () => { throw defect(); };
     const { projectsModule, context } = await loadProjects(harness);
 
-    await expect(projectsModule.cleanupProject(context as never, PROJECT_ID, PROJECT_PATH)).resolves.toBeUndefined();
+    const removeFolder = await projectsModule.cleanupProject(context as never, PROJECT_ID, PROJECT_PATH);
+    await expect(removeFolder()).resolves.toBeNull();
 
     expect(harness.removedPaths).toContain(KANGENTIC_DIR);
     expectOnlyStepReport('projects', 'worktree_detach');
@@ -1055,7 +1154,8 @@ describe('project delete and open steps', () => {
     const { projectsModule, context, handlers } = await loadProjects(harness);
     projectsModule.registerProjectHandlers(context as never);
 
-    await expect(handlerOf(handlers, IPC.PROJECT_DELETE)({}, PROJECT_ID)).resolves.toBeUndefined();
+    await expect(handlerOf(handlers, IPC.PROJECT_DELETE)({}, PROJECT_ID)).resolves
+      .toMatchObject({ folderLeft: { path: PROJECT_PATH } });
 
     expect(context.projectRepo.delete).toHaveBeenCalledWith(PROJECT_ID);
     expectOnlyStepReport('projects', 'shell_folder_remove');
@@ -1143,7 +1243,7 @@ describe('Browser pane handlers', () => {
       '../../src/main/browser/browser-lane-handoff': () => ({
         installLaneHandoff: vi.fn((hooks: LaneHandoff) => { handoff = hooks; }),
       }),
-      '../../src/main/browser/browser-lane-manager': () => ({ destroyLane: vi.fn(), laneTaskIds: vi.fn(() => []), setLaneChangeListener: vi.fn(), destroyLanesForTask: vi.fn() }),
+      '../../src/main/browser/browser-lane-manager': () => ({ destroyLane: vi.fn(), offscreenSurfaces: vi.fn(() => []), setLaneChangeListener: vi.fn(), setLaneClosedItselfListener: vi.fn(), destroyLanesForTask: vi.fn() }),
       '../../src/main/browser/browser-pane-registry': () => ({ browserPaneRegistry: inertModule() }),
       '../../src/main/browser/browser-url-store': () => ({ browserUrlStore: inertModule() }),
       '../../src/main/browser/command-terminal-browser-store': () => ({ commandTerminalBrowserStore: inertModule(), toCommandTerminalBrowserState: vi.fn() }),
